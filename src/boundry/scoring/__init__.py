@@ -1,5 +1,6 @@
-"""Scoring utilities including neighborhood shell resolution and WT shell grouping."""
+"""Scoring utilities including neighborhood shell resolution, WT shell grouping, and restraints."""
 
+from boundry.scoring.restraints import CaPairRestraints
 from boundry.scoring.shell import (
     ShellGroup,
     group_mutations_by_shell,
@@ -7,6 +8,7 @@ from boundry.scoring.shell import (
 )
 
 __all__ = [
+    "CaPairRestraints",
     "ShellGroup",
     "group_mutations_by_shell",
     "resolve_shell",
