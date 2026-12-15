@@ -39,15 +39,17 @@ In legacy `ddG-backrub.xml`, the protocol consists of:
 
 ---
 
-## 3. Constraints, Runtime Environment & `flyloft` Cluster Targets
+## 3. Constraints, Runtime Environment & Hardware Scaling
 
-- **Core runtime:** Python $\ge 3.12$, PyTorch $\ge 2.11$, `tmol` (`tmol[cu12]` for NVIDIA CUDA acceleration; pure CPU fallback supported).
-- **MD & structure prep:** `openmm >= 8.1` (optional `[md]` extra for Protocols A and D; supports CUDA/OpenCL/HIP/CPU), plus `biotite >= 1.0` (core structure I/O and topology checks) and `pdbfixer` (MD missing-atom/hydrogen repair).
-- **GPU hardware boundary & `flyloft` cluster targets:** `tmol`'s compiled GPU kernels require **NVIDIA CUDA GPUs**. Development, unit tests, structure prep, and small smoke tests run cleanly on **CPU** (including non-CUDA workstations such as AMD ROCm hosts). Slurm GPU jobs execute via **`flyloft`** across two cluster tiers—never via hand-written `#SBATCH` scripts, and never assuming access to personal home directories (all inputs/outputs/caches pass via explicit CLI flags `--data-dir`, `--cache-dir`, `--output-dir`):
-  - **Local cluster (`bcr`):** NVIDIA **L40S** (48 GB, Ada `sm_89`), **A100** (40/80 GB, Ampere `sm_80`), and **RTX 6000** (24/48 GB) — targeted for iterative GPU verification, OpenMM MD ensembles, and Tier-1 protocol sweeps.
-  - **Remote clusters (`coreweave-alava`, `coreweave-barcelona`):** NVIDIA **B200** (192 GB HBM3e, Blackwell `sm_100`) — targeted for large-batch `PoseStack` saturation scans ($B \ge 1024$), full SKEMPI v2 sweeps, and Mode-3 SAbDab oracle runs. Prebuilt `tmol[cu12]` wheel compatibility with `sm_100` (vs. source build with `TORCH_CUDA_ARCH_LIST="8.0;8.9;10.0"`) is verified explicitly during Milestone 1 smoke testing.
-- **Single-GPU process model:** Each `boundry` invocation targets one GPU device with dynamic VRAM-aware `PoseStack` batch sizing (`torch.cuda.get_device_properties(device).total_memory`). Multi-GPU and multi-node scaling (M3 benchmarks and Mode 3 oracle runs) is handled externally via `flyloft` using deterministic manifest sharding (`--shard-index` / `--num-shards`) and atomic per-complex checkpoints.
-- **Licensing:** Strictly permissive stack throughout—MIT (`boundry`, `OpenMM` components), BSD-3-Clause (`tmol`), LGPL/MIT (`OpenMM`/`pdbfixer`). Zero Rosetta commercial license dependencies.
+- **Core runtime:** Python $\ge 3.12$, PyTorch $\ge 2.11$, `tmol` (`tmol[cu12]` for NVIDIA CUDA acceleration; pure CPU fallback supported), `typer >= 0.12`, `biotite >= 1.0`, `numpy >= 2.0`.
+- **MD & structure prep:** `openmm >= 8.1` (optional `[md]` extra for Protocols A and D; supports CUDA/OpenCL/HIP/CPU) and `pdbfixer` (MD missing-atom/hydrogen repair).
+- **GPU hardware boundary & CUDA architecture tiers:** `tmol`'s compiled GPU kernels require **NVIDIA CUDA GPUs**. Development, unit tests, structure prep, and small smoke tests run cleanly on **CPU** (including non-CUDA workstations such as AMD ROCm hosts). Production GPU runs dynamically size `PoseStack` batches from `torch.cuda.get_device_properties(device).total_memory` across standard NVIDIA VRAM and architecture tiers:
+  - **24 GB workstation/cloud GPUs** (`sm_86`/`sm_89`): ~128–256 poses/batch,
+  - **48 GB datacenter GPUs** (`sm_89`, e.g., L40S): ~256–512 poses/batch,
+  - **80 GB datacenter GPUs** (`sm_80`/`sm_90`, e.g., A100/H100): ~512–1024 poses/batch,
+  - **192 GB Blackwell GPUs** (`sm_100`, e.g., B200): $\ge 1024\text{–}2048$ poses/batch (verifying prebuilt `tmol[cu12]` wheel `sm_100` SASS/PTX support vs. source build with `TORCH_CUDA_ARCH_LIST` during Milestone 1).
+- **Scheduler-agnostic single-GPU process model:** Each `boundry` invocation targets a single GPU (or CPU) with explicit path flags (`--data-dir`, `--cache-dir`, `--output`) and zero hidden `$HOME` state dependencies. Multi-GPU and multi-node parallelism (M3 benchmarks and Mode 3 oracle runs) is driven externally by any scheduler, container runner, or agent orchestrator via deterministic manifest sharding (`--shard-index` / `--num-shards`) and atomic per-complex checkpoints. `boundry` carries no scheduler-specific code or hand-written `#SBATCH` templates.
+- **Licensing:** Strictly permissive stack throughout—MIT (`boundry`, `OpenMM` components, `typer`), BSD-3-Clause (`tmol`, `biotite`), LGPL/MIT (`OpenMM`/`pdbfixer`). Zero Rosetta commercial license dependencies.
 
 ---
 
@@ -154,7 +156,7 @@ To ensure future epitope glycan (`NAG`, `MAN`, `FUC`, `SIA`), structural metal i
     - `WARN_AND_STRIP`: log warning and strip interface HETATMs for exploratory runs.
     - `PRESERVE`: retain non-polymer blocks and their `CovalentLink` records intact in `PreparedComplex` (enabling drop-in `GLYCAM_06j-1.xml` + `tmol` saccharide block parameterization later).
 - `MutationSet(mutations: tuple[Mutation, ...], label: str | None = None)`: Supports single-point and arbitrary combinatorial multi-point mutations uniformly.
-- `EnsembleCache`: Content-addressed on-disk cache keyed by `sha256(canonical_structure_bytes, protocol_config_json, active_region_indices)`. Stores ensemble coordinates `[N, A, 3]`, numbering metadata, and per-frame metadata so repeated calls or resumed campaigns never recompute Phase 1. Cache writes use atomic temp-file-then-rename for safe multi-job execution under `flyloft`.
+- `EnsembleCache`: Content-addressed on-disk cache keyed by `sha256(canonical_structure_bytes, protocol_config_json, active_region_indices)`. Stores ensemble coordinates `[N, A, 3]`, numbering metadata, and per-frame metadata so repeated calls or resumed campaigns never recompute Phase 1. Cache writes use atomic temp-file-then-rename for safe concurrent multi-process execution.
 - `DdGResult`:
   - `mutation_set: MutationSet`
   - `ddg_raw: float` (ensemble mean raw `beta2016` interface $\Delta\Delta G$, in REU)
@@ -171,7 +173,7 @@ To ensure future epitope glycan (`NAG`, `MAN`, `FUC`, `SIA`), structural metal i
 - **Shell-mask grouping:** Given a batch of $M$ `MutationSet`s (e.g., 60 CDR sites $\times$ 19 amino acids $= 1{,}140$ variants), partition the batch by canonical `frozenset(S(T))`.
   - All 19 point substitutions at position $p$ share the exact same shell $S(\{p\})$.
   - The WT Phase-2 branch (repack $S(\{p\})$ as `NATAA`, restrain + minimize, score bound/unbound across $N$ frames) executes **once per unique shell** (60 times instead of 1,140 times—a **19× reduction** in WT Phase-2 compute).
-- **VRAM-adaptive `PoseStack` chunking:** Pack and minimize mutant variants across all $N$ frames in batched `PoseStack` chunks bounded by `max_poses_per_batch`, dynamically auto-scaled from `torch.cuda.get_device_properties(device).total_memory` and complex atom count across our `flyloft` fleet (~128–256 poses on 24 GB RTX 6000, ~256–512 on 48 GB L40S, ~512–1024 on 80 GB A100, and $\ge 1024\text{–}2048$ on 192 GB CoreWeave B200s).
+- **VRAM-adaptive `PoseStack` chunking:** Pack and minimize mutant variants across all $N$ frames in batched `PoseStack` chunks bounded by `max_poses_per_batch`, dynamically auto-scaled from `torch.cuda.get_device_properties(device).total_memory` and complex atom count (~128–256 poses on 24 GB GPUs, ~256–512 on 48 GB GPUs, ~512–1024 on 80 GB GPUs, and $\ge 1024\text{–}2048$ on 192 GB GPUs).
 
 ### 5.4 Phase-2 Minimization Space & Pairwise $C_\alpha$–$C_\alpha$ Restraints
 To guarantee **strict zero distant-atom drift**, exact energy cancellation outside the 8.0 Å shell, and clean handling of chain breaks/cropped domains without torsion lever-arm amplification across whole Ig domains, Phase-2 minimization runs by default in **shell-masked Cartesian space** (`CartesianSfxnNetwork` with `cart_bonded`/`gen_bonded` enabled and coordinate gradients zeroed for all atoms outside the 8.0 Å shell; an optional `min_space="torsion_global"` config ablation is reserved for benchmarking against legacy Rosetta's global restrained `bb`+`chi`+jump minimization).
@@ -200,13 +202,23 @@ Because `talaris2014` (`apply_zemu_gam`) and `tmol`'s `beta2016` have distinct s
 
 ---
 
-## 6. Downstream Workflows (Modes 1, 2, 3)
+## 6. Interaction Surface & Downstream Workflows (Modes 1, 2, 3)
 
-### Mode 1: Batch Mutation Scoring (`boundry.score_mutations` / `boundry score`)
+### 6.1 Agent-First `typer` CLI Design
+`boundry` ships a clean, scheduler-agnostic `typer` CLI (`boundry`) designed equally for interactive researchers, batch pipelines, and autonomous coding/research agents:
+
+- **`boundry manual [topic]`:** Emits version-matched, plain-text Markdown documentation directly to `stdout` (zero ANSI escape codes or box-drawing chrome) from packaged manual pages (`overview` default, `cli`, `protocols`, `schemas`). Any agent or human can discover exact flags, mutation syntax (`H:Y100AW`), output schemas, sharding idioms, and exit codes in one command without reading source files.
+- **`boundry runtime [--device ...] [--json]`:** Instant environment & hardware check reporting Python/PyTorch/`tmol`/OpenMM availability, detected GPU model, CUDA `sm_arch`, VRAM bytes, and recommended `PoseStack` batch size.
+- **Strict stdout/stderr separation & `--json` mode:** `stdout` carries only requested payloads (Markdown manual, `--json` records, or tables); all logs, warnings, and progress output write exclusively to `stderr` so piping `boundry score ... --json` never breaks parsers.
+- **Fast CPU preflight (`--check`):** Validates structure files, partner chains, `HetatmPolicy`, chain breaks, WT amino-acid matches across all mutations, unique 8.0 Å shell count, and estimated `PoseStack` batch size in milliseconds on CPU before committing GPU time.
+- **Actionable errors & stable exit codes:** Every domain exception (`WildTypeMismatchError`, `InterfaceHetatmError`, `InterfaceChainBreakError`, `ResidueNotFoundError`) includes a machine-readable `error_code` and a concrete remediation hint. Exit codes are deterministic: `0` success, `2` CLI usage error, `3` structure/mutation validation error, `4` runtime/device failure.
+- **Stateless explicit paths & sharding:** All commands accept explicit `--output`, `--cache-dir`, and `--data-dir` paths (zero hidden `$HOME` requirements) and batch runners accept `--shard-index` / `--num-shards` with atomic per-complex writes for trivial external parallelization.
+
+### 6.2 Mode 1: Batch Mutation Scoring (`boundry.score_mutations` / `boundry score`)
 - **Input:** `ComplexSpec`, list of `MutationSet`s (or CSV / Rosetta resfile / mutant FASTA), `ProtocolConfig` (`openmm_md`, `tmol_backrub`, `tmol_fastrelax`, `openmm_md_fastrelax`).
-- **Behavior:** Loads or populates `EnsembleCache`, groups variants by 8.0 Å shell mask, runs batched GPU Phase 2, and returns `list[DdGResult]` (exportable to CSV/Parquet/JSON).
+- **Behavior:** Supports `--check` preflight validation, loads or populates `EnsembleCache`, groups variants by 8.0 Å shell mask, runs batched GPU Phase 2, and returns `list[DdGResult]` (exportable to JSON/CSV/Parquet).
 
-### Mode 2: Iterative Beam-Search Affinity Optimizer (`boundry.optimize_interface` / `boundry optimize`)
+### 6.3 Mode 2: Iterative Beam-Search Affinity Optimizer (`boundry.optimize_interface` / `boundry optimize`)
 - **Inputs:** `ComplexSpec`, target designable positions (explicit list or auto-selected paratope residues within e.g. 6.0 Å of antigen), `rounds`, `beam_width` ($B$), `mutations_per_round` ($m \ge 1$), `max_stability_ddg` (intra-paratope stability guardrail, default `+2.5` REU on `ddg_stability_raw` so beam search cannot trade antibody unfolding/internal CDR clashes for artificial inter-chain `fa_atr`), optional sequence liability filter (`exclude_unpaired_cys=True`, `exclude_n_glycan_motif=True`, `exclude_pro_in_helix=False`), and an optional `ProposalGenerator` protocol (`propose(lead: BeamLead, round_history: RoundHistory) -> list[MutationSet]`).
 - **Round loop:**
   1. Generate/load WT ensemble for each active beam lead (up to $B$ leads; Round 1 starts from input WT).
@@ -216,8 +228,8 @@ Because `talaris2014` (`apply_zemu_gam`) and `tmol`'s `beta2016` have distinct s
   3. **Selection & cross-lead ranking:** Filter out liability violations and any variant exceeding `max_stability_ddg`. Rank candidates across all beam leads by **cumulative $\Delta\Delta G$ relative to Round-0 WT** (`parent.cumulative_ddg + candidate.incremental_ddg`, using `ddg_gam` with `ddg_raw` fallback) paired with a regression guard and optional $\text{mean} + \lambda \cdot \text{SEM}$ upper-confidence-bound penalty against noisy outliers. (Optional `reanchor_every_n_rounds` scores cumulative `MutationSet`s directly against Round-0's cached WT ensemble to check drift.)
   4. **Targeted lead materialization:** Scanning stores only scalar `DdGResult` metrics (never holding $1{,}140 \times 50$ full-atom structures in RAM). For only the top $B$ selected winners, materialize Round $r+1$'s canonical lead PDB by applying the winning mutation(s) onto the parent round's prepared reference backbone followed by a single 8.0 Å shell pack + restrained minimize (`lead_materialization="parent_backbone_relax"`, preventing multi-round cumulative coordinate drift; `"medoid_frame"` available as a configurable option). Log full lineage (`round_history.parquet` + lead PDBs with preserved original antibody numbering).
 
-### Mode 3: High-Throughput Oracle Dataset Generator (`boundry.oracle` / `boundry oracle-dataset`)
-- **Inputs:** Manifest of `(ComplexSpec, mutation_manifest_or_scan_policy)` across many PDB/SAbDab complexes, protocol preset (e.g., full $N=35\text{–}50$ or calibrated fast-oracle $N=10\text{–}15$), `flyloft` shard flags (`--shard-index`, `--num-shards`), and explicit `--output-dir` / `--cache-dir`.
+### 6.4 Mode 3: High-Throughput Oracle Dataset Generator (`boundry.oracle` / `boundry oracle-dataset`)
+- **Inputs:** Manifest of `(ComplexSpec, mutation_manifest_or_scan_policy)` across many PDB/SAbDab complexes, protocol preset (e.g., full $N=35\text{–}50$ or calibrated fast-oracle $N=10\text{–}15$), stateless shard flags (`--shard-index`, `--num-shards`), and explicit `--output-dir` / `--cache-dir`.
 - **Behavior:** Runs single-GPU per process with deterministic manifest sharding and atomic per-complex Parquet checkpointing (skipping completed shards on restart). Streams structured **Parquet/Arrow** shards containing complex ID, canonical mutation list, `ddg_raw`, `ddg_gam`, `ddg_stability_raw`, `ddg_std`, `ddg_median`, `per_term_interface_deltas`, and `per_term_stability_deltas`—ready for supervised regression, preference/DPO ranking, or RL reward modeling.
 
 ---
@@ -227,7 +239,7 @@ Because `talaris2014` (`apply_zemu_gam`) and `tmol`'s `beta2016` have distinct s
 Benchmarking is a first-class subpackage (`boundry.benchmarks`), not ad-hoc scripts.
 
 ### Benchmark Datasets, Staging & Curation Rules
-- **Explicit dataset staging:** `benchmarks/skempi.py` reads from an explicit `--data-dir` (or `BOUNDRY_BENCHMARK_DATA`) so `flyloft` jobs work cleanly with either lab datasets or freshly staged directories without relying on personal home directories; a separate `boundry benchmark fetch-data` helper downloads and normalizes archives into `--data-dir`.
+- **Explicit dataset staging:** `benchmarks/skempi.py` reads from an explicit `--data-dir` (or `BOUNDRY_BENCHMARK_DATA`) so batch compute jobs work cleanly with pre-staged directories or shared dataset mounts without relying on personal home directories; a separate `boundry benchmark fetch-data` helper downloads and normalizes archives into `--data-dir`.
 - **Curation & deduplication rules (matching Barlow et al. 2018 & SKEMPI v2 best practices):**
   - Use the official **SKEMPI v2 curated PDB set** (exact match to SKEMPI chain IDs and residue numbering rather than raw RCSB PDBs).
   - Aggregate replicate $(PDB, \text{mutations})$ measurements by arithmetic mean of $\Delta\Delta G_{\text{exp}}$ (geometric mean of $K_d$). Exclude censored (`>`/`<`) affinity bounds from continuous $r$/MAE metrics (retain optionally for unambiguous binary classification).
@@ -239,17 +251,17 @@ Benchmarking is a first-class subpackage (`boundry.benchmarks`), not ad-hoc scri
   4. **Diagnostic Stratifications:** Single-point vs. multi-point epistatic mutations; small-to-large steric substitutions ($\Delta V_{\text{sidechain}} > 0$, e.g., Ala/Gly $\rightarrow$ Trp/Tyr/Phe/Arg); affinity-improving mutations ($\Delta\Delta G_{\text{exp}} \le -1.0\text{ kcal/mol}$).
 
 ### Tiered Evaluation Matrix (Compute-Bounded)
-- **Tier 1 — Full 9-Variant Head-to-Head Sweep (Ab–Ag / AB-Bind Crystal + ZEMu 1,240; `bcr` A100/L40S or CoreWeave B200 via `flyloft`):**
+- **Tier 1 — Full 9-Variant Head-to-Head Sweep (Ab–Ag / AB-Bind Crystal + ZEMu 1,240):**
   - Protocols: `A-gbn2`, `A-tip3p`, `B-35k` (plus scaled-by-active-region & per-site parity check), `B-short` (5k–10k), `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`.
   - Ensemble-size ablation: $N \in \{1, 5, 15, 35, 50\}$ (directly quantifies the speed–accuracy curve for Mode 3 fast-oracle presets).
   - Scoring head: Raw `beta2016` vs. per-protocol nested-CV `beta2016` GAM (interface-only vs. interface + stability features).
-- **Tier 2 — Full SKEMPI v2 Scaling (`coreweave-alava` / `coreweave-barcelona` B200s via `flyloft`):** Run only the **top 2 Pareto winners** from Tier 1 across all ~345 SKEMPI v2 complexes / ~7,085 mutations to finalize shipped `skempi_all` and `ab_bind` GAM JSON artifacts.
+- **Tier 2 — Full SKEMPI v2 Scaling:** Run only the **top 2 Pareto winners** from Tier 1 across all ~345 SKEMPI v2 complexes / ~7,085 mutations to finalize shipped `skempi_all` and `ab_bind` GAM JSON artifacts.
 
 ### Leaderboard Metrics
 - **Per-complex mean Pearson $r$ & Spearman $\rho$** (primary ranking metric so large single-complex mutational scans do not dominate global statistics).
 - **Global Pearson $r$, Spearman $\rho$, MAE, and RMSE** (kcal/mol).
 - **Stabilizing-mutation enrichment:** AUROC and Precision@Top-10% for identifying $\Delta\Delta G_{\text{exp}} \le -1.0\text{ kcal/mol}$ mutations.
-- **Throughput:** GPU wall-clock seconds per mutation per GPU tier (L40S / A100 / B200), reported both **cold** (including Phase 1) and **warm** (amortized over a 100- and 1,000-mutation scan).
+- **Throughput:** GPU wall-clock seconds per mutation per reference GPU tier (24 / 48 / 80 / 192 GB), reported both **cold** (including Phase 1) and **warm** (amortized over a 100- and 1,000-mutation scan).
 
 ---
 
@@ -257,10 +269,12 @@ Benchmarking is a first-class subpackage (`boundry.benchmarks`), not ad-hoc scri
 
 ```text
 src/boundry/
-├── __init__.py              # Public high-level API (score_mutations, optimize_interface, ...)
-├── cli.py                   # CLI entrypoints (score, optimize, oracle-dataset, benchmark)
+├── __init__.py              # Public high-level API (score_mutations, check_mutations, optimize_interface, ...)
+├── cli.py                   # Agent-first typer CLI (manual, runtime, score, optimize, oracle-dataset, benchmark)
+├── manual.py                # Packaged Markdown manual loader for `boundry manual [topic]`
 ├── core/
-│   ├── runtime.py           # Device detection (CPU / L40S / A100 / B200), SM arch & VRAM batch sizer
+│   ├── errors.py            # Actionable domain exceptions (error_code, hint, exit_code)
+│   ├── runtime.py           # Device detection (CPU / CUDA SM arch / VRAM) & adaptive batch sizer
 │   ├── types.py             # ComplexSpec, ResidueId, CovalentLink, HetatmPolicy, Mutation, MutationSet, DdGResult
 │   ├── numbering.py         # Lossless PDB/mmCIF <-> canonical block index & insertion-code map
 │   ├── prep.py              # Structure cleanup, H/disulfide/His normalization, HetatmPolicy, domain crop
@@ -276,6 +290,7 @@ src/boundry/
 │   ├── phase2.py            # Batched tmol PoseStack packer, shell-masked L-BFGS / FastRelax, unbound dG
 │   └── gam.py               # Per-protocol beta2016 1D-spline GAM (nested CV) & JSON inference
 ├── data/
+│   ├── manual/              # Plain-Markdown manual pages (overview.md, cli.md, protocols.md, schemas.md)
 │   └── gam/                 # Shipped versioned JSON spline artifacts ({protocol_id}/{split}.json)
 ├── workflows/
 │   ├── score.py             # Mode 1: batch mutation scorer
@@ -300,11 +315,11 @@ src/boundry/
 6. **Mode 2 cumulative-WT ranking & targeted parent-backbone lead materialization:** Avoids RAM explosion during saturation scans, prevents multi-round structural drift, and ranks beam leads consistently against Round-0 WT.
 7. **Strict PDB prep defaults (no synthetic loop building; fail/flag interface chain breaks & interface HETATMs/glycans/metals by default):** Prevents silent biophysical artifacts on real SAbDab/SKEMPI PDBs.
 8. **Per-protocol nested-CV `beta2016` GAM calibration with hierarchical `skempi_all` $\rightarrow$ `ab_bind` shrinkage:** Prevents protocol-bias and small-cluster overfitting, with safe `ddg_gam=None` + warning fallback.
-9. **Tiered M3 benchmark sweep & `flyloft`-native single-GPU shardable CLI:** Runs the full 9-way sweep on Ab–Ag + ZEMu first, scales the top 2 winners to full SKEMPI v2, and delegates cluster orchestration cleanly to `flyloft` across `bcr` (L40S/A100/RTX 6000) and CoreWeave (B200) via `--shard-index`/`--num-shards`.
+9. **Agent-first `typer` CLI & scheduler-agnostic execution:** `boundry` ships `typer` commands including `boundry manual [topic]` (ANSI-free packaged Markdown for agents/humans), `boundry runtime [--json]`, `--check` CPU preflight, strict stdout/stderr separation, semantic exit codes (`0`/`2`/`3`/`4`), and stateless `--shard-index`/`--num-shards` scaling—remaining amenable to any scheduler or agent orchestrator without baking scheduler-specific dependencies into `boundry`.
+10. **Tiered M3 benchmark sweep:** Runs the full 9-variant sweep on Ab–Ag + ZEMu first, then scales the top 2 winners to full SKEMPI v2.
 
 ### Left to the Builder
 - Exact on-disk tensor format inside `EnsembleCache` (`safetensors` vs. `HDF5` vs. `.pt`).
-- CLI framework choice (`typer` vs. `click`).
 - Exact VRAM-to-`max_poses_per_batch` heuristic constants and PyTorch CUDA memory cleanup cadence between chunks.
 - Choice of spline solver library (`scipy.interpolate` / regularized ridge-spline design matrix in `numpy`/`scipy` vs. `pygam`) for fitting the portable JSON GAM coefficients.
 - Exact `biotite` vs. `pdbfixer` split for non-MD structure preparation in pure-`tmol` runs (Protocols B & C should not require an OpenMM runtime if the user only installs core `tmol`).
