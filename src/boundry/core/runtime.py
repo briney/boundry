@@ -52,7 +52,7 @@ def _probe_tmol_cuda(has_tmol: bool) -> bool:
         import tmol
 
         return bool(tmol.has_cuda())
-    except (ImportError, OSError, RuntimeError, AttributeError):
+    except Exception:  # noqa: BLE001
         return False
 
 

@@ -800,15 +800,39 @@ def test_settle_pose_stack_handles_single_and_multiframe_coords(mini_interface_p
     assert bool(torch.isfinite(e2).all().item())
 
 
-def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(mini_interface_pdb: Path):
+def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import boundry.scoring.phase2 as phase2_module
+
     prepared = _prepare_mini_complex(mini_interface_pdb)
     device = torch.device("cpu")
     base = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
     coords = torch.stack([base, base.clone()], dim=0)
     pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
 
-    sfxn = tmol.beta2016_score_function(device=device)
-    orig_fa_rep_weight = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+    captured_sfxns: list[object] = []
+    spied_sfxn_ids: set[int] = set()
+    recorded_fa_rep_weights: list[float] = []
+    orig_score_fn_for_pbt = phase2_module._score_function_for_pbt
+
+    def _spy_score_fn_for_pbt(pbt, dev):
+        sfxn = orig_score_fn_for_pbt(pbt, dev)
+        if id(sfxn) not in spied_sfxn_ids:
+            spied_sfxn_ids.add(id(sfxn))
+            captured_sfxns.append(sfxn)
+            orig_set_weight = sfxn.set_weight
+
+            def _spy_set_weight(score_type, weight):
+                if score_type == tmol.ScoreType.fa_ljrep:
+                    recorded_fa_rep_weights.append(float(weight))
+                return orig_set_weight(score_type, weight)
+
+            monkeypatch.setattr(sfxn, "set_weight", _spy_set_weight)
+        return sfxn
+
+    monkeypatch.setattr(phase2_module, "_score_function_for_pbt", _spy_score_fn_for_pbt)
 
     cfg = Phase2Config(
         max_min_iter=15,
@@ -824,6 +848,24 @@ def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(mini_interface_
         device=device,
     )
 
+    assert len(captured_sfxns) == 1
+    captured_sfxn = captured_sfxns[0]
+    orig_fa_rep_weight = float(captured_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+
+    # 2 branch calls (WT + Mutant), each executing 4 ramp stages + 1 finally restore.
+    expected_cycle = [
+        orig_fa_rep_weight * 0.02,
+        orig_fa_rep_weight * 0.25,
+        orig_fa_rep_weight * 0.55,
+        orig_fa_rep_weight * 1.0,
+        orig_fa_rep_weight,
+    ]
+    assert len(recorded_fa_rep_weights) == 10
+    assert recorded_fa_rep_weights == pytest.approx(expected_cycle * 2, abs=1e-6)
+    assert float(captured_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item()) == pytest.approx(
+        orig_fa_rep_weight, abs=1e-12
+    )
+
     assert len(results) == 2
     assert stats.wt_shell_evaluations == 1
     assert stats.max_abs_exterior_drift == 0.0
@@ -836,8 +878,38 @@ def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(mini_interface_
     # Identical starting frames with nonzero perturbation_sigma_angstrom diversify via seed + frame_idx.
     assert results[1].per_frame_ddg[0] != pytest.approx(results[1].per_frame_ddg[1], abs=1e-9)
 
-    restored_fa_rep_weight = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
-    assert restored_fa_rep_weight == pytest.approx(orig_fa_rep_weight, abs=1e-12)
+    # Verify finally restores fa_ljrep even if minimization raises mid-ramp (during stage 0.25).
+    recorded_fa_rep_weights.clear()
+    min_calls = 0
+    orig_minimize = phase2_module._minimize_pose_stack_restrained
+
+    def _fail_second_min(**kwargs):
+        nonlocal min_calls
+        min_calls += 1
+        if min_calls == 2:
+            raise RuntimeError("injected failure mid-ramp")
+        return orig_minimize(**kwargs)
+
+    monkeypatch.setattr(phase2_module, "_minimize_pose_stack_restrained", _fail_second_min)
+    with pytest.raises(RuntimeError, match="injected failure mid-ramp"):
+        score_phase2_ensemble(
+            prepared=prepared,
+            ensemble_pose_stack=pose_stack,
+            mutation_sets=[parse_mutation_set("H:A3W")],
+            config=cfg,
+            device=device,
+        )
+    assert recorded_fa_rep_weights == pytest.approx(
+        [
+            orig_fa_rep_weight * 0.02,
+            orig_fa_rep_weight * 0.25,
+            orig_fa_rep_weight,
+        ],
+        abs=1e-6,
+    )
+    assert float(captured_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item()) == pytest.approx(
+        orig_fa_rep_weight, abs=1e-12
+    )
 
     with pytest.raises(ValueError, match="1.0"):
         Phase2Config(fa_rep_ramp=(0.2, 0.5))
