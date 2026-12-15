@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import biotite
 import biotite.structure as struc
 import numpy as np
 import torch
@@ -127,20 +128,47 @@ def _load_structure(path: Path) -> struc.AtomArray:
         )
 
     suffix = path.suffix.lower()
-    if suffix == ".pdb":
-        pdb_file = PDBFile.read(path)
-        loaded = pdb_file.get_structure(altloc="occupancy")
-    elif suffix in {".cif", ".mmcif", ".pdbx"}:
-        cif_file = pdbx.CIFFile.read(path)
-        loaded = pdbx.get_structure(cif_file, altloc="occupancy", use_author_fields=True)
-    elif suffix == ".bcif":
-        bcif_file = pdbx.BinaryCIFFile.read(path)
-        loaded = pdbx.get_structure(bcif_file, altloc="occupancy", use_author_fields=True)
-    else:
+    if suffix not in {".pdb", ".cif", ".mmcif", ".pdbx", ".bcif"}:
         raise ValidationError(
             f"Unsupported structure format '{suffix}' for '{path}'.",
             hint="Supported formats are .pdb, .cif, .mmcif, .pdbx, and .bcif.",
         )
+
+    try:
+        if suffix == ".pdb":
+            pdb_file = PDBFile.read(path)
+            loaded = pdb_file.get_structure(model=1, altloc="occupancy")
+        elif suffix in {".cif", ".mmcif", ".pdbx"}:
+            cif_file = pdbx.CIFFile.read(path)
+            loaded = pdbx.get_structure(
+                cif_file,
+                model=1,
+                altloc="occupancy",
+                use_author_fields=True,
+            )
+        else:
+            bcif_file = pdbx.BinaryCIFFile.read(path)
+            loaded = pdbx.get_structure(
+                bcif_file,
+                model=1,
+                altloc="occupancy",
+                use_author_fields=True,
+            )
+    except (
+        biotite.InvalidFileError,
+        biotite.DeserializationError,
+        KeyError,
+        ValueError,
+        IndexError,
+        UnicodeDecodeError,
+    ) as exc:
+        raise ValidationError(
+            f"Failed to parse structure '{path}' ({suffix}): {exc}",
+            hint=(
+                "Verify that the file is a valid, non-empty PDB/mmCIF structure with "
+                "properly formatted ATOM/HETATM records and coordinates."
+            ),
+        ) from exc
 
     atom_array = loaded[0] if isinstance(loaded, struc.AtomArrayStack) else loaded
     if atom_array.array_length() == 0:
@@ -292,6 +320,8 @@ def _enforce_hetatm_policy(
             f"interface_hetatm_cutoff must be non-negative, got {interface_hetatm_cutoff}.",
             hint="Use a cutoff >= 0.0 A (default 5.0 A).",
         )
+    if hetatm_policy == HetatmPolicy.PRESERVE:
+        return atom_array
 
     starts = _residue_spans(atom_array)
     n_blocks = len(starts) - 1
@@ -327,7 +357,7 @@ def _enforce_hetatm_policy(
         is_interface = min_dist <= interface_hetatm_cutoff
         het_blocks.append((b, s, e, label, res_name, min_dist, is_interface))
 
-    if not het_blocks or hetatm_policy == HetatmPolicy.PRESERVE:
+    if not het_blocks:
         return atom_array
 
     iface = [item for item in het_blocks if item[6]]

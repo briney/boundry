@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import boundry.core.prep as prep_module
 from boundry.core.errors import (
     InterfaceChainBreakError,
     InterfaceHetatmError,
@@ -479,4 +480,111 @@ def test_prepare_complex_detects_ca_distance_break_and_sugar_branch_link(tmp_pat
     )
     assert prepared.chain_break_after_indices == frozenset({0})
     assert CovalentLink(3, "O4", 4, "C1", "glycosidic") in prepared.covalent_links
+
+
+def test_prepare_complex_preserve_skips_hetatm_distance_computation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial,
+        "ASN",
+        "A",
+        10,
+        (6.0, 0.0, 0.0),
+        extra_atoms=[("ND2", (4.5, 0.0, 0.0), "N")],
+    )
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "C1", "NAG", "A", 301, (3.1, 0.0, 0.0), element="C", hetero=True))
+
+    pdb_path = tmp_path / "preserve_no_dist.pdb"
+    pdb_path.write_text("".join(lines))
+
+    distance_calls = 0
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal distance_calls
+        distance_calls += 1
+        raise AssertionError("_min_pairwise_distance should not be called under HetatmPolicy.PRESERVE")
+
+    monkeypatch.setattr(prep_module, "_min_pairwise_distance", _fail_if_called)
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert distance_calls == 0
+    assert prepared.block_types == ("TYR", "ASN", "NAG")
+    assert (
+        CovalentLink(block_a=1, atom_a="ND2", block_b=2, atom_b="C1", link_type="glycosidic")
+        in prepared.covalent_links
+    )
+
+
+def test_prepare_complex_maps_biotite_parse_errors_and_loads_model_one_directly(tmp_path: Path):
+    bad_pdb = tmp_path / "malformed_coords.pdb"
+    bad_pdb.write_text(
+        "ATOM      1  CA  ALA H   1       BAD_X   0.000   0.000  1.00 20.00           C  \n"
+    )
+    with pytest.raises(ValidationError) as bad_pdb_exc:
+        prepare_complex(ComplexSpec(structure_path=bad_pdb, paratope_chains=("H",), antigen_chains=("A",)))
+    assert bad_pdb_exc.value.exit_code == 3
+    assert bad_pdb_exc.value.error_code == "VALIDATION_ERROR"
+    assert bad_pdb_exc.value.hint != ""
+
+    empty_pdb = tmp_path / "empty_models.pdb"
+    empty_pdb.write_text("HEADER    EMPTY STRUCTURE\n")
+    with pytest.raises(ValidationError):
+        prepare_complex(ComplexSpec(structure_path=empty_pdb, paratope_chains=("H",), antigen_chains=("A",)))
+
+    bad_cif = tmp_path / "malformed.cif"
+    bad_cif.write_text("not a valid mmcif file\n")
+    with pytest.raises(ValidationError):
+        prepare_complex(ComplexSpec(structure_path=bad_cif, paratope_chains=("H",), antigen_chains=("A",)))
+
+    no_model_col_cif = tmp_path / "missing_model_col.mmcif"
+    no_model_col_cif.write_text(
+        "data_test\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n"
+        "ATOM 1 C CA . ALA H 1 1 0.0 0.0 0.0 1.0 20.0\n"
+    )
+    with pytest.raises(ValidationError):
+        prepare_complex(
+            ComplexSpec(structure_path=no_model_col_cif, paratope_chains=("H",), antigen_chains=("A",))
+        )
+
+    # Multi-model PDB with differing atom counts across models succeeds by reading model=1 directly
+    m1_lines: list[str] = ["MODEL        1\n"]
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    m1_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (0.0, 0.0, 4.0))
+    m1_lines.extend(res_lines)
+    m1_lines.append("ENDMDL\nMODEL        2\n")
+    res_lines, serial = _peptide_residue_lines(1, "TYR", "H", 1, (9.0, 0.0, 0.0))
+    m1_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (9.0, 0.0, 4.0))
+    m1_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 2, (12.8, 0.0, 4.0))
+    m1_lines.extend(res_lines)
+    m1_lines.append("ENDMDL\n")
+
+    diff_models_pdb = tmp_path / "diff_model_counts.pdb"
+    diff_models_pdb.write_text("".join(m1_lines))
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=diff_models_pdb, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    assert prepared.block_types == ("TYR", "ALA")
+    np.testing.assert_allclose(
+        prepared.atom_array.coord[prepared.atom_array.atom_name == "CA"][0],
+        [0.0, 0.0, 0.0],
+        atol=1e-5,
+    )
 
