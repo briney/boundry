@@ -907,10 +907,12 @@ def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(
         ],
         abs=1e-6,
     )
-    assert float(captured_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item()) == pytest.approx(
+    assert float(captured_sfxns[-1].get_weight(tmol.ScoreType.fa_ljrep).item()) == pytest.approx(
         orig_fa_rep_weight, abs=1e-12
     )
 
+    with pytest.raises(TypeError):
+        Phase2Config(fa_rep_ramp={0.5, 1.0})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="1.0"):
         Phase2Config(fa_rep_ramp=(0.2, 0.5))
     with pytest.raises(ValueError):
@@ -1133,4 +1135,42 @@ def test_param_db_chemdb_fallback_preserves_ligand_db_across_repacked_pbt(
     del repacked_ps, repacked_pbt, results
     gc.collect()
     assert repacked_pbt_id not in _PARAM_DB_BY_PBT_ID
+
+
+def test_evaluate_pose_stack_energies_chunked_matches_unchunked_and_dedup_validate(
+    mini_interface_pdb: Path,
+):
+    from boundry.scoring.phase2 import evaluate_pose_stack_energies
+
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    device = torch.device("cpu")
+    base = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    coords = torch.stack(
+        [base + 0.03 * torch.randn(base.shape, generator=gen) for _ in range(5)],
+        dim=0,
+    )
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+
+    unchunked = evaluate_pose_stack_energies(pose_stack, device, batch_size=8)
+    chunked_1 = evaluate_pose_stack_energies(pose_stack, device, batch_size=1)
+    chunked_2 = evaluate_pose_stack_energies(pose_stack, device, batch_size=2)
+    assert len(unchunked) == 5
+    assert all(np.isfinite(e) for e in unchunked)
+    assert chunked_1 == pytest.approx(unchunked, rel=1e-12, abs=1e-12)
+    assert chunked_2 == pytest.approx(unchunked, rel=1e-12, abs=1e-12)
+
+    # Deduplicated _validate_inputs checks identical target once across multiple MutationSets.
+    res_dup, _ = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[
+            parse_mutation_set("H:A3W"),
+            parse_mutation_set("H:A3W,H:Y2F"),
+        ],
+        config=Phase2Config(max_min_iter=5, seed=0),
+        device=device,
+    )
+    assert len(res_dup) == 2
+    assert all(np.isfinite(r.ddg_raw) for r in res_dup)
 

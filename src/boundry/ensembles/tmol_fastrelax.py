@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from numbers import Integral
 from typing import Any
 
 import attr
@@ -16,7 +14,7 @@ from boundry.core.prep import PreparedComplex
 from boundry.ensembles.base import (
     EnsembleResult,
     TmolFastRelaxConfig,
-    resolve_interface_active_region,
+    normalize_active_region,
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -31,51 +29,10 @@ from boundry.scoring.phase2 import (
     _pose_ca_atom_indices,
     _resolve_batch_size,
     _score_function_for_pbt,
+    evaluate_pose_stack_energies,
     settle_pose_stack,
 )
 from boundry.scoring.restraints import CaPairRestraints
-
-
-def _normalize_active_region(
-    active_region: Iterable[int],
-    n_blocks: int,
-) -> frozenset[int]:
-    if isinstance(active_region, (str, bytes)) or not isinstance(active_region, Iterable):
-        raise TypeError(
-            f"active_region must be an iterable of block indices, got {type(active_region).__name__}."
-        )
-    validated: list[int] = []
-    for raw_idx in active_region:
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
-            raise TypeError(
-                f"active_region indices must be integers, got {type(raw_idx).__name__}."
-            )
-        idx = int(raw_idx)
-        if not (0 <= idx < n_blocks):
-            raise ValueError(
-                f"active_region index {idx} out of valid block range [0, {n_blocks})."
-            )
-        validated.append(idx)
-    return frozenset(validated)
-
-
-def _evaluate_full_energies(
-    pose_stack: Any,
-    sfxn: Any,
-    device: torch.device,
-) -> tuple[float, ...]:
-    """Evaluate unmasked full-weight beta2016 energies in float64."""
-    eval_sfxn = (
-        sfxn
-        if sfxn is not None
-        else _score_function_for_pbt(pose_stack.packed_block_types, device)
-    )
-    wpsm = eval_sfxn.render_whole_pose_scoring_module(pose_stack, cuda_graph=False)
-    if hasattr(wpsm, "_cpu_pair_shards"):
-        wpsm._cpu_pair_shards = 0
-    with torch.no_grad():
-        energies = wpsm(pose_stack.coords.detach().to(dtype=torch.float64)).detach()
-    return tuple(float(val) for val in energies.tolist())
 
 
 class TmolFastRelaxGenerator:
@@ -257,13 +214,11 @@ class TmolFastRelaxGenerator:
             raise TypeError(f"cache must be an EnsembleCache or None, got {type(cache).__name__}.")
 
         target_device = _coerce_device(device)
-        n_blocks = len(prepared.numbering_map)
-        if active_region is None:
-            resolved_active = resolve_interface_active_region(
-                prepared, radius_angstrom=self.config.active_region_radius_angstrom
-            )
-        else:
-            resolved_active = _normalize_active_region(active_region, n_blocks)
+        resolved_active = normalize_active_region(
+            prepared,
+            active_region,
+            default_radius_angstrom=self.config.active_region_radius_angstrom,
+        )
 
         phase2_override = self._phase2_override()
         cache_key: str | None = None
@@ -315,7 +270,9 @@ class TmolFastRelaxGenerator:
             if final_ps.packed_block_types is pose_stack.packed_block_types
             else _score_function_for_pbt(final_ps.packed_block_types, target_device)
         )
-        frame_energies = _evaluate_full_energies(final_ps, eval_sfxn, target_device)
+        frame_energies = evaluate_pose_stack_energies(
+            final_ps, target_device, sfxn=eval_sfxn
+        )
 
         if cache is not None:
             assert cache_key is not None

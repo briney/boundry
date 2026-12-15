@@ -43,6 +43,7 @@ from boundry.ensembles.base import (
     SingleFrameConfig,
     TmolBackrubConfig,
     TmolFastRelaxConfig,
+    normalize_active_region,
     parse_protocol_config,
     resolve_interface_active_region,
 )
@@ -51,7 +52,7 @@ from boundry.ensembles.tmol_backrub import TmolBackrubGenerator
 from boundry.ensembles.tmol_fastrelax import TmolFastRelaxGenerator
 from boundry.scoring.phase2 import (
     Phase2Config,
-    _score_function_for_pbt,
+    evaluate_pose_stack_energies,
     score_phase2_ensemble,
     settle_pose_stack,
     validate_phase2_mutation_targets,
@@ -141,8 +142,10 @@ def _generate_single_frame_ensemble(
     active_region: frozenset[int] | None = None,
     cache: EnsembleCache | None = None,
 ) -> EnsembleResult:
-    resolved_active = (
-        resolve_interface_active_region(prepared) if active_region is None else active_region
+    resolved_active = normalize_active_region(
+        prepared,
+        active_region,
+        default_radius_angstrom=12.0,
     )
     cache_key: str | None = None
     if cache is not None:
@@ -172,13 +175,7 @@ def _generate_single_frame_ensemble(
         else PoseStackBuilder.from_poses([settled_1] * proto_cfg.num_frames, device=device)
     )
 
-    sfxn = _score_function_for_pbt(pose_stack.packed_block_types, device)
-    wpsm = sfxn.render_whole_pose_scoring_module(pose_stack, cuda_graph=False)
-    if hasattr(wpsm, "_cpu_pair_shards"):
-        wpsm._cpu_pair_shards = 0
-    with torch.no_grad():
-        energies = wpsm(pose_stack.coords.detach().to(dtype=torch.float64)).detach()
-    frame_energies = tuple(float(val) for val in energies.tolist())
+    frame_energies = evaluate_pose_stack_energies(pose_stack, device)
 
     if cache is not None:
         assert cache_key is not None
@@ -415,7 +412,10 @@ def score_mutations(
     elif isinstance(proto_cfg, SingleFrameConfig) and cache_dir is None and proto_cfg.num_frames == 1:
         settle_cfg = (
             replace(config, max_min_iter=proto_cfg.settle_max_iter)
-            if phase2_config is None and proto_cfg.settle_max_iter != SingleFrameConfig().settle_max_iter
+            if (
+                config.max_min_iter == Phase2Config().max_min_iter
+                and proto_cfg.settle_max_iter != SingleFrameConfig().settle_max_iter
+            )
             else config
         )
         pose_stack = _settle_initial_pose_stack(prepared, settle_cfg, runtime.device)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Iterable
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
@@ -18,7 +17,7 @@ from boundry.core.prep import PreparedComplex
 from boundry.ensembles.base import (
     EnsembleResult,
     TmolBackrubConfig,
-    resolve_interface_active_region,
+    normalize_active_region,
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -28,13 +27,15 @@ from boundry.scoring.phase2 import (
     _map_pose_atoms_to_blocks,
     _pose_ca_atom_indices,
     _score_function_for_pbt,
+    evaluate_pose_stack_energies,
     settle_pose_stack,
 )
 from boundry.scoring.restraints import CaPairRestraints
 
-_CHIRAL_JUMP_PROB: float = 0.15
+_CHI_JUMP_PROB: float = 0.15
 _MIN_AXIS_NORM: float = 1e-8
-_EXCLUDED_CHI_NAME3S: frozenset[str] = frozenset({"GLY", "ALA", "PRO"})
+_EXCLUDED_CHI_NAME3S: frozenset[str] = frozenset({"GLY", "ALA", "PRO", "DPR"})
+_EXCLUDED_BACKRUB_END_NAME3S: frozenset[str] = frozenset({"PRO", "DPR"})
 
 
 @dataclass(frozen=True)
@@ -57,29 +58,6 @@ class _ChiBondMove:
     b_atom: int
     c_atom: int
     moved_atom_mask: torch.Tensor
-
-
-def _normalize_active_region(
-    active_region: Iterable[int],
-    n_blocks: int,
-) -> frozenset[int]:
-    if isinstance(active_region, (str, bytes)) or not isinstance(active_region, Iterable):
-        raise TypeError(
-            f"active_region must be an iterable of block indices, got {type(active_region).__name__}."
-        )
-    validated: list[int] = []
-    for raw_idx in active_region:
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
-            raise TypeError(
-                f"active_region indices must be integers, got {type(raw_idx).__name__}."
-            )
-        idx = int(raw_idx)
-        if not (0 <= idx < n_blocks):
-            raise ValueError(
-                f"active_region index {idx} out of valid block range [0, {n_blocks})."
-            )
-        validated.append(idx)
-    return frozenset(validated)
 
 
 def _validate_pose_stack_for_prepared(prepared: PreparedComplex, pose_stack: Any) -> None:
@@ -113,10 +91,29 @@ def enumerate_backrub_segments(
     min_s = int(min_sep)
     max_s = int(max_sep)
 
+    if active_region is None:
+        raise TypeError("active_region must be an iterable of block indices, got NoneType.")
+
     n_blocks = pose_stack.max_n_blocks
-    active_set = _normalize_active_region(active_region, n_blocks)
+    active_set = normalize_active_region(
+        prepared,
+        active_region,
+        default_radius_angstrom=12.0,
+    )
     if not active_set or n_blocks < min_s + 1:
         return []
+
+    if pose_stack.n_poses > 1:
+        bt_all = pose_stack.block_type_ind64
+        off_all = pose_stack.block_coord_offset64
+        if not (
+            torch.equal(bt_all, bt_all[0:1].expand_as(bt_all))
+            and torch.equal(off_all, off_all[0:1].expand_as(off_all))
+        ):
+            raise ValueError(
+                "enumerate_backrub_segments requires all poses in pose_stack to share identical "
+                "block_type_ind64 and block_coord_offset64."
+            )
 
     pbt = pose_stack.packed_block_types
     bt_ind0 = pose_stack.block_type_ind64[0].detach().to(device="cpu").tolist()
@@ -158,7 +155,10 @@ def enumerate_backrub_segments(
 
             bt_j = block_types_rt[j]
             assert bt_j is not None
-            if prepared.block_types[j].upper() == "PRO" or bt_j.name3 == "PRO":
+            if (
+                prepared.block_types[j].upper() in _EXCLUDED_BACKRUB_END_NAME3S
+                or bt_j.name3 in _EXCLUDED_BACKRUB_END_NAME3S
+            ):
                 continue
 
             moved_mask = torch.zeros((max_pose_atoms,), dtype=torch.bool, device=device)
@@ -549,7 +549,7 @@ class TmolBackrubGenerator:
                     else:
                         is_jump = (
                             torch.rand((n_frames,), generator=gen, device=device)
-                            < _CHIRAL_JUMP_PROB
+                            < _CHI_JUMP_PROB
                         )
                         gauss = (
                             torch.randn(
@@ -659,14 +659,16 @@ class TmolBackrubGenerator:
             xi = torch.where(active_3d, xi, torch.zeros_like(xi))
             mean_fwd = current_coords - tau * g_curr
             proposed = torch.where(active_3d, mean_fwd + sigma * xi, current_coords)
+            prop_finite = torch.isfinite(proposed).all(dim=(-2, -1))
+            safe_proposed = torch.where(prop_finite[:, None, None], proposed, current_coords)
 
             e_prop, g_prop = _eval_mala_energy_and_grad(
-                proposed, wpsm, restraints, frame_indices, ca_atom_indices_2d, active_coord_mask
+                safe_proposed, wpsm, restraints, frame_indices, ca_atom_indices_2d, active_coord_mask
             )
 
             with torch.no_grad():
-                fwd_diff = torch.where(active_3d, proposed - mean_fwd, 0.0).to(torch.float64)
-                mean_rev = proposed - tau * g_prop
+                fwd_diff = torch.where(active_3d, safe_proposed - mean_fwd, 0.0).to(torch.float64)
+                mean_rev = safe_proposed - tau * g_prop
                 rev_diff = torch.where(active_3d, current_coords - mean_rev, 0.0).to(torch.float64)
                 log_q_fwd = -(fwd_diff * fwd_diff).sum(dim=(-2, -1)) / denom
                 log_q_rev = -(rev_diff * rev_diff).sum(dim=(-2, -1)) / denom
@@ -675,7 +677,8 @@ class TmolBackrubGenerator:
                     + (log_q_rev - log_q_fwd)
                 )
                 valid_prop = (
-                    torch.isfinite(e_prop)
+                    prop_finite
+                    & torch.isfinite(e_prop)
                     & torch.isfinite(g_prop.reshape(n_frames, -1)).all(dim=-1)
                     & torch.isfinite(log_alpha)
                 )
@@ -686,7 +689,7 @@ class TmolBackrubGenerator:
                 accept = valid_prop & (
                     (log_alpha >= 0.0) | (torch.log(u_acc) < log_alpha)
                 )
-                current_coords = torch.where(accept[:, None, None], proposed, current_coords)
+                current_coords = torch.where(accept[:, None, None], safe_proposed, current_coords)
                 e_curr = torch.where(accept, e_prop, e_curr)
                 g_curr = torch.where(accept[:, None, None], g_prop, g_curr)
 
@@ -710,12 +713,11 @@ class TmolBackrubGenerator:
 
         target_device = _coerce_device(device)
         n_blocks = len(prepared.numbering_map)
-        if active_region is None:
-            resolved_active = resolve_interface_active_region(
-                prepared, radius_angstrom=self.config.active_region_radius_angstrom
-            )
-        else:
-            resolved_active = _normalize_active_region(active_region, n_blocks)
+        resolved_active = normalize_active_region(
+            prepared,
+            active_region,
+            default_radius_angstrom=self.config.active_region_radius_angstrom,
+        )
 
         cache_key: str | None = None
         if cache is not None:
@@ -786,12 +788,7 @@ class TmolBackrubGenerator:
             )
 
         final_ps = attr.evolve(pose_stack, coords=final_coords.detach())
-        wpsm_full = _disable_cpu_pair_shards(
-            sfxn.render_whole_pose_scoring_module(final_ps, cuda_graph=False)
-        )
-        with torch.no_grad():
-            energies_t = wpsm_full(final_ps.coords.detach().to(torch.float64)).detach()
-        frame_energies = tuple(float(val) for val in energies_t.tolist())
+        frame_energies = evaluate_pose_stack_energies(final_ps, target_device, sfxn=sfxn)
 
         if cache is not None:
             assert cache_key is not None

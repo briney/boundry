@@ -18,7 +18,7 @@ import torch
 
 from boundry.core.prep import PreparedComplex
 
-_CACHE_VERSION = "v1"
+_CACHE_VERSION = "v2"
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -85,11 +85,16 @@ class EnsembleCache:
             ),
         }
 
-        structure_json = json.dumps(structure_payload, sort_keys=True, separators=(",", ":"))
-        config_json = json.dumps(dict(cache_config_dict), sort_keys=True, separators=(",", ":"))
+        structure_json = json.dumps(
+            structure_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        config_json = json.dumps(
+            dict(cache_config_dict), sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
         active_json = json.dumps(
             sorted({int(idx) for idx in active_region_indices}),
             separators=(",", ":"),
+            allow_nan=False,
         )
 
         hasher = hashlib.sha256()
@@ -144,6 +149,12 @@ class EnsembleCache:
             pose_stack.block_type_ind.detach().to(device="cpu", dtype=torch.int32).numpy(),
             dtype=np.int32,
         )
+        irc_np = np.ascontiguousarray(
+            pose_stack.inter_residue_connections.detach()
+            .to(device="cpu", dtype=torch.int32)
+            .numpy(),
+            dtype=np.int32,
+        )
 
         meta_payload = {
             "cache_version": _CACHE_VERSION,
@@ -170,6 +181,7 @@ class EnsembleCache:
                     coords=coords_np,
                     block_coord_offset=offset_np,
                     block_type_ind=bt_ind_np,
+                    inter_residue_connections=irc_np,
                     frame_energies=energies_np,
                 )
                 npz_handle.flush()
@@ -236,12 +248,19 @@ class EnsembleCache:
         n_blocks = len(prepared.numbering_map)
         try:
             with np.load(tensors_path, allow_pickle=False) as archive:
-                required = {"coords", "block_coord_offset", "block_type_ind", "frame_energies"}
+                required = {
+                    "coords",
+                    "block_coord_offset",
+                    "block_type_ind",
+                    "inter_residue_connections",
+                    "frame_energies",
+                }
                 if not required.issubset(archive.files):
                     return None
                 coords_raw = archive["coords"]
                 offset_raw = archive["block_coord_offset"]
                 bt_ind_raw = archive["block_type_ind"]
+                irc_raw = archive["inter_residue_connections"]
                 energies_raw = archive["frame_energies"]
         except (OSError, ValueError, EOFError, zipfile.BadZipFile, KeyError):
             return None
@@ -255,6 +274,10 @@ class EnsembleCache:
             or offset_raw.shape != (num_frames, n_blocks)
             or bt_ind_raw.dtype.kind not in ("i", "u")
             or bt_ind_raw.shape != (num_frames, n_blocks)
+            or irc_raw.dtype.kind not in ("i", "u")
+            or irc_raw.ndim != 4
+            or irc_raw.shape[:2] != (num_frames, n_blocks)
+            or irc_raw.shape[3] != 2
             or energies_raw.dtype.kind not in ("f", "i", "u")
             or energies_raw.shape != (num_frames,)
         ):
@@ -263,6 +286,7 @@ class EnsembleCache:
         coords_np = np.ascontiguousarray(coords_raw, dtype=np.float32)
         offset_np = np.ascontiguousarray(offset_raw, dtype=np.int64)
         bt_ind_np = np.ascontiguousarray(bt_ind_raw, dtype=np.int64)
+        irc_np = np.ascontiguousarray(irc_raw, dtype=np.int64)
         energies_np = np.ascontiguousarray(energies_raw, dtype=np.float64)
 
         if not (np.isfinite(coords_np).all() and np.isfinite(energies_np).all()):
@@ -286,6 +310,19 @@ class EnsembleCache:
         base_ps = build_pose_stack_from_prepared(prepared, base_coords, target_device)
 
         base_pbt = base_ps.packed_block_types
+        max_conn = int(base_pbt.max_n_conn)
+        if irc_np.shape[2] != max_conn:
+            return None
+
+        irc_blocks = irc_np[..., 0]
+        irc_conns = irc_np[..., 1]
+        if irc_np.size > 0 and not bool(
+            np.all((irc_blocks == -1) | ((irc_blocks >= 0) & (irc_blocks < n_blocks)))
+            and np.all((irc_conns == -1) | ((irc_conns >= 0) & (irc_conns < max_conn)))
+            and np.all((irc_blocks < 0) | (irc_conns >= 0))
+        ):
+            return None
+
         base_idx_by_name = {
             bt.name: idx for idx, bt in enumerate(base_pbt.active_block_types)
         }
@@ -310,6 +347,24 @@ class EnsembleCache:
             if (block_offsets < 0).any() or (block_offsets + block_n_atoms > coords_np.shape[1]).any():
                 return None
 
+        if irc_np.size > 0:
+            base_n_conn = base_pbt.n_conn.detach().to(device="cpu").numpy().astype(np.int64)
+            block_n_conn = np.where(
+                valid_block_mask,
+                base_n_conn[np.maximum(remapped_bt_ind, 0)],
+                0,
+            )
+            connected_mask = irc_blocks >= 0
+            if connected_mask.any():
+                p_idx, b_idx, c_idx = np.nonzero(connected_mask)
+                partner_b = irc_blocks[p_idx, b_idx, c_idx]
+                partner_c = irc_conns[p_idx, b_idx, c_idx]
+                if not bool(
+                    np.all(c_idx < block_n_conn[p_idx, b_idx])
+                    and np.all(partner_c < block_n_conn[p_idx, partner_b])
+                ):
+                    return None
+
         broadcast_ps = (
             base_ps
             if num_frames == 1
@@ -321,6 +376,8 @@ class EnsembleCache:
         offset32_t = offset64_t.to(dtype=torch.int32)
         bt64_t = torch.as_tensor(remapped_bt_ind, dtype=torch.int64, device=target_device)
         bt32_t = bt64_t.to(dtype=torch.int32)
+        irc64_t = torch.as_tensor(irc_np, dtype=torch.int64, device=target_device)
+        irc32_t = irc64_t.to(dtype=torch.int32)
 
         n_cached_atoms = int(coords_t.shape[1])
         new_pdb_info = attr.evolve(
@@ -332,15 +389,26 @@ class EnsembleCache:
                 broadcast_ps.pdb_info.atom_b_factor, num_frames, n_cached_atoms
             ),
         )
-        restored_ps = attr.evolve(
-            broadcast_ps,
-            coords=coords_t,
-            block_coord_offset=offset32_t,
-            block_coord_offset64=offset64_t,
-            block_type_ind=bt32_t,
-            block_type_ind64=bt64_t,
-            pdb_info=new_pdb_info,
-        )
+        evolve_kwargs: dict[str, Any] = {
+            "coords": coords_t,
+            "block_coord_offset": offset32_t,
+            "block_coord_offset64": offset64_t,
+            "block_type_ind": bt32_t,
+            "block_type_ind64": bt64_t,
+            "pdb_info": new_pdb_info,
+        }
+        if not torch.equal(irc32_t, broadcast_ps.inter_residue_connections):
+            rebuilt_bondsep = PoseStackBuilder._inter_block_bondsep_from_connections(
+                base_pbt,
+                bt64_t,
+                bt64_t >= 0,
+                irc64_t,
+            )
+            evolve_kwargs["inter_residue_connections"] = irc32_t
+            evolve_kwargs["inter_residue_connections64"] = irc64_t
+            evolve_kwargs["inter_block_bondsep"] = rebuilt_bondsep
+
+        restored_ps = attr.evolve(broadcast_ps, **evolve_kwargs)
         return restored_ps, tuple(float(val) for val in energies_np.tolist())
 
 

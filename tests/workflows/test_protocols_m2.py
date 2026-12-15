@@ -301,3 +301,44 @@ def test_score_mutations_merges_phase2_override_preserving_caller_fields_and_val
     assert merged.fa_rep_ramp == (0.10, 0.55, 1.0)
     assert merged.perturbation_sigma_angstrom == 0.15
     assert merged.seed == 5
+
+
+def test_score_mutations_single_frame_honors_settle_max_iter_with_non_default_batch(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    captured_settle_iters: list[int] = []
+    orig_settle = score_module._settle_initial_pose_stack
+
+    def _spy_settle(prepared, config, device):
+        captured_settle_iters.append(config.max_min_iter)
+        return orig_settle(prepared, config, device)
+
+    monkeypatch.setattr(score_module, "_settle_initial_pose_stack", _spy_settle)
+
+    # SingleFrameConfig(settle_max_iter=50) honored when Phase2Config leaves max_min_iter at default.
+    res1 = boundry.score_mutations(
+        spec,
+        ["H:A3A"],
+        protocol=SingleFrameConfig(settle_max_iter=50),
+        phase2_config=Phase2Config(max_poses_per_batch=2),
+        device="cpu",
+    )
+    assert len(res1) == 1
+    assert captured_settle_iters[-1] == 50
+
+    # Explicit non-default Phase2Config(max_min_iter=15) still governs initial settle (M1 compat).
+    res2 = boundry.score_mutations(
+        spec,
+        ["H:A3A"],
+        protocol=SingleFrameConfig(settle_max_iter=50),
+        phase2_config=Phase2Config(max_min_iter=15, max_poses_per_batch=2),
+        device="cpu",
+    )
+    assert len(res2) == 1
+    assert captured_settle_iters[-1] == 15

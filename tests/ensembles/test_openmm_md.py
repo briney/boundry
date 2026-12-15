@@ -871,3 +871,150 @@ def test_openmm_md_tip3pfb_r0_zero_restraints_and_chain_break(tmp_path: Path):
     assert np.isfinite(res.frame_energies[0])
 
 
+def test_openmm_md_xray_his_ensemble_cache_roundtrip_and_chain_alignment_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _require_openmm()
+    from boundry.scoring.phase2 import build_pose_stack_from_prepared
+
+    pdb_path = tmp_path / "xray_his_cache.pdb"
+    pdb_path.write_text("\n".join(_HIS_DISULFIDE_PDB_LINES) + "\n")
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        )
+    )
+    device = torch.device("cpu")
+
+    # Verify prepared starts as unprotonated X-ray HIS (tmol defaults to HIS/HIE, no HD1).
+    base_ps = build_pose_stack_from_prepared(
+        prepared,
+        torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32),
+        device,
+    )
+    assert base_ps.packed_block_types.active_block_types[
+        int(base_ps.block_type_ind64[0, 1].item())
+    ].name == "HIS"
+
+    cache = EnsembleCache(tmp_path / "xray_his_cache")
+    cfg = OpenMMMdConfig(
+        solvent="gbn2",
+        num_frames=2,
+        equilibration_steps=5,
+        production_steps=10,
+        settle_max_iter=8,
+        seed=1,
+    )
+    res1 = OpenMMMdGenerator(cfg).generate(prepared, device, cache=cache)
+    assert res1.cache_hit is False
+    assert res1.cache_key is not None
+    assert res1.pose_stack.n_poses == 2
+    pbt = res1.pose_stack.packed_block_types
+    traj_his_name = pbt.active_block_types[
+        int(res1.pose_stack.block_type_ind64[0, 1].item())
+    ].name
+    assert traj_his_name in {"HIS", "HIS_D"}
+    assert traj_his_name == "HIS_D"
+
+    import boundry.ensembles.openmm_md as openmm_md_mod
+
+    def _forbid_openmm(*_args, **_kwargs):
+        raise AssertionError("OpenMM must not run on warm EnsembleCache hit!")
+
+    monkeypatch.setattr(openmm_md_mod, "_import_openmm", _forbid_openmm)
+    res2 = OpenMMMdGenerator(cfg).generate(prepared, device, cache=cache)
+    assert res2.cache_hit is True
+    assert res2.cache_key == res1.cache_key
+    assert res2.frame_energies == res1.frame_energies
+    assert torch.equal(res2.pose_stack.coords, res1.pose_stack.coords)
+    assert torch.equal(res2.pose_stack.block_type_ind64, res1.pose_stack.block_type_ind64)
+    assert torch.equal(res2.pose_stack.block_coord_offset64, res1.pose_stack.block_coord_offset64)
+    assert torch.equal(
+        res2.pose_stack.inter_residue_connections,
+        res1.pose_stack.inter_residue_connections,
+    )
+    assert torch.equal(
+        res2.pose_stack.inter_residue_connections64,
+        res1.pose_stack.inter_residue_connections64,
+    )
+    assert torch.equal(
+        res2.pose_stack.inter_block_bondsep.near_blocks,
+        res1.pose_stack.inter_block_bondsep.near_blocks,
+    )
+    assert torch.equal(
+        res2.pose_stack.inter_block_bondsep.bondsep,
+        res1.pose_stack.inter_block_bondsep.bondsep,
+    )
+
+    p2_res, p2_stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=res2.pose_stack,
+        mutation_sets=[parse_mutation_set("H:H2A")],
+        config=Phase2Config(max_min_iter=5, seed=1),
+        device=device,
+    )
+    assert len(p2_res) == 1
+    assert np.isfinite(p2_res[0].ddg_raw)
+    assert p2_stats.max_abs_exterior_drift == 0.0
+    monkeypatch.undo()
+
+    # Chain-ID alignment guard rejects mismatched 1-char chain ID from OpenMM topology.
+    import openmm
+    from openmm import app, unit
+
+    class _BadChain:
+        def __init__(self, cid: str) -> None:
+            self.id = cid
+
+    class _BadRes:
+        def __init__(self, orig_res, cid: str) -> None:
+            self.id = orig_res.id
+            self.insertionCode = orig_res.insertionCode
+            self.chain = _BadChain(cid)
+            self.name = orig_res.name
+            self._orig = orig_res
+
+        def atoms(self):
+            return self._orig.atoms()
+
+    class _BadTopology:
+        def __init__(self, orig_top) -> None:
+            self._orig = orig_top
+
+        def residues(self):
+            orig_list = list(self._orig.residues())
+            return [_BadRes(orig_list[0], "Z"), *orig_list[1:]]
+
+    class _WrappedModeller:
+        def __init__(self, topology, positions) -> None:
+            self._inner = app.Modeller(topology, positions)
+            self.topology = self._inner.topology
+
+        @property
+        def positions(self):
+            return self._inner.positions
+
+        def addHydrogens(self, ff, pH=7.0):
+            self._inner.addHydrogens(ff, pH=pH)
+            self.topology = _BadTopology(self._inner.topology)
+
+    class _WrappedApp:
+        def __getattr__(self, name):
+            if name == "Modeller":
+                return _WrappedModeller
+            return getattr(app, name)
+
+    import pdbfixer
+
+    monkeypatch.setattr(
+        openmm_md_mod,
+        "_import_openmm",
+        lambda: (openmm, _WrappedApp(), unit, pdbfixer),
+    )
+    with pytest.raises(RuntimeError, match="misaligned with prepared.numbering_map"):
+        OpenMMMdGenerator(cfg).generate(prepared, device)
+
+

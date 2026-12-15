@@ -11,7 +11,7 @@ import torch
 from boundry.core.errors import ResidueNotFoundError, ValidationError
 from boundry.core.prep import PreparedComplex, prepare_complex
 from boundry.core.types import ComplexSpec, HetatmPolicy, ResidueId
-from boundry.ensembles import (
+from boundry.ensembles.base import (
     EnsembleGenerator,
     EnsembleResult,
     OpenMMMdConfig,
@@ -20,6 +20,7 @@ from boundry.ensembles import (
     SingleFrameConfig,
     TmolBackrubConfig,
     TmolFastRelaxConfig,
+    normalize_active_region,
     parse_protocol_config,
     resolve_interface_active_region,
 )
@@ -309,3 +310,15 @@ def test_resolve_interface_active_region_12a_and_explicit_residues(
     assert offset_nmap.to_index(ResidueId("A", 1)) in boundary_active
     assert offset_nmap.to_index(ResidueId("A", 2)) not in boundary_active
     assert offset_nmap.to_index(ResidueId("H", 1)) in boundary_active
+
+    # normalize_active_region handles None default radius, explicit iterables, and invalid inputs.
+    assert normalize_active_region(prepared, None, default_radius_angstrom=12.0) == active
+    assert normalize_active_region(prepared, [0, 2, 0], default_radius_angstrom=12.0) == frozenset(
+        {0, 2}
+    )
+    with pytest.raises(TypeError):
+        normalize_active_region(prepared, "01", default_radius_angstrom=12.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        normalize_active_region(prepared, [True], default_radius_angstrom=12.0)
+    with pytest.raises(ValueError):
+        normalize_active_region(prepared, [len(nmap)], default_radius_angstrom=12.0)

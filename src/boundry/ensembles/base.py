@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from numbers import Integral, Real
@@ -658,6 +658,42 @@ def resolve_interface_active_region(
     selected_para = torch.unique(para_blocks[para_hit]).tolist()
     selected_anti = torch.unique(anti_blocks[anti_hit]).tolist()
     return frozenset(selected_para) | frozenset(selected_anti)
+
+
+def normalize_active_region(
+    prepared: PreparedComplex,
+    active_region: Iterable[int] | None,
+    *,
+    default_radius_angstrom: float,
+) -> frozenset[int]:
+    """Resolve default active region when ``None`` or validate explicit block indices."""
+    if not isinstance(prepared, PreparedComplex):
+        raise TypeError(
+            f"prepared must be a PreparedComplex, got {type(prepared).__name__}."
+        )
+    if active_region is None:
+        return resolve_interface_active_region(
+            prepared, radius_angstrom=default_radius_angstrom
+        )
+    if isinstance(active_region, (str, bytes)) or not isinstance(active_region, Iterable):
+        raise TypeError(
+            f"active_region must be an iterable of block indices, got {type(active_region).__name__}."
+        )
+
+    n_blocks = len(prepared.numbering_map)
+    validated: list[int] = []
+    for raw_idx in active_region:
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
+            raise TypeError(
+                f"active_region indices must be integers, got {type(raw_idx).__name__}."
+            )
+        idx = int(raw_idx)
+        if not (0 <= idx < n_blocks):
+            raise ValueError(
+                f"active_region index {idx} out of valid block range [0, {n_blocks})."
+            )
+        validated.append(idx)
+    return frozenset(validated)
 
 
 @dataclass(frozen=True)

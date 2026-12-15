@@ -76,7 +76,7 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 ```
 
 - `ddg_raw`: Mean interface binding ddG in REU (`dG_bind(mut) - dG_bind(wt)`). Negative values indicate predicted affinity improvement.
-- `ddg_gam`: Reserved calibration field (`null` in Milestone 1).
+- `ddg_gam`: Reserved calibration field (`null` until GAM calibration artifacts are loaded).
 - `ddg_stability_raw`: Mean unbound monomer stability delta in REU (`E_unbound(mut) - E_unbound(wt)`).
 - `per_term_interface_deltas`: Per-term mean interface deltas excluding strictly intra-molecular/1-body terms and `constraint`.
 - `per_term_stability_deltas`: Per-term mean unbound stability deltas across all score types excluding `constraint`.

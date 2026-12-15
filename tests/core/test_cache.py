@@ -286,3 +286,133 @@ def test_ensemble_cache_key_invariance_and_invalidation(
     bad_meta["num_frames"] = 999
     meta_path.write_text(json.dumps(bad_meta))
     assert cache.get(key_a_1, prepared, device) is None
+
+    # Stale v1 cache metadata misses cleanly.
+    stale_meta = json.loads(meta_bytes.decode("utf-8"))
+    stale_meta["cache_version"] = "v1"
+    meta_path.write_text(json.dumps(stale_meta))
+    assert cache.get(key_a_1, prepared, device) is None
+
+    # Config dict containing NaN is rejected by allow_nan=False.
+    with pytest.raises(ValueError):
+        cache.compute_key(prepared, {"bad_float": float("nan")}, active)
+
+
+def test_ensemble_cache_restores_divergent_inter_residue_connections_and_bondsep(
+    tmp_path: Path,
+):
+    pdb_path = tmp_path / "conn_break.pdb"
+    pdb_path.write_text(
+        """\
+ATOM      1  N   SER H   1       0.000  -0.000   0.000  1.00  0.00           N  
+ATOM      2  CA  SER H   1       1.458   0.000   0.000  1.00  0.00           C  
+ATOM      3  C   SER H   1       2.009   1.420   0.000  1.00  0.00           C  
+ATOM      4  O   SER H   1       1.540   2.278  -0.748  1.00  0.00           O  
+ATOM      5  CB  SER H   1       1.980  -0.754  -1.207  1.00  0.00           C  
+ATOM      6  OG  SER H   1       0.925  -1.243  -1.989  1.00  0.00           O  
+ATOM      7  N   ALA H   2       3.007   1.662   0.843  1.00  0.00           N  
+ATOM      8  CA  ALA H   2       3.624   2.980   0.942  1.00  0.00           C  
+ATOM      9  C   ALA H   2       5.143   2.875   0.976  1.00  0.00           C  
+ATOM     10  O   ALA H   2       5.702   2.041   1.688  1.00  0.00           O  
+ATOM     11  CB  ALA H   2       3.115   3.717   2.182  1.00  0.00           C  
+ATOM     12  N   GLY H   3       5.807   3.727   0.202  1.00  0.00           N  
+ATOM     13  CA  GLY H   3       7.264   3.732   0.142  1.00  0.00           C  
+ATOM     14  C   GLY H   3       7.813   5.151   0.211  1.00  0.00           C  
+ATOM     15  O   GLY H   3       7.313   6.054  -0.459  1.00  0.00           O  
+TER
+ATOM     16  N   ALA A   1       5.500   3.200  -3.500  1.00  0.00           N  
+ATOM     17  CA  ALA A   1       6.958   3.200  -3.500  1.00  0.00           C  
+ATOM     18  C   ALA A   1       7.509   4.620  -3.500  1.00  0.00           C  
+ATOM     19  O   ALA A   1       7.040   5.478  -4.248  1.00  0.00           O  
+ATOM     20  CB  ALA A   1       7.480   2.446  -4.707  1.00  0.00           C  
+END
+"""
+    )
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    device = torch.device("cpu")
+    base_coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    ps_conn = build_pose_stack_from_prepared(prepared, base_coords, device)
+
+    # Sever the H:2 -> H:3 polymer connection so inter_residue_connections and bondsep diverge from base_ps.
+    res_not_conn = torch.zeros((1, len(prepared.numbering_map), 2), dtype=torch.bool)
+    res_not_conn[0, 1, 1] = True
+    res_not_conn[0, 2, 0] = True
+    ps_severed = tmol.pose_stack_from_atom_array(
+        prepared.atom_array,
+        optimize_hydrogens=False,
+        res_not_connected=res_not_conn,
+        device=device,
+    )
+    multi_ps = PoseStackBuilder.from_poses([ps_conn, ps_severed], device=device)
+    assert not torch.equal(
+        multi_ps.inter_residue_connections[1],
+        ps_conn.inter_residue_connections[0],
+    )
+    assert not torch.equal(
+        multi_ps.inter_block_bondsep.to_dense()[1],
+        ps_conn.inter_block_bondsep.to_dense()[0],
+    )
+
+    sfxn = tmol.beta2016_score_function(device=device)
+    orig_energies = tuple(
+        float(val)
+        for val in sfxn.render_whole_pose_scoring_module(multi_ps, cuda_graph=False)(
+            multi_ps.coords.detach().to(torch.float64)
+        )
+        .detach()
+        .tolist()
+    )
+    assert abs(orig_energies[0] - orig_energies[1]) > 1.0
+
+    cache = EnsembleCache(tmp_path / "irc_cache")
+    active = resolve_interface_active_region(prepared, radius_angstrom=12.0)
+    key = cache.compute_key(prepared, {"tag": "severed_conn"}, active)
+    cache.put(key, prepared, multi_ps, orig_energies, metadata={})
+
+    loaded = cache.get(key, prepared, device)
+    assert loaded is not None
+    loaded_ps, loaded_energies = loaded
+    assert loaded_energies == orig_energies
+    assert torch.equal(loaded_ps.inter_residue_connections, multi_ps.inter_residue_connections)
+    assert torch.equal(
+        loaded_ps.inter_residue_connections64, multi_ps.inter_residue_connections64
+    )
+    assert torch.equal(
+        loaded_ps.inter_block_bondsep.near_blocks,
+        multi_ps.inter_block_bondsep.near_blocks,
+    )
+    assert torch.equal(
+        loaded_ps.inter_block_bondsep.bondsep,
+        multi_ps.inter_block_bondsep.bondsep,
+    )
+    assert torch.equal(
+        loaded_ps.inter_block_bondsep.to_dense(),
+        multi_ps.inter_block_bondsep.to_dense(),
+    )
+
+    reloaded_energies = (
+        sfxn.render_whole_pose_scoring_module(loaded_ps, cuda_graph=False)(
+            loaded_ps.coords.detach().to(torch.float64)
+        )
+        .detach()
+        .tolist()
+    )
+    assert reloaded_energies == pytest.approx(list(orig_energies), abs=1e-6)
+
+    # Corrupted out-of-bounds or missing inter_residue_connections must trigger clean cache miss.
+    tensors_path = cache.cache_dir / f"{key}.tensors.npz"
+    with np.load(tensors_path, allow_pickle=False) as archive:
+        saved = {name: archive[name] for name in archive.files}
+
+    bad_irc = saved["inter_residue_connections"].copy()
+    bad_irc[0, 0, 0, 0] = 999
+    with open(tensors_path, "wb") as handle:
+        np.savez(handle, **{**saved, "inter_residue_connections": bad_irc})
+    assert cache.get(key, prepared, device) is None
+
+    without_irc = {k: v for k, v in saved.items() if k != "inter_residue_connections"}
+    with open(tensors_path, "wb") as handle:
+        np.savez(handle, **without_irc)
+    assert cache.get(key, prepared, device) is None

@@ -678,3 +678,90 @@ END
         dslf_settled.coords.expand(2, -1, -1),
     )
 
+
+def test_tmol_backrub_mala_rejects_nonfinite_proposals_before_wpsm_and_uniform_guard(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from tmol.pose._pose_stack_builder import PoseStackBuilder
+
+    import boundry.ensembles.tmol_backrub as backrub_mod
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=mini_interface_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        )
+    )
+    device = torch.device("cpu")
+    restricted_active = frozenset({1, 2, 3, 4})
+    base_coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    settled_ref = settle_pose_stack(
+        prepared, base_coords, Phase2Config(max_min_iter=10), device
+    )
+
+    # Spy on _eval_mala_energy_and_grad to assert non-finite coords NEVER reach wpsm.
+    orig_eval = backrub_mod._eval_mala_energy_and_grad
+    saw_nonfinite_input = False
+
+    def _spy_eval(coords, *args, **kwargs):
+        nonlocal saw_nonfinite_input
+        if not bool(torch.isfinite(coords).all().item()):
+            saw_nonfinite_input = True
+        return orig_eval(coords, *args, **kwargs)
+
+    monkeypatch.setattr(backrub_mod, "_eval_mala_energy_and_grad", _spy_eval)
+
+    # Huge mala_step_size overflows float32 proposal to +-Inf/NaN; must cleanly reject without corrupting coords.
+    huge_res = TmolBackrubGenerator(
+        TmolBackrubConfig(
+            num_frames=2,
+            sampler="mala",
+            num_steps=3,
+            mala_step_size=1e38,
+            settle_max_iter=10,
+            seed=19,
+        )
+    ).generate(prepared, device, active_region=restricted_active)
+    assert not saw_nonfinite_input
+    assert bool(torch.isfinite(huge_res.pose_stack.coords).all().item())
+    assert all(np.isfinite(e) for e in huge_res.frame_energies)
+    assert torch.equal(huge_res.pose_stack.coords, settled_ref.coords.expand(2, -1, -1))
+
+    # Also test explicit NaN gradient returned from _eval_mala_energy_and_grad.
+    def _nan_grad_eval(coords, *args, **kwargs):
+        if not bool(torch.isfinite(coords).all().item()):
+            raise AssertionError("Non-finite coordinates leaked into _eval_mala_energy_and_grad!")
+        e, g = orig_eval(coords, *args, **kwargs)
+        bad_g = g.clone()
+        bad_g[0, 0, 0] = float("nan")
+        return e, bad_g
+
+    monkeypatch.setattr(backrub_mod, "_eval_mala_energy_and_grad", _nan_grad_eval)
+    nan_res = TmolBackrubGenerator(
+        TmolBackrubConfig(
+            num_frames=2,
+            sampler="mala",
+            num_steps=3,
+            mala_step_size=1e-4,
+            settle_max_iter=10,
+            seed=23,
+        )
+    ).generate(prepared, device, active_region=restricted_active)
+    assert bool(torch.isfinite(nan_res.pose_stack.coords).all().item())
+    assert all(np.isfinite(e) for e in nan_res.frame_energies)
+    assert torch.equal(nan_res.pose_stack.coords[0], settled_ref.coords[0])
+    monkeypatch.undo()
+
+    # enumerate_backrub_segments rejects heterogeneous multi-frame stacks (e.g. shifted offsets).
+    ps_single = build_pose_stack_from_prepared(prepared, base_coords, device)
+    shifted_ps = PoseStackBuilder.from_poses([ps_single, ps_single], device=device)
+    shifted_ps.block_coord_offset64[1, -1] = shifted_ps.block_coord_offset64[1, -1] + 1
+    with pytest.raises(ValueError, match="block_type_ind64"):
+        enumerate_backrub_segments(
+            prepared,
+            shifted_ps,
+            frozenset(range(len(prepared.numbering_map))),
+        )
+

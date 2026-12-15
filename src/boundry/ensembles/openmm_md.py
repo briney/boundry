@@ -5,9 +5,8 @@ from __future__ import annotations
 import os
 import tempfile
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
-from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,7 @@ from boundry.ensembles.base import (
     EnsembleResult,
     OpenMMMdConfig,
     OpenMMMdFastRelaxConfig,
-    resolve_interface_active_region,
+    normalize_active_region,
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -40,6 +39,7 @@ from boundry.scoring.phase2 import (
     _register_param_db,
     _resolve_batch_size,
     _score_function_for_pbt,
+    evaluate_pose_stack_energies,
 )
 from boundry.scoring.restraints import CaPairRestraints
 
@@ -68,29 +68,6 @@ def _import_openmm() -> tuple[Any, Any, Any, Any]:
             hint="Install OpenMM extras via: pip install 'boundry[md]'",
         ) from exc
     return openmm, app, unit, pdbfixer
-
-
-def _normalize_active_region(
-    active_region: Iterable[int],
-    n_blocks: int,
-) -> frozenset[int]:
-    if isinstance(active_region, (str, bytes)) or not isinstance(active_region, Iterable):
-        raise TypeError(
-            f"active_region must be an iterable of block indices, got {type(active_region).__name__}."
-        )
-    validated: list[int] = []
-    for raw_idx in active_region:
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, Integral):
-            raise TypeError(
-                f"active_region indices must be integers, got {type(raw_idx).__name__}."
-            )
-        idx = int(raw_idx)
-        if not (0 <= idx < n_blocks):
-            raise ValueError(
-                f"active_region index {idx} out of valid block range [0, {n_blocks})."
-            )
-        validated.append(idx)
-    return frozenset(validated)
 
 
 def _openmm_nonzero_seed(seed: int, offset: int = 0) -> int:
@@ -624,17 +601,6 @@ def _settle_built_pose_stack(
     return attr.evolve(combined, coords=combined.coords.detach())
 
 
-def _evaluate_full_energies(pose_stack: Any, device: torch.device) -> tuple[float, ...]:
-    """Evaluate unmasked full-weight beta2016 energies in float64."""
-    sfxn = _score_function_for_pbt(pose_stack.packed_block_types, device)
-    wpsm = sfxn.render_whole_pose_scoring_module(pose_stack, cuda_graph=False)
-    if hasattr(wpsm, "_cpu_pair_shards"):
-        wpsm._cpu_pair_shards = 0
-    with torch.no_grad():
-        energies = wpsm(pose_stack.coords.detach().to(dtype=torch.float64)).detach()
-    return tuple(float(val) for val in energies.tolist())
-
-
 class OpenMMMdGenerator:
     """Protocol A Phase-1 conformational ensemble generator (restrained OpenMM MD + tmol settle)."""
 
@@ -689,7 +655,11 @@ class OpenMMMdGenerator:
             )
         for b_idx, res in enumerate(solute_residues_omm):
             rid = prepared.numbering_map.to_residue_id(b_idx)
-            if int(res.id) != rid.resseq or res.insertionCode.strip() != rid.icode:
+            if (
+                int(res.id) != rid.resseq
+                or res.insertionCode.strip() != rid.icode
+                or (len(rid.chain) == 1 and res.chain.id.strip() != rid.chain)
+            ):
                 raise RuntimeError(
                     f"OpenMM residue {b_idx} ({res.chain.id}:{res.id}{res.insertionCode.strip()}) "
                     f"misaligned with prepared.numbering_map ({rid.format()})."
@@ -861,13 +831,11 @@ class OpenMMMdGenerator:
             raise TypeError(f"cache must be an EnsembleCache or None, got {type(cache).__name__}.")
 
         target_device = _coerce_device(device)
-        n_blocks = len(prepared.numbering_map)
-        if active_region is None:
-            resolved_active = resolve_interface_active_region(
-                prepared, radius_angstrom=self.config.active_region_radius_angstrom
-            )
-        else:
-            resolved_active = _normalize_active_region(active_region, n_blocks)
+        resolved_active = normalize_active_region(
+            prepared,
+            active_region,
+            default_radius_angstrom=self.config.active_region_radius_angstrom,
+        )
 
         cache_key: str | None = None
         if cache is not None:
@@ -903,7 +871,7 @@ class OpenMMMdGenerator:
             settle_max_iter=self.config.settle_max_iter,
             target_device=target_device,
         )
-        frame_energies = _evaluate_full_energies(settled_ps, target_device)
+        frame_energies = evaluate_pose_stack_energies(settled_ps, target_device)
 
         if cache is not None:
             assert cache_key is not None

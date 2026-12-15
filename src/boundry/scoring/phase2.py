@@ -6,7 +6,7 @@ import inspect
 import math
 import weakref
 from collections import defaultdict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Any
@@ -297,7 +297,7 @@ class Phase2Config:
         object.__setattr__(self, "seed", int(self.seed))
 
         if isinstance(self.fa_rep_ramp, (str, bytes)) or not isinstance(
-            self.fa_rep_ramp, Iterable
+            self.fa_rep_ramp, Sequence
         ):
             raise TypeError(
                 f"fa_rep_ramp must be a non-empty sequence of floats, got {type(self.fa_rep_ramp).__name__}."
@@ -830,6 +830,64 @@ def _resolve_batch_size(
     )
 
 
+def evaluate_pose_stack_energies(
+    pose_stack: Any,
+    device: torch.device,
+    *,
+    sfxn: Any = None,
+    batch_size: int | None = None,
+) -> tuple[float, ...]:
+    """Evaluate unmasked full-weight beta2016 energies in float64 across pose chunks."""
+    target_device = _coerce_device(device)
+    if getattr(pose_stack, "device", None) != target_device:
+        raise ValueError(
+            f"pose_stack is on {getattr(pose_stack, 'device', None)}, expected {target_device}."
+        )
+    n_frames = int(pose_stack.n_poses)
+    if n_frames < 1:
+        raise ValueError("pose_stack must contain at least one pose (n_poses >= 1).")
+
+    chunk_size = (
+        _validate_int(batch_size, "batch_size", min_val=1)
+        if batch_size is not None
+        else _resolve_batch_size(
+            max_n_pose_atoms=int(pose_stack.max_n_pose_atoms),
+            config=Phase2Config(),
+            target_device=target_device,
+        )
+    )
+    eval_sfxn = (
+        sfxn
+        if sfxn is not None
+        else _score_function_for_pbt(pose_stack.packed_block_types, target_device)
+    )
+
+    def _score_sub_stack(sub_ps: Any) -> list[float]:
+        wpsm = eval_sfxn.render_whole_pose_scoring_module(sub_ps, cuda_graph=False)
+        if hasattr(wpsm, "_cpu_pair_shards"):
+            wpsm._cpu_pair_shards = 0
+        with torch.no_grad():
+            energies = wpsm(sub_ps.coords.detach().to(dtype=torch.float64)).detach()
+        return [float(val) for val in energies.tolist()]
+
+    if n_frames <= chunk_size:
+        return tuple(_score_sub_stack(pose_stack))
+
+    all_energies: list[float] = []
+    for start in range(0, n_frames, chunk_size):
+        stop = min(start + chunk_size, n_frames)
+        sub_ps = (
+            pose_stack.split(start)
+            if stop - start == 1
+            else PoseStackBuilder.from_poses(
+                [pose_stack.split(idx) for idx in range(start, stop)],
+                device=target_device,
+            )
+        )
+        all_energies.extend(_score_sub_stack(sub_ps))
+    return tuple(all_energies)
+
+
 def settle_pose_stack(
     prepared: PreparedComplex,
     coords: torch.Tensor,
@@ -1357,28 +1415,38 @@ def _validate_inputs(
         pbt,
         ensemble_pose_stack.block_type_ind64,
     )
+    n_allowed_cpu = n_allowed.detach().to(device="cpu").tolist()
+    allowed_bts_cpu = allowed_bts.detach().to(device="cpu").tolist()
+    bt_ind_cpu = ensemble_pose_stack.block_type_ind64.detach().to(device="cpu").tolist()
+    active_bts = pbt.active_block_types
+    n_poses = ensemble_pose_stack.n_poses
+
+    checked_targets: set[tuple[int, str]] = set()
     for mut_set in mutation_sets:
         for mut in mut_set.mutations:
             b_idx = prepared.numbering_map.to_index(mut.residue_id)
             target_name3 = mut.mut_block.upper()
+            check_key = (b_idx, target_name3)
+            if check_key in checked_targets:
+                continue
+            checked_targets.add(check_key)
+
             rid_str = mut.residue_id.format()
             if target_name3 not in supported_name3:
                 raise ValidationError(
                     f"Unsupported mutant block '{target_name3}' at {rid_str}.",
                     hint="Specify a standard amino-acid or database-supported chemical block.",
                 )
-            for p_idx in range(ensemble_pose_stack.n_poses):
-                n_choices = int(n_allowed[p_idx, b_idx].item())
-                allowed_indices = allowed_bts[p_idx, b_idx, :n_choices].tolist()
+            for p_idx in range(n_poses):
+                n_choices = max(0, int(n_allowed_cpu[p_idx][b_idx]))
+                allowed_indices = allowed_bts_cpu[p_idx][b_idx][:n_choices]
                 allowed_name3s = {
-                    pbt.active_block_types[idx].name3 for idx in allowed_indices if idx >= 0
+                    active_bts[idx].name3 for idx in allowed_indices if idx >= 0
                 }
                 if target_name3 not in allowed_name3s:
-                    orig_bt_idx = int(
-                        ensemble_pose_stack.block_type_ind64[p_idx, b_idx].item()
-                    )
+                    orig_bt_idx = int(bt_ind_cpu[p_idx][b_idx])
                     orig_name = (
-                        pbt.active_block_types[orig_bt_idx].name
+                        active_bts[orig_bt_idx].name
                         if orig_bt_idx >= 0
                         else prepared.block_types[b_idx]
                     )
