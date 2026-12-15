@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 
 import boundry.scoring as scoring_pkg
 import pytest
@@ -22,6 +23,7 @@ from boundry.core.types import (
 from boundry.scoring.phase2 import (
     Phase2Config,
     Phase2Stats,
+    _coerce_device,
     build_pose_stack_from_prepared,
     score_phase2_ensemble,
 )
@@ -387,3 +389,93 @@ def test_chain_break_enforcement_and_validation_errors(mini_interface_pdb: Path,
         allow_interface_breaks=True,
     )
     assert len(res_allowed) == 1
+
+
+def test_coerce_device_resolves_unindexed_cuda_to_current_device(
+    mini_interface_pdb: Path, monkeypatch
+):
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    cpu_ps = build_pose_stack_from_prepared(prepared, coords, torch.device("cpu"))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _coerce_device("cuda")
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _coerce_device(torch.device("cuda"))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert _coerce_device("cuda") == torch.device("cuda", 0)
+    assert _coerce_device(torch.device("cuda")) == torch.device("cuda", 0)
+    assert _coerce_device(torch.device("cuda:1")) == torch.device("cuda", 1)
+
+    mock_gpu_ps = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        n_poses=1,
+        max_n_blocks=len(prepared.numbering_map),
+        packed_block_types=cpu_ps.packed_block_types,
+    )
+    for req_device in ("cuda", torch.device("cuda"), torch.device("cuda", 0)):
+        results, stats = score_phase2_ensemble(
+            prepared=prepared,
+            ensemble_pose_stack=mock_gpu_ps,
+            mutation_sets=[],
+            config=Phase2Config(),
+            device=req_device,  # type: ignore[arg-type]
+        )
+        assert results == []
+        assert stats == Phase2Stats(wt_shell_evaluations=0, max_abs_exterior_drift=0.0)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    assert _coerce_device("cuda") == torch.device("cuda", 2)
+
+
+def test_preserved_hetatm_with_geometric_polymer_chain_break_builds_pose_stack(
+    mini_interface_with_hetatm_pdb: Path, tmp_path: Path
+):
+    # Create a consecutive-numbering polymer chain break (> 2.4 A between H:3 and H:4)
+    # while keeping the interface NAG A:301 HETATM.
+    base_prep = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE
+    )
+    shifted_coords = base_prep.atom_array.coord.copy()
+    mask_h_tail = (base_prep.atom_array.chain_id == "H") & (
+        base_prep.atom_array.res_id >= 4
+    )
+    shifted_coords[mask_h_tail, 0] += 5.0
+
+    broken_het_pdb = tmp_path / "broken_hetatm.pdb"
+    base_prep.numbering_map.write_pdb(base_prep.atom_array, shifted_coords, broken_het_pdb)
+
+    broken_het_prep = _prepare_mini_complex(
+        broken_het_pdb, hetatm_policy=HetatmPolicy.PRESERVE
+    )
+    assert not bool(broken_het_prep.is_polymer.all())
+    assert len(broken_het_prep.chain_break_after_indices) > 0
+
+    device = torch.device("cpu")
+    coords = torch.as_tensor(broken_het_prep.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(broken_het_prep, coords, device)
+    assert pose_stack.n_poses == 1
+
+    with pytest.raises(InterfaceChainBreakError):
+        score_phase2_ensemble(
+            broken_het_prep,
+            pose_stack,
+            [parse_mutation_set("H:A3W")],
+            Phase2Config(max_min_iter=10),
+            device,
+        )
+
+    results, stats = score_phase2_ensemble(
+        broken_het_prep,
+        pose_stack,
+        [parse_mutation_set("H:A3W")],
+        Phase2Config(max_min_iter=10),
+        device,
+        allow_interface_breaks=True,
+    )
+    assert len(results) == 1
+    assert stats.max_abs_exterior_drift == 0.0
+

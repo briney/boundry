@@ -158,10 +158,24 @@ def _validate_int(value: int, name: str, *, min_val: int) -> int:
 
 def _coerce_device(device: str | torch.device) -> torch.device:
     if isinstance(device, torch.device):
-        return device
-    if isinstance(device, str):
-        return torch.device(device)
-    raise TypeError(f"device must be a torch.device or str, got {type(device).__name__}.")
+        dev = device
+    elif isinstance(device, str):
+        dev = torch.device(device)
+    else:
+        raise TypeError(f"device must be a torch.device or str, got {type(device).__name__}.")
+
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"CUDA device '{dev}' requested, but CUDA is not available in this environment."
+            )
+        index = dev.index if dev.index is not None else torch.cuda.current_device()
+        return torch.device("cuda", index)
+
+    if dev.type == "cpu":
+        return torch.device("cpu")
+
+    raise ValueError(f"Unsupported device type '{dev.type}'; expected 'cpu' or 'cuda'.")
 
 
 @dataclass(frozen=True)
@@ -298,7 +312,7 @@ def build_pose_stack_from_prepared(
     needs_ligand_prep = not bool(np.all(prepared.is_polymer))
     base_array = prepared.atom_array.copy()
     if needs_ligand_prep and base_array.bonds is None:
-        base_array.bonds = struc.connect_via_residue_names(base_array)
+        base_array.bonds = struc.connect_via_residue_names(base_array, inter_residue=False)
         _add_covalent_links_to_bond_list(base_array, prepared.covalent_links)
 
     if coords_np.shape[0] == 1:
