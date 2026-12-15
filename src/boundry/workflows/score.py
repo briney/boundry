@@ -7,10 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
-import tmol
 import torch
-from tmol.optimization._lbfgs_armijo import LBFGS_Armijo
-from tmol.optimization._minimizers import _run_min
 
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.prep import (
@@ -34,18 +31,11 @@ from boundry.core.types import (
     parse_mutation_set,
 )
 from boundry.scoring.phase2 import (
-    _PARAM_DB_BY_PBT_ID,
     Phase2Config,
-    _build_block_type_metadata,
-    _extract_ca_anchors,
-    _map_pose_atoms_to_blocks,
-    _pose_ca_atom_indices,
-    _RestrainedCartesianSfxnNetwork,
-    build_pose_stack_from_prepared,
     score_phase2_ensemble,
+    settle_pose_stack,
     validate_phase2_mutation_targets,
 )
-from boundry.scoring.restraints import CaPairRestraints
 from boundry.scoring.shell import group_mutations_by_shell
 
 
@@ -107,54 +97,7 @@ def _settle_initial_pose_stack(
 ) -> Any:
     """Build an N=1 PoseStack from prepared coords and run Ca-Ca-restrained minimization."""
     coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
-    init_ps = build_pose_stack_from_prepared(prepared, coords, device)
-    if config.max_min_iter <= 0:
-        return init_ps
-
-    pbt = init_ps.packed_block_types
-    param_db = _PARAM_DB_BY_PBT_ID.get(id(pbt))
-    sfxn = (
-        tmol.beta2016_score_function(param_db=param_db, device=device)
-        if param_db is not None
-        else tmol.beta2016_score_function(device=device)
-    )
-
-    bt_meta = _build_block_type_metadata(pbt, device)
-    atom_block_idx, _ = _map_pose_atoms_to_blocks(init_ps, bt_meta)
-    coord_mask = atom_block_idx >= 0
-    if not bool(coord_mask.any().item()):
-        return init_ps
-
-    ca_block_indices, wt_ca_atom_indices = _extract_ca_anchors(init_ps, prepared, bt_meta)
-    all_blocks = frozenset(range(init_ps.max_n_blocks))
-    restraints = CaPairRestraints.from_reference_coords(
-        ref_coords=init_ps.coords,
-        ca_atom_indices=wt_ca_atom_indices,
-        ca_block_indices=ca_block_indices,
-        shell_indices=all_blocks,
-        max_distance=config.restraint_max_distance,
-        coord_dev=config.restraint_coord_dev,
-        weight=config.restraint_weight,
-    )
-    ca_atom_indices_2d = _pose_ca_atom_indices(init_ps, ca_block_indices, bt_meta)
-    frame_tensor = torch.zeros((init_ps.n_poses,), dtype=torch.long, device=device)
-    network = _RestrainedCartesianSfxnNetwork(
-        sfxn=sfxn,
-        pose_stack=init_ps,
-        coord_mask=coord_mask,
-        restraints=restraints,
-        frame_indices=frame_tensor,
-        ca_atom_indices=ca_atom_indices_2d,
-    )
-    return _run_min(
-        network,
-        optimizer_cls=LBFGS_Armijo,
-        optimizer_kwargs={
-            "max_iter": config.max_min_iter,
-            "atol": config.convergence_tol,
-        },
-        per_pose=True,
-    )
+    return settle_pose_stack(prepared, coords, config, device)
 
 
 def check_mutations(
@@ -242,6 +185,11 @@ def score_mutations(
         raise RuntimeEnvironmentError(
             "tmol is required for score_mutations, but it is not installed.",
             hint="Install tmol in the active Python environment.",
+        )
+    if runtime.device.type == "cuda" and not runtime.has_tmol_cuda:
+        raise RuntimeEnvironmentError(
+            f"CUDA device '{runtime.device}' requested, but the installed tmol build lacks CUDA support.",
+            hint="Reinstall tmol with CUDA support (e.g., pip install 'tmol[cu12]' or 'tmol[cu13]') or use device='cpu'.",
         )
 
     mutation_sets = _normalize_mutation_sets(mutations)

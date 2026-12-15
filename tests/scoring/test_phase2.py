@@ -29,6 +29,8 @@ from boundry.core.types import (
 )
 from boundry.scoring.phase2 import (
     _INTRA_ONLY_SCORE_TYPES,
+    _PARAM_DB_BY_CHEMDB_ID,
+    _PARAM_DB_BY_PBT_ID,
     Phase2Config,
     Phase2Stats,
     _build_block_type_metadata,
@@ -36,6 +38,7 @@ from boundry.scoring.phase2 import (
     _map_pose_atoms_to_blocks,
     build_pose_stack_from_prepared,
     score_phase2_ensemble,
+    settle_pose_stack,
 )
 
 _EXPECTED_INTRA_ONLY_TERMS = (
@@ -768,4 +771,294 @@ def test_recursive_packer_chunking_over_25_poses(mini_interface_pdb: Path):
             r64.ddg_raw, abs=1e-10
         )
         assert not set(r64.per_term_interface_deltas) & _INTRA_ONLY_SCORE_TYPES
+
+
+def test_settle_pose_stack_handles_single_and_multiframe_coords(mini_interface_pdb: Path):
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    device = torch.device("cpu")
+    coords_2d = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    coords_3d_2frames = _two_frame_coords(prepared, seed=19)
+    cfg = Phase2Config(max_min_iter=15)
+
+    settled_1 = settle_pose_stack(prepared, coords_2d, cfg, device)
+    settled_2 = settle_pose_stack(prepared, coords_3d_2frames, cfg, device)
+
+    assert settled_1.n_poses == 1
+    assert settled_2.n_poses == 2
+    assert settled_1.max_n_blocks == len(prepared.numbering_map)
+    assert settled_2.max_n_blocks == len(prepared.numbering_map)
+    assert torch.equal(
+        settled_2.block_type_ind64[0], settled_2.block_type_ind64[1]
+    )
+
+    sfxn = tmol.beta2016_score_function(device=device)
+    wpsm_1 = sfxn.render_whole_pose_scoring_module(settled_1, cuda_graph=False)
+    wpsm_2 = sfxn.render_whole_pose_scoring_module(settled_2, cuda_graph=False)
+    e1 = wpsm_1(settled_1.coords.detach().to(torch.float64)).detach()
+    e2 = wpsm_2(settled_2.coords.detach().to(torch.float64)).detach()
+    assert bool(torch.isfinite(e1).all().item())
+    assert bool(torch.isfinite(e2).all().item())
+
+
+def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(mini_interface_pdb: Path):
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    device = torch.device("cpu")
+    base = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    coords = torch.stack([base, base.clone()], dim=0)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+
+    sfxn = tmol.beta2016_score_function(device=device)
+    orig_fa_rep_weight = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+
+    cfg = Phase2Config(
+        max_min_iter=15,
+        fa_rep_ramp=(0.02, 0.25, 0.55, 1.0),
+        perturbation_sigma_angstrom=0.15,
+        seed=7,
+    )
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[parse_mutation_set("H:A3A"), parse_mutation_set("H:A3W")],
+        config=cfg,
+        device=device,
+    )
+
+    assert len(results) == 2
+    assert stats.wt_shell_evaluations == 1
+    assert stats.max_abs_exterior_drift == 0.0
+    for res in results:
+        assert np.isfinite(res.ddg_raw)
+        assert np.isfinite(res.ddg_stability_raw)
+        assert len(res.per_frame_ddg) == 2
+        assert all(np.isfinite(val) for val in res.per_frame_ddg)
+
+    # Identical starting frames with nonzero perturbation_sigma_angstrom diversify via seed + frame_idx.
+    assert results[1].per_frame_ddg[0] != pytest.approx(results[1].per_frame_ddg[1], abs=1e-9)
+
+    restored_fa_rep_weight = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+    assert restored_fa_rep_weight == pytest.approx(orig_fa_rep_weight, abs=1e-12)
+
+    with pytest.raises(ValueError, match="1.0"):
+        Phase2Config(fa_rep_ramp=(0.2, 0.5))
+    with pytest.raises(ValueError):
+        Phase2Config(fa_rep_ramp=())
+    with pytest.raises(ValueError):
+        Phase2Config(fa_rep_ramp=(0.0, 1.0))
+    with pytest.raises(ValueError):
+        Phase2Config(fa_rep_ramp=(1.2, 1.0))
+    with pytest.raises(ValueError):
+        Phase2Config(perturbation_sigma_angstrom=-0.1)
+
+
+def test_phase2_supports_per_frame_histidine_tautomer_variation(tmp_path: Path):
+    from tmol.pose._pose_stack_builder import PoseStackBuilder
+
+    his_pdb = tmp_path / "his_interface.pdb"
+    his_pdb.write_text(
+        """\
+ATOM      1  N   SER H   1       0.000  -0.000   0.000  1.00  0.00           N  
+ATOM      2  CA  SER H   1       1.458   0.000   0.000  1.00  0.00           C  
+ATOM      3  C   SER H   1       2.009   1.420   0.000  1.00  0.00           C  
+ATOM      4  O   SER H   1       1.540   2.278  -0.748  1.00  0.00           O  
+ATOM      5  CB  SER H   1       1.980  -0.754  -1.207  1.00  0.00           C  
+ATOM      6  OG  SER H   1       0.925  -1.243  -1.989  1.00  0.00           O  
+ATOM      7  N   ALA H   2       3.007   1.662   0.843  1.00  0.00           N  
+ATOM      8  CA  ALA H   2       3.624   2.980   0.942  1.00  0.00           C  
+ATOM      9  C   ALA H   2       5.143   2.875   0.976  1.00  0.00           C  
+ATOM     10  O   ALA H   2       5.702   2.041   1.688  1.00  0.00           O  
+ATOM     11  CB  ALA H   2       3.115   3.717   2.182  1.00  0.00           C  
+ATOM     12  N   HIS H   3       5.807   3.727   0.202  1.00  0.00           N  
+ATOM     13  CA  HIS H   3       7.264   3.732   0.142  1.00  0.00           C  
+ATOM     14  C   HIS H   3       7.813   5.151   0.211  1.00  0.00           C  
+ATOM     15  O   HIS H   3       7.313   6.054  -0.459  1.00  0.00           O  
+ATOM     16  CB  HIS H   3       7.745   3.040  -1.125  1.00  0.00           C  
+ATOM     17  CG  HIS H   3       7.200   1.650  -1.350  1.00  0.00           C  
+ATOM     18  ND1 HIS H   3       5.920   1.270  -1.600  1.00  0.00           N  
+ATOM     19  CD2 HIS H   3       7.890   0.480  -1.360  1.00  0.00           C  
+ATOM     20  CE1 HIS H   3       5.850  -0.050  -1.750  1.00  0.00           C  
+ATOM     21  NE2 HIS H   3       7.050  -0.570  -1.600  1.00  0.00           N  
+ATOM     22  N   ALA H   4       8.845   5.342   1.027  1.00  0.00           N  
+ATOM     23  CA  ALA H   4       9.464   6.652   1.185  1.00  0.00           C  
+ATOM     24  C   ALA H   4      10.984   6.551   1.150  1.00  0.00           C  
+ATOM     25  O   ALA H   4      11.572   5.674   1.783  1.00  0.00           O  
+ATOM     26  CB  ALA H   4       9.020   7.300   2.499  1.00  0.00           C  
+ATOM     27  N   HIS H   5      18.000  12.000   1.000  1.00  0.00           N  
+ATOM     28  CA  HIS H   5      19.458  12.000   1.000  1.00  0.00           C  
+ATOM     29  C   HIS H   5      20.009  13.420   1.000  1.00  0.00           C  
+ATOM     30  O   HIS H   5      19.540  14.278   0.252  1.00  0.00           O  
+ATOM     31  CB  HIS H   5      19.980  11.246  -0.207  1.00  0.00           C  
+ATOM     32  CG  HIS H   5      19.500   9.830  -0.300  1.00  0.00           C  
+ATOM     33  ND1 HIS H   5      18.200   9.450  -0.500  1.00  0.00           N  
+ATOM     34  CD2 HIS H   5      20.200   8.680  -0.200  1.00  0.00           C  
+ATOM     35  CE1 HIS H   5      18.120   8.130  -0.520  1.00  0.00           C  
+ATOM     36  NE2 HIS H   5      19.330   7.630  -0.340  1.00  0.00           N  
+ATOM     37  N   GLY H   6      21.100  13.650   1.740  1.00  0.00           N  
+ATOM     38  CA  GLY H   6      21.730  14.950   1.850  1.00  0.00           C  
+ATOM     39  C   GLY H   6      23.240  14.870   1.700  1.00  0.00           C  
+ATOM     40  O   GLY H   6      23.750  14.950   0.600  1.00  0.00           O  
+TER
+ATOM     41  N   ALA A   1       6.000   4.500  -4.000  1.00  0.00           N  
+ATOM     42  CA  ALA A   1       7.458   4.500  -4.000  1.00  0.00           C  
+ATOM     43  C   ALA A   1       8.009   5.920  -4.000  1.00  0.00           C  
+ATOM     44  O   ALA A   1       7.540   6.778  -4.748  1.00  0.00           O  
+ATOM     45  CB  ALA A   1       7.980   3.746  -5.207  1.00  0.00           C  
+END
+"""
+    )
+    prepared = _prepare_mini_complex(his_pdb)
+    device = torch.device("cpu")
+    base_coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    ps_his = build_pose_stack_from_prepared(prepared, base_coords, device)
+
+    # Build a genuine HIS_D frame via tmol using HD1 atoms on H:3 (shell) and H:5 (exterior).
+    arr_d = prepared.atom_array.copy()
+    hd1_h3 = struc.Atom(
+        [5.170, 1.920, -1.700],
+        chain_id="H",
+        res_id=3,
+        ins_code="",
+        res_name="HIS",
+        atom_name="HD1",
+        element="H",
+    )
+    hd1_h5 = struc.Atom(
+        [17.450, 10.100, -0.600],
+        chain_id="H",
+        res_id=5,
+        ins_code="",
+        res_name="HIS",
+        atom_name="HD1",
+        element="H",
+    )
+    insert_h3 = int(np.flatnonzero((arr_d.chain_id == "H") & (arr_d.res_id == 3))[-1]) + 1
+    arr_with_h3 = struc.concatenate([arr_d[:insert_h3], struc.array([hd1_h3]), arr_d[insert_h3:]])
+    insert_h5 = int(np.flatnonzero((arr_with_h3.chain_id == "H") & (arr_with_h3.res_id == 5))[-1]) + 1
+    arr_his_d = struc.concatenate(
+        [arr_with_h3[:insert_h5], struc.array([hd1_h5]), arr_with_h3[insert_h5:]]
+    )
+    ps_his_d = tmol.pose_stack_from_atom_array(arr_his_d, optimize_hydrogens=False, device=device)
+
+    two_frame_ps = PoseStackBuilder.from_poses([ps_his, ps_his_d], device=device)
+    pbt = two_frame_ps.packed_block_types
+    f0_h3 = pbt.active_block_types[int(two_frame_ps.block_type_ind64[0, 2].item())].name
+    f1_h3 = pbt.active_block_types[int(two_frame_ps.block_type_ind64[1, 2].item())].name
+    f0_h5 = pbt.active_block_types[int(two_frame_ps.block_type_ind64[0, 4].item())].name
+    f1_h5 = pbt.active_block_types[int(two_frame_ps.block_type_ind64[1, 4].item())].name
+    assert f0_h3 == "HIS" and f1_h3 == "HIS_D"
+    assert f0_h5 == "HIS" and f1_h5 == "HIS_D"
+
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=two_frame_ps,
+        mutation_sets=[parse_mutation_set("H:A2W"), parse_mutation_set("H:H3W")],
+        config=Phase2Config(max_min_iter=10, seed=3),
+        device=device,
+        allow_interface_breaks=True,
+    )
+    assert len(results) == 2
+    assert stats.max_abs_exterior_drift == 0.0
+    for res in results:
+        assert np.isfinite(res.ddg_raw)
+        assert len(res.per_frame_ddg) == 2
+
+    # Also test varying n_ats_per_block across frames (HIS=17 vs exterior HIS_POS=18 shifting H:6).
+    he2_h5 = struc.Atom(
+        [19.700, 6.720, -0.300],
+        chain_id="H",
+        res_id=5,
+        ins_code="",
+        res_name="HIS",
+        atom_name="HE2",
+        element="H",
+    )
+    insert_h5_orig = int(np.flatnonzero((arr_d.chain_id == "H") & (arr_d.res_id == 5))[-1]) + 1
+    arr_his_pos = struc.concatenate(
+        [arr_d[:insert_h5_orig], struc.array([hd1_h5, he2_h5]), arr_d[insert_h5_orig:]]
+    )
+    ps_his_pos = tmol.pose_stack_from_atom_array(arr_his_pos, optimize_hydrogens=False, device=device)
+    shifted_ps = PoseStackBuilder.from_poses([ps_his, ps_his_pos], device=device)
+    assert int(shifted_ps.n_ats_per_block[0, 4].item()) != int(shifted_ps.n_ats_per_block[1, 4].item())
+
+    shifted_results, shifted_stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=shifted_ps,
+        mutation_sets=[parse_mutation_set("H:A2W")],
+        config=Phase2Config(max_min_iter=8, seed=5),
+        device=device,
+        allow_interface_breaks=True,
+    )
+    assert len(shifted_results) == 1
+    assert shifted_stats.max_abs_exterior_drift == 0.0
+    assert np.isfinite(shifted_results[0].ddg_raw)
+
+    # Different chemical name3 across frames must still be rejected.
+    bt_names = [bt.name for bt in pbt.active_block_types]
+    ala_idx = bt_names.index("ALA")
+    ps_wrong = two_frame_ps.split(0)
+    ps_wrong.block_type_ind64[0, 2] = ala_idx
+    ps_wrong.block_type_ind[0, 2] = ala_idx
+    mismatched_ps = PoseStackBuilder.from_poses([ps_his, ps_wrong], device=device)
+    with pytest.raises(ValueError, match="name3"):
+        score_phase2_ensemble(
+            prepared=prepared,
+            ensemble_pose_stack=mismatched_ps,
+            mutation_sets=[parse_mutation_set("H:A2W")],
+            config=Phase2Config(max_min_iter=5),
+            device=device,
+            allow_interface_breaks=True,
+        )
+
+
+def test_param_db_chemdb_fallback_preserves_ligand_db_across_repacked_pbt(
+    mini_interface_with_hetatm_pdb: Path,
+):
+    import gc
+
+    import attr
+    from tmol.pose._packed_block_types import PackedBlockTypes
+
+    prepared = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE
+    )
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    orig_ps = build_pose_stack_from_prepared(prepared, coords, device)
+    orig_pbt = orig_ps.packed_block_types
+    orig_pbt_id = id(orig_pbt)
+    chem_db_id = id(orig_pbt.chem_db)
+
+    assert orig_pbt_id in _PARAM_DB_BY_PBT_ID
+    assert chem_db_id in _PARAM_DB_BY_CHEMDB_ID
+
+    # Mimic PoseStack.to(device) constructing a brand new PackedBlockTypes sharing chem_db.
+    repacked_pbt = PackedBlockTypes.from_restype_list(
+        orig_pbt.chem_db,
+        orig_pbt.restype_set,
+        orig_pbt.active_block_types,
+        device=device,
+    )
+    repacked_ps = attr.evolve(orig_ps, packed_block_types=repacked_pbt)
+    del orig_ps, orig_pbt
+    gc.collect()
+
+    repacked_pbt_id = id(repacked_pbt)
+    assert orig_pbt_id not in _PARAM_DB_BY_PBT_ID
+    assert repacked_pbt_id not in _PARAM_DB_BY_PBT_ID
+    assert chem_db_id in _PARAM_DB_BY_CHEMDB_ID
+
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=repacked_ps,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=10),
+        device=device,
+    )
+    assert len(results) == 1
+    assert stats.max_abs_exterior_drift == 0.0
+    assert "gen_torsions" in results[0].per_term_stability_deltas
+
+    del repacked_ps, repacked_pbt, results
+    gc.collect()
+    assert repacked_pbt_id not in _PARAM_DB_BY_PBT_ID
 
