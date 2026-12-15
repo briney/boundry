@@ -284,3 +284,29 @@ def test_score_cuda_unavailable_exits_4(
     assert res.exit_code == 4
     payload = json.loads(res.stderr)
     assert payload["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+
+
+def test_score_long_inline_mutations_exceeding_name_max(mini_interface_pdb: Path):
+    aas = "ACDEFGHIKLMNPQRSTVWY"
+    muts = [f"H:S1{aa}" for aa in aas] + [f"H:A3{aa}" for aa in aas] + [f"A:A2{aa}" for aa in aas]
+    long_spec = ",".join(muts)
+    assert len(long_spec) > 260
+
+    res = _run_cli(
+        "score",
+        str(mini_interface_pdb),
+        "--paratope",
+        "H",
+        "--antigen",
+        "A",
+        "--mutations",
+        long_spec,
+        "--device",
+        "cpu",
+        "--check",
+        "--json",
+    )
+    assert res.returncode == 0
+    report = json.loads(res.stdout)
+    assert report["num_mutations"] == len(muts)
+    assert report["num_unique_shells"] >= 2

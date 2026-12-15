@@ -121,7 +121,11 @@ def _parse_mutations_inputs(raw_inputs: Sequence[str]) -> list[MutationSet]:
             )
 
         candidate = Path(cleaned)
-        if candidate.is_file():
+        try:
+            is_file = candidate.is_file()
+        except OSError:
+            is_file = False
+        if is_file:
             file_sets: list[MutationSet] = []
             try:
                 content = candidate.read_text(encoding="utf-8")
