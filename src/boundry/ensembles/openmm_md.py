@@ -163,12 +163,13 @@ def _write_prepared_pdb_for_pdbfixer(prepared: PreparedComplex, pdb_path: Path) 
     chains = [prepared.numbering_map.to_residue_id(b).chain for b in range(n_blocks)]
     ter_after: set[int] = set()
     for b in range(n_blocks - 1):
-        if not bool(prepared.is_polymer[b]):
-            continue
-        if chains[b] != chains[b + 1]:
+        poly_cur = bool(prepared.is_polymer[b])
+        poly_next = bool(prepared.is_polymer[b + 1])
+        if poly_cur != poly_next or chains[b] != chains[b + 1]:
             ter_after.add(b)
         elif (
-            b in prepared.chain_break_after_indices
+            poly_cur
+            and b in prepared.chain_break_after_indices
             and seg_lengths[b] >= 2
             and seg_lengths[b + 1] >= 2
         ):

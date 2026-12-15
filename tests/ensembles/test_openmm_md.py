@@ -12,7 +12,7 @@ from conftest import _CHAIN_A_LINES, _CHAIN_H_LINES
 from boundry.core.cache import EnsembleCache
 from boundry.core.errors import RuntimeEnvironmentError
 from boundry.core.prep import prepare_complex
-from boundry.core.types import ComplexSpec, parse_mutation_set
+from boundry.core.types import ComplexSpec, HetatmPolicy, parse_mutation_set
 from boundry.ensembles.base import (
     EnsembleGenerator,
     OpenMMMdConfig,
@@ -27,6 +27,7 @@ from boundry.ensembles.openmm_md import (
     _reimage_solute_frame_nm,
     _select_openmm_platform,
     _solute_frames_to_pose_stack,
+    _write_prepared_pdb_for_pdbfixer,
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -71,6 +72,12 @@ _HIS_DISULFIDE_PDB_LINES: tuple[str, ...] = (
     "ATOM     32  CB  ALA A   2      11.500   1.700   2.450  1.00  0.00           C  ",
     "END",
 )
+
+
+def _require_openmm():
+    openmm = pytest.importorskip("openmm")
+    pdbfixer = pytest.importorskip("pdbfixer")
+    return openmm, pdbfixer
 
 
 def _min_inter_partner_heavy_distance(pose_stack, prepared) -> list[float]:
@@ -157,6 +164,7 @@ def test_openmm_md_missing_dependency_raises_runtime_environment_error(
 
 
 def test_openmm_md_gbn2_cpu_micro_md_and_tmol_settle(mini_interface_pdb: Path):
+    _require_openmm()
     prepared = prepare_complex(
         ComplexSpec(
             structure_path=mini_interface_pdb,
@@ -237,6 +245,7 @@ def test_openmm_md_gbn2_cpu_micro_md_and_tmol_settle(mini_interface_pdb: Path):
 
 
 def test_openmm_md_tip3pfb_pbc_reimaging_keeps_partners_together(mini_interface_pdb: Path):
+    _require_openmm()
     # Direct unit test of _reimage_complex_coords shifting an antigen chain by one box vector back into contact.
     para_coords = np.array([[1.0, 1.0, 1.0], [1.2, 1.0, 1.0]], dtype=np.float64)
     anti_contact = np.array([[1.5, 1.0, 1.0], [1.7, 1.0, 1.0]], dtype=np.float64)
@@ -276,6 +285,7 @@ def test_openmm_md_tip3pfb_pbc_reimaging_keeps_partners_together(mini_interface_
 
 
 def test_openmm_md_histidine_tautomer_and_disulfide_roundtrip(tmp_path: Path):
+    _require_openmm()
     pdb_path = tmp_path / "his_disulfide.pdb"
     pdb_path.write_text("\n".join(_HIS_DISULFIDE_PDB_LINES) + "\n")
     prepared = prepare_complex(
@@ -392,6 +402,7 @@ def test_protocol_d_reuses_protocol_a_cache_and_sets_fa_rep_ramp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
+    _require_openmm()
     prepared = prepare_complex(
         ComplexSpec(
             structure_path=mini_interface_pdb,
@@ -448,6 +459,7 @@ def test_protocol_d_reuses_protocol_a_cache_and_sets_fa_rep_ramp(
 def test_openmm_md_xray_missing_atoms_chain_break_and_cuda_platform_selection(
     tmp_path: Path,
 ):
+    _require_openmm()
     # Build an X-ray-like PDB: no hydrogens, no OXT, missing OG on SER H:1, and a chain break between H:4 and H:5.
     xray_lines: list[str] = []
     for line in _CHAIN_H_LINES:
@@ -524,7 +536,7 @@ def test_openmm_md_restraints_units_seed_determinism_and_triclinic_pbc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    import openmm
+    openmm, _ = _require_openmm()
 
     # 1. Verify restraint unit conversion (kcal/mol/A^2 -> kJ/mol/nm^2, A -> nm), active-region exclusion, and chain-break flanking.
     xray_lines: list[str] = []
@@ -666,4 +678,196 @@ def test_openmm_md_restraints_units_seed_determinism_and_triclinic_pbc(
     res_chunked = OpenMMMdGenerator(det_cfg).generate(prepared, device)
     assert torch.allclose(res_chunked.pose_stack.coords, res_1.pose_stack.coords, atol=1e-5)
     assert res_chunked.frame_energies == pytest.approx(res_1.frame_energies, abs=1e-5)
+
+
+def test_write_prepared_pdb_emits_ter_at_polymer_hetatm_transitions(
+    mini_interface_with_hetatm_pdb: Path,
+    tmp_path: Path,
+):
+    # Polymer C-terminus (ALA A 8) followed by same-chain HETATM (NAG A 301).
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=mini_interface_with_hetatm_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    out_pdb = tmp_path / "poly_to_het.pdb"
+    _write_prepared_pdb_for_pdbfixer(prepared, out_pdb)
+
+    lines = out_pdb.read_text(encoding="utf-8").splitlines()
+    ter_indices = [idx for idx, line in enumerate(lines) if line == "TER"]
+    assert len(ter_indices) == 2
+    assert "GLY H   8" in lines[ter_indices[0] - 1]
+    assert "GLU A   1" in lines[ter_indices[0] + 1]
+    assert "ALA A   8" in lines[ter_indices[1] - 1]
+    assert lines[ter_indices[1] + 1].startswith("HETATM")
+    assert "NAG A 301" in lines[ter_indices[1] + 1]
+
+    # HETATM (ZN A 0) followed by same-chain polymer N-terminus (GLU A 1) also emits TER.
+    het_first_pdb = tmp_path / "het_to_poly.pdb"
+    het_first_pdb.write_text(
+        "\n".join(
+            [
+                *_CHAIN_H_LINES[:-1],
+                "HETATM  900 ZN    ZN A   0      30.000   0.000   0.000  1.00  0.00          ZN  ",
+                *_CHAIN_A_LINES[:-1],
+                "END",
+                "",
+            ]
+        )
+    )
+    prep_het_first = prepare_complex(
+        ComplexSpec(
+            structure_path=het_first_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    out_het_first = tmp_path / "het_to_poly_out.pdb"
+    _write_prepared_pdb_for_pdbfixer(prep_het_first, out_het_first)
+    het_lines = out_het_first.read_text(encoding="utf-8").splitlines()
+    het_ter_indices = [idx for idx, line in enumerate(het_lines) if line == "TER"]
+    assert len(het_ter_indices) == 2
+    assert "GLY H   8" in het_lines[het_ter_indices[0] - 1]
+    assert "ZN A   0" in het_lines[het_ter_indices[0] + 1]
+    assert "ZN A   0" in het_lines[het_ter_indices[1] - 1]
+    assert "GLU A   1" in het_lines[het_ter_indices[1] + 1]
+
+
+def test_openmm_md_tip3pfb_r0_zero_restraints_and_chain_break(tmp_path: Path):
+    openmm, pdbfixer = _require_openmm()
+
+    # Verify PDBFixer keeps same-chain NAG HETATM separate from polymer chain A via TER.
+    with_het_lines = [
+        *_CHAIN_H_LINES[:-1],
+        *_CHAIN_A_LINES[:-1],
+        "HETATM  249  C1  NAG A 301      -1.278   6.870  -0.001  1.00  0.00           C  ",
+        "END",
+        "",
+    ]
+    het_path = tmp_path / "het_sep.pdb"
+    het_path.write_text("\n".join(with_het_lines))
+    prep_het = prepare_complex(
+        ComplexSpec(structure_path=het_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    fixer_pdb = tmp_path / "het_sep_fixer.pdb"
+    _write_prepared_pdb_for_pdbfixer(prep_het, fixer_pdb)
+    fixer = pdbfixer.PDBFixer(filename=str(fixer_pdb))
+    assert [[r.name for r in c.residues()] for c in fixer.topology.chains()][2] == ["NAG"]
+
+    # Build a complex with a polymer chain break (H:4 -> H:5) and test tip3pfb r0 == 0.0 restraints.
+    brk_lines: list[str] = []
+    for line in _CHAIN_H_LINES:
+        if line.startswith("ATOM  "):
+            resseq = int(line[22:26])
+            if resseq >= 5:
+                x = float(line[30:38]) + 10.0
+                brk_lines.append(f"{line[:30]}{x:8.3f}{line[38:]}")
+            else:
+                brk_lines.append(line)
+    for line in _CHAIN_A_LINES:
+        if line.startswith("ATOM  "):
+            brk_lines.append(line)
+
+    brk_path = tmp_path / "tip3p_r0_zero_break.pdb"
+    brk_path.write_text("\n".join([*brk_lines, "END", ""]))
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=brk_path, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    assert prepared.chain_break_after_indices == frozenset({3})
+
+    # 1. Direct periodicdistance^2 (r0 == 0.0) force & minimize check at exact d == 0 on CPU.
+    class _FakeAtom:
+        def __init__(self, index: int, name: str) -> None:
+            self.index = index
+            self.name = name
+
+    class _FakeRes:
+        def __init__(self, atoms: list[_FakeAtom]) -> None:
+            self._atoms = atoms
+
+        def atoms(self) -> list[_FakeAtom]:
+            return self._atoms
+
+    fake_residues = []
+    ref_coords: list[list[float]] = []
+    cursor = 0
+    for b_idx in range(len(prepared.numbering_map)):
+        res_atoms = []
+        for aname in ("N", "CA", "C", "O"):
+            res_atoms.append(_FakeAtom(cursor, aname))
+            ref_coords.append([1.0 + 0.05 * b_idx, 1.5, 1.5])
+            cursor += 1
+        fake_residues.append(_FakeRes(res_atoms))
+
+    pbc_sys = openmm.System()
+    pbc_sys.setDefaultPeriodicBoxVectors([4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0])
+    for _ in range(cursor):
+        pbc_sys.addParticle(12.0)
+
+    _add_positional_restraints(
+        openmm_mod=openmm,
+        system=pbc_sys,
+        solute_residues=fake_residues,
+        ref_positions_nm=np.asarray(ref_coords, dtype=np.float64),
+        prepared=prepared,
+        active_region=frozenset({0, 8}),
+        config=OpenMMMdConfig(
+            solvent="tip3pfb",
+            restraint_k_kcal_mol_a2=5.0,
+            restraint_flat_bottom_angstrom=0.0,
+            chain_break_restraint_k_kcal_mol_a2=10.0,
+        ),
+    )
+    assert pbc_sys.getNumForces() == 1
+    harm_force = pbc_sys.getForce(0)
+    assert harm_force.usesPeriodicBoundaryConditions()
+    assert harm_force.getNumParticles() == 14 * 4  # all 16 residues except active {0, 8}
+
+    ctx = openmm.Context(
+        pbc_sys,
+        openmm.VerletIntegrator(0.001),
+        openmm.Platform.getPlatformByName("CPU"),
+    )
+    ctx.setPositions(ref_coords)
+    st_d0 = ctx.getState(getEnergy=True, getForces=True)
+    assert float(st_d0.getPotentialEnergy().value_in_unit(openmm.unit.kilojoules_per_mole)) == 0.0
+    forces_d0 = np.asarray(
+        st_d0.getForces(asNumpy=True).value_in_unit(
+            openmm.unit.kilojoules_per_mole / openmm.unit.nanometer
+        ),
+        dtype=np.float64,
+    )
+    assert np.isfinite(forces_d0).all()
+    assert np.allclose(forces_d0, 0.0, atol=1e-12)
+    openmm.LocalEnergyMinimizer.minimize(ctx)
+    pos_min = np.asarray(
+        ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(
+            openmm.unit.nanometer
+        ),
+        dtype=np.float64,
+    )
+    assert np.isfinite(pos_min).all()
+
+    # 2. End-to-end tip3pfb micro-MD on CPU with r0 == 0.0 and chain break.
+    cfg = OpenMMMdConfig(
+        solvent="tip3pfb",
+        num_frames=1,
+        equilibration_steps=2,
+        production_steps=4,
+        restraint_flat_bottom_angstrom=0.0,
+        settle_max_iter=5,
+        seed=0,
+    )
+    res = OpenMMMdGenerator(cfg).generate(prepared, torch.device("cpu"))
+    assert res.pose_stack.n_poses == 1
+    assert res.pose_stack.max_n_blocks == len(prepared.numbering_map)
+    assert bool(torch.isfinite(res.pose_stack.coords).all().item())
+    assert len(res.frame_energies) == 1
+    assert np.isfinite(res.frame_energies[0])
+
 
