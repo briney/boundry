@@ -12,13 +12,15 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
   "sm_arch": null,
   "has_cuda": false,
   "has_tmol": true,
-  "has_openmm": false
+  "has_openmm": false,
+  "has_tmol_cuda": false
 }
 ```
 
 - `device`: Canonical PyTorch device string (`"cpu"`, `"cuda:0"`, etc.).
 - `vram_bytes`: Total GPU VRAM in bytes, or `null` on CPU.
 - `sm_arch`: CUDA SM architecture string (e.g., `"sm_89"`), or `null` on CPU.
+- `has_tmol_cuda`: Whether the active `tmol` installation includes compiled CUDA kernels.
 
 ## `PreflightReport` (`boundry score --check --json`)
 

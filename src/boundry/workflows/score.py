@@ -1,14 +1,18 @@
-"""High-level public workflows for preflight validation and Phase-2 ddG scoring."""
+"""High-level public workflows for preflight validation, ensemble generation, and Phase-2 ddG scoring."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import fields, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from tmol.pose._pose_stack_builder import PoseStackBuilder
 
+from boundry.core.cache import EnsembleCache
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.prep import (
     PreparedComplex,
@@ -28,10 +32,26 @@ from boundry.core.types import (
     HetatmPolicy,
     MutationSet,
     PreflightReport,
+    ResidueId,
     parse_mutation_set,
 )
+from boundry.ensembles.base import (
+    EnsembleResult,
+    OpenMMMdConfig,
+    OpenMMMdFastRelaxConfig,
+    ProtocolConfig,
+    SingleFrameConfig,
+    TmolBackrubConfig,
+    TmolFastRelaxConfig,
+    parse_protocol_config,
+    resolve_interface_active_region,
+)
+from boundry.ensembles.openmm_md import OpenMMMdFastRelaxGenerator, OpenMMMdGenerator
+from boundry.ensembles.tmol_backrub import TmolBackrubGenerator
+from boundry.ensembles.tmol_fastrelax import TmolFastRelaxGenerator
 from boundry.scoring.phase2 import (
     Phase2Config,
+    _score_function_for_pbt,
     score_phase2_ensemble,
     settle_pose_stack,
     validate_phase2_mutation_targets,
@@ -52,6 +72,19 @@ def _detect_runtime_or_raise(device: str | torch.device | None) -> RuntimeInfo:
             str(exc),
             hint="Specify device as 'cpu', 'cuda', 'cuda:<index>', or None.",
         ) from exc
+
+
+def _require_tmol_runtime(runtime: RuntimeInfo, *, caller: str) -> None:
+    if not runtime.has_tmol:
+        raise RuntimeEnvironmentError(
+            f"tmol is required for {caller}, but it is not installed.",
+            hint="Install tmol in the active Python environment.",
+        )
+    if runtime.device.type == "cuda" and not runtime.has_tmol_cuda:
+        raise RuntimeEnvironmentError(
+            f"CUDA device '{runtime.device}' requested, but the installed tmol build lacks CUDA support.",
+            hint="Reinstall tmol with CUDA support (e.g., pip install 'tmol[cu12]' or 'tmol[cu13]') or use device='cpu'.",
+        )
 
 
 def _normalize_mutation_sets(mutations: Sequence[MutationSet | str]) -> list[MutationSet]:
@@ -100,16 +133,181 @@ def _settle_initial_pose_stack(
     return settle_pose_stack(prepared, coords, config, device)
 
 
+def _generate_single_frame_ensemble(
+    prepared: PreparedComplex,
+    proto_cfg: SingleFrameConfig,
+    device: torch.device,
+    *,
+    active_region: frozenset[int] | None = None,
+    cache: EnsembleCache | None = None,
+) -> EnsembleResult:
+    resolved_active = (
+        resolve_interface_active_region(prepared) if active_region is None else active_region
+    )
+    cache_key: str | None = None
+    if cache is not None:
+        cache_key = cache.compute_key(
+            prepared, proto_cfg.cache_config_dict(), resolved_active
+        )
+        cached = cache.get(cache_key, prepared, device)
+        if cached is not None:
+            cached_ps, cached_energies = cached
+            return EnsembleResult(
+                pose_stack=cached_ps,
+                frame_energies=cached_energies,
+                active_region_indices=resolved_active,
+                cache_key=cache_key,
+                cache_hit=True,
+                phase2_override={},
+            )
+
+    settled_1 = _settle_initial_pose_stack(
+        prepared,
+        Phase2Config(max_min_iter=proto_cfg.settle_max_iter, seed=proto_cfg.seed),
+        device,
+    )
+    pose_stack = (
+        settled_1
+        if proto_cfg.num_frames == 1
+        else PoseStackBuilder.from_poses([settled_1] * proto_cfg.num_frames, device=device)
+    )
+
+    sfxn = _score_function_for_pbt(pose_stack.packed_block_types, device)
+    wpsm = sfxn.render_whole_pose_scoring_module(pose_stack, cuda_graph=False)
+    if hasattr(wpsm, "_cpu_pair_shards"):
+        wpsm._cpu_pair_shards = 0
+    with torch.no_grad():
+        energies = wpsm(pose_stack.coords.detach().to(dtype=torch.float64)).detach()
+    frame_energies = tuple(float(val) for val in energies.tolist())
+
+    if cache is not None:
+        assert cache_key is not None
+        cache.put(
+            cache_key,
+            prepared,
+            pose_stack,
+            frame_energies,
+            metadata={"protocol": proto_cfg.protocol.value},
+        )
+
+    return EnsembleResult(
+        pose_stack=pose_stack,
+        frame_energies=frame_energies,
+        active_region_indices=resolved_active,
+        cache_key=cache_key,
+        cache_hit=False,
+        phase2_override={},
+    )
+
+
+def _generate_from_prepared(
+    prepared: PreparedComplex,
+    proto_cfg: ProtocolConfig,
+    device: torch.device,
+    *,
+    active_region: frozenset[int] | None = None,
+    cache: EnsembleCache | None = None,
+) -> EnsembleResult:
+    if isinstance(proto_cfg, SingleFrameConfig):
+        return _generate_single_frame_ensemble(
+            prepared,
+            proto_cfg,
+            device,
+            active_region=active_region,
+            cache=cache,
+        )
+    if isinstance(proto_cfg, OpenMMMdConfig):
+        return OpenMMMdGenerator(proto_cfg).generate(
+            prepared, device, active_region=active_region, cache=cache
+        )
+    if isinstance(proto_cfg, TmolBackrubConfig):
+        return TmolBackrubGenerator(proto_cfg).generate(
+            prepared, device, active_region=active_region, cache=cache
+        )
+    if isinstance(proto_cfg, TmolFastRelaxConfig):
+        return TmolFastRelaxGenerator(proto_cfg).generate(
+            prepared, device, active_region=active_region, cache=cache
+        )
+    if isinstance(proto_cfg, OpenMMMdFastRelaxConfig):
+        return OpenMMMdFastRelaxGenerator(proto_cfg).generate(
+            prepared, device, active_region=active_region, cache=cache
+        )
+    raise TypeError(f"Unsupported protocol config type: {type(proto_cfg).__name__}.")
+
+
+def _merge_phase2_config(
+    base_config: Phase2Config,
+    phase2_override: Mapping[str, Any],
+    protocol_config: ProtocolConfig,
+) -> Phase2Config:
+    """Merge generator phase2_override onto base_config while preserving caller overrides."""
+    default_cfg = Phase2Config()
+    valid_fields = {f.name for f in fields(Phase2Config)}
+    updates: dict[str, Any] = {}
+    for key, val in phase2_override.items():
+        if key in valid_fields and getattr(base_config, key) == getattr(default_cfg, key):
+            updates[key] = val
+
+    if (
+        isinstance(protocol_config, OpenMMMdFastRelaxConfig)
+        and "max_min_iter" not in updates
+        and protocol_config.max_min_iter != OpenMMMdFastRelaxConfig().max_min_iter
+        and base_config.max_min_iter == default_cfg.max_min_iter
+    ):
+        updates["max_min_iter"] = protocol_config.max_min_iter
+
+    if (
+        "seed" not in updates
+        and base_config.seed == default_cfg.seed
+        and protocol_config.seed != 0
+    ):
+        updates["seed"] = protocol_config.seed
+
+    return replace(base_config, **updates) if updates else base_config
+
+
+def generate_ensemble(
+    complex_spec: ComplexSpec,
+    protocol: ProtocolConfig | str = "single_frame",
+    *,
+    cache_dir: Path | str | None = None,
+    hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT,
+    device: str | torch.device | None = None,
+    active_residues: Sequence[ResidueId] | None = None,
+) -> EnsembleResult:
+    """Prepare a complex and generate or load a Phase-1 WT PoseStack ensemble."""
+    proto_cfg = parse_protocol_config(protocol)
+    runtime = _detect_runtime_or_raise(device)
+    _require_tmol_runtime(runtime, caller="generate_ensemble")
+
+    prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+    active_region = (
+        resolve_interface_active_region(prepared, explicit_residues=active_residues)
+        if active_residues is not None
+        else None
+    )
+    cache = EnsembleCache(Path(cache_dir)) if cache_dir is not None else None
+    return _generate_from_prepared(
+        prepared,
+        proto_cfg,
+        runtime.device,
+        active_region=active_region,
+        cache=cache,
+    )
+
+
 def check_mutations(
     complex_spec: ComplexSpec,
     mutations: Sequence[MutationSet | str],
     *,
+    protocol: ProtocolConfig | str = "single_frame",
     hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT,
     allow_interface_breaks: bool = False,
     shell_radius: float = 8.0,
     device: str | torch.device | None = None,
 ) -> PreflightReport:
-    """Validate structure, mutations, unique neighborhood shells, and batch sizing on CPU."""
+    """Validate structure, protocol, mutations, unique neighborhood shells, and batch sizing on CPU."""
+    parse_protocol_config(protocol)
     if (
         isinstance(shell_radius, bool)
         or not isinstance(shell_radius, (int, float))
@@ -162,18 +360,21 @@ def score_mutations(
     complex_spec: ComplexSpec,
     mutations: Sequence[MutationSet | str],
     *,
+    protocol: ProtocolConfig | str = "single_frame",
+    cache_dir: Path | str | None = None,
     ensemble_pose_stack: Any = None,
     phase2_config: Phase2Config | None = None,
     hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT,
     allow_interface_breaks: bool = False,
     device: str | torch.device | None = None,
 ) -> list[DdGResult]:
-    """Prepare complex, run initial Ca-restrained settle when needed, and score via Phase 2."""
+    """Prepare complex, generate or settle Phase-1 ensemble, and score via Phase 2."""
     config = Phase2Config() if phase2_config is None else phase2_config
     if not isinstance(config, Phase2Config):
         raise TypeError(
             f"phase2_config must be a Phase2Config, got {type(config).__name__}."
         )
+    proto_cfg = parse_protocol_config(protocol)
 
     effective_device = (
         device
@@ -181,16 +382,7 @@ def score_mutations(
         else getattr(ensemble_pose_stack, "device", None)
     )
     runtime = _detect_runtime_or_raise(effective_device)
-    if not runtime.has_tmol:
-        raise RuntimeEnvironmentError(
-            "tmol is required for score_mutations, but it is not installed.",
-            hint="Install tmol in the active Python environment.",
-        )
-    if runtime.device.type == "cuda" and not runtime.has_tmol_cuda:
-        raise RuntimeEnvironmentError(
-            f"CUDA device '{runtime.device}' requested, but the installed tmol build lacks CUDA support.",
-            hint="Reinstall tmol with CUDA support (e.g., pip install 'tmol[cu12]' or 'tmol[cu13]') or use device='cpu'.",
-        )
+    _require_tmol_runtime(runtime, caller="score_mutations")
 
     mutation_sets = _normalize_mutation_sets(mutations)
 
@@ -217,16 +409,36 @@ def score_mutations(
             return results
         return []
 
-    pose_stack = (
-        _settle_initial_pose_stack(prepared, config, runtime.device)
-        if ensemble_pose_stack is None
-        else ensemble_pose_stack
-    )
+    if ensemble_pose_stack is not None:
+        pose_stack = ensemble_pose_stack
+        effective_config = config
+    elif isinstance(proto_cfg, SingleFrameConfig) and cache_dir is None and proto_cfg.num_frames == 1:
+        settle_cfg = (
+            replace(config, max_min_iter=proto_cfg.settle_max_iter)
+            if phase2_config is None and proto_cfg.settle_max_iter != SingleFrameConfig().settle_max_iter
+            else config
+        )
+        pose_stack = _settle_initial_pose_stack(prepared, settle_cfg, runtime.device)
+        effective_config = _merge_phase2_config(config, {}, proto_cfg)
+    else:
+        cache = EnsembleCache(Path(cache_dir)) if cache_dir is not None else None
+        ensemble_result = _generate_from_prepared(
+            prepared,
+            proto_cfg,
+            runtime.device,
+            active_region=None,
+            cache=cache,
+        )
+        pose_stack = ensemble_result.pose_stack
+        effective_config = _merge_phase2_config(
+            config, ensemble_result.phase2_override, proto_cfg
+        )
+
     results, _ = score_phase2_ensemble(
         prepared=prepared,
         ensemble_pose_stack=pose_stack,
         mutation_sets=mutation_sets,
-        config=config,
+        config=effective_config,
         device=runtime.device,
         allow_interface_breaks=allow_interface_breaks,
     )
