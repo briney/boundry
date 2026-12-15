@@ -309,14 +309,32 @@ def _write_output_file(
 ) -> None:
     suffix = output_path.suffix.lower()
     if suffix == ".json":
-        _atomic_write_text(output_path, json.dumps(json_payload, indent=2) + "\n")
+        content = json.dumps(json_payload, indent=2) + "\n"
     elif suffix == ".csv":
-        _atomic_write_text(output_path, csv_text)
+        content = csv_text
     else:
         raise ValidationError(
             f"Unsupported output format '{output_path.suffix}' for '{output_path}'.",
             hint="Specify an output path ending in '.json' or '.csv'.",
         )
+
+    try:
+        if output_path.is_dir():
+            raise ValidationError(
+                f"Output path '{output_path}' is an existing directory.",
+                hint="Specify a writable file path ending in '.json' or '.csv', not a directory.",
+            )
+        _atomic_write_text(output_path, content)
+    except (IsADirectoryError, NotADirectoryError) as exc:
+        raise ValidationError(
+            f"Failed to write output file '{output_path}': {exc}",
+            hint="Specify a valid file path ending in '.json' or '.csv', not a directory.",
+        ) from exc
+    except OSError as exc:
+        raise RuntimeEnvironmentError(
+            f"Failed to write output file '{output_path}': {exc}",
+            hint="Verify directory permissions, available disk space, and that the parent path is writable.",
+        ) from exc
 
 
 @app.command()
@@ -462,11 +480,24 @@ def score(
 ) -> None:
     """Validate mutations (--check) or compute Phase-2 interface and stability ddG."""
     try:
-        if output is not None and output.suffix.lower() not in {".json", ".csv"}:
-            raise ValidationError(
-                f"Unsupported output format '{output.suffix}' for '{output}'.",
-                hint="Specify an output path ending in '.json' or '.csv'.",
-            )
+        if output is not None:
+            try:
+                is_dir = output.is_dir()
+            except OSError as exc:
+                raise ValidationError(
+                    f"Invalid output path '{output}': {exc}",
+                    hint="Specify a writable file path ending in '.json' or '.csv'.",
+                ) from exc
+            if is_dir:
+                raise ValidationError(
+                    f"Output path '{output}' is an existing directory.",
+                    hint="Specify a writable file path ending in '.json' or '.csv', not a directory.",
+                )
+            if output.suffix.lower() not in {".json", ".csv"}:
+                raise ValidationError(
+                    f"Unsupported output format '{output.suffix}' for '{output}'.",
+                    hint="Specify an output path ending in '.json' or '.csv'.",
+                )
 
         paratope_chains = _parse_chain_list(paratope, "--paratope")
         antigen_chains = _parse_chain_list(antigen, "--antigen")

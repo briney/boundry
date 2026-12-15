@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import boundry
 import pytest
 import torch
+
+import boundry
+import boundry.workflows.score as score_module
 from boundry.core.errors import (
     InterfaceHetatmError,
     RuntimeEnvironmentError,
@@ -249,3 +251,52 @@ def test_workflow_auto_device_and_error_handling(mini_interface_pdb: Path):
 
     with pytest.raises(TypeError):
         boundry.score_mutations(spec, ["H:A3W"], phase2_config="bad", device="cpu")  # type: ignore[arg-type]
+
+
+def test_score_mutations_fast_fails_before_settle_on_invalid_or_disulfide_targets(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def _forbid_settle(*_args, **_kwargs):
+        raise AssertionError("_settle_initial_pose_stack must not run for invalid targets")
+
+    monkeypatch.setattr(score_module, "_settle_initial_pose_stack", _forbid_settle)
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    for bad_mut in ("H:A3XYZ", "H:A3HOH", "H:A3AIB"):
+        with pytest.raises(ValidationError) as exc_info:
+            boundry.score_mutations(spec, [bad_mut], device="cpu")
+        assert exc_info.value.exit_code == 3
+
+    dslf_pdb = tmp_path / "disulfide.pdb"
+    dslf_pdb.write_text(
+        """\
+ATOM      1  N   CYS H   1       0.000   0.000   0.000  1.00  0.00           N  
+ATOM      2  CA  CYS H   1       1.458   0.000   0.000  1.00  0.00           C  
+ATOM      3  C   CYS H   1       2.009   1.420   0.000  1.00  0.00           C  
+ATOM      4  O   CYS H   1       1.540   2.278  -0.748  1.00  0.00           O  
+ATOM      5  CB  CYS H   1       1.980  -0.754  -1.207  1.00  0.00           C  
+ATOM      6  SG  CYS H   1       1.800   0.000  -2.800  1.00  0.00           S  
+ATOM      7  N   CYS A   1       1.800   3.000  -5.000  1.00  0.00           N  
+ATOM      8  CA  CYS A   1       1.800   1.542  -5.000  1.00  0.00           C  
+ATOM      9  C   CYS A   1       3.220   1.000  -5.000  1.00  0.00           C  
+ATOM     10  O   CYS A   1       4.078   1.469  -4.252  1.00  0.00           O  
+ATOM     11  CB  CYS A   1       1.800   0.754  -3.793  1.00  0.00           C  
+ATOM     12  SG  CYS A   1       1.800   1.900  -2.200  1.00  0.00           S  
+END
+"""
+    )
+    dslf_spec = ComplexSpec(
+        structure_path=dslf_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    with pytest.raises(ValidationError) as dslf_exc:
+        boundry.score_mutations(dslf_spec, ["H:C1W"], device="cpu")
+    assert dslf_exc.value.exit_code == 3
+    assert "disulfide" in dslf_exc.value.message.lower()

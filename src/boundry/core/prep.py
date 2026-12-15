@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 
 import biotite
@@ -19,7 +21,7 @@ from boundry.core.errors import (
     ValidationError,
     WildTypeMismatchError,
 )
-from boundry.core.numbering import NumberingMap
+from boundry.core.numbering import NumberingMap, residue_starts
 from boundry.core.types import (
     AA_1TO3,
     ComplexSpec,
@@ -66,11 +68,33 @@ def _emit_warning(warnings_list: list[str], message: str) -> None:
 
 
 def _residue_spans(atom_array: struc.AtomArray) -> np.ndarray:
-    return struc.get_residue_starts(
-        atom_array,
-        add_exclusive_stop=True,
-        extra_categories=("res_name",),
-    )
+    return residue_starts(atom_array, add_exclusive_stop=True)
+
+
+def _validate_finite_real(
+    value: float,
+    name: str,
+    *,
+    strictly_positive: bool,
+    hint: str,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
+        raise ValidationError(
+            f"{name} must be a finite real number, got {value!r}.",
+            hint=hint,
+        )
+    fval = float(value)
+    if strictly_positive and fval <= 0.0:
+        raise ValidationError(
+            f"{name} must be positive, got {value}.",
+            hint=hint,
+        )
+    if not strictly_positive and fval < 0.0:
+        raise ValidationError(
+            f"{name} must be non-negative, got {value}.",
+            hint=hint,
+        )
+    return fval
 
 
 def _heavy_atom_mask(atom_array: struc.AtomArray) -> np.ndarray:
@@ -220,9 +244,7 @@ def _strip_waters_and_map_mse(
     water_mask = np.isin(atom_array.res_name, tuple(_WATER_NAMES))
     if water_mask.any():
         water_atoms = atom_array[water_mask]
-        n_water_blocks = len(
-            struc.get_residue_starts(water_atoms, extra_categories=("res_name",))
-        )
+        n_water_blocks = len(residue_starts(water_atoms))
         n_water_atoms = int(np.count_nonzero(water_mask))
         _emit_warning(
             warnings,
@@ -254,11 +276,16 @@ def _apply_cropping(
     paratope_set: set[str],
     antigen_set: set[str],
 ) -> struc.AtomArray:
-    if spec.crop_radius_angstrom is not None and spec.crop_radius_angstrom <= 0:
-        raise ValidationError(
-            f"crop_radius_angstrom must be positive, got {spec.crop_radius_angstrom}.",
+    crop_radius = (
+        _validate_finite_real(
+            spec.crop_radius_angstrom,
+            "crop_radius_angstrom",
+            strictly_positive=True,
             hint="Provide a positive crop radius in Angstroms (e.g., 10.0 or 25.0).",
         )
+        if spec.crop_radius_angstrom is not None
+        else None
+    )
 
     if spec.crop_mode == "none":
         return atom_array
@@ -268,12 +295,12 @@ def _apply_cropping(
         return atom_array[partner_mask]
 
     if spec.crop_mode == "domains":
-        if spec.crop_radius_angstrom is None:
+        if crop_radius is None:
             raise ValidationError(
                 "crop_radius_angstrom is required when crop_mode='domains'.",
                 hint="Set crop_radius_angstrom > 0 (e.g., 10.0 or 25.0).",
             )
-        radius = float(spec.crop_radius_angstrom)
+        radius = crop_radius
         cropped = atom_array[partner_mask]
         paratope_atoms = cropped[np.isin(cropped.chain_id, tuple(paratope_set))]
         paratope_heavy = paratope_atoms[_heavy_atom_mask(paratope_atoms)]
@@ -315,11 +342,12 @@ def _enforce_hetatm_policy(
     interface_hetatm_cutoff: float,
     warnings: list[str],
 ) -> struc.AtomArray:
-    if interface_hetatm_cutoff < 0:
-        raise ValidationError(
-            f"interface_hetatm_cutoff must be non-negative, got {interface_hetatm_cutoff}.",
-            hint="Use a cutoff >= 0.0 A (default 5.0 A).",
-        )
+    cutoff = _validate_finite_real(
+        interface_hetatm_cutoff,
+        "interface_hetatm_cutoff",
+        strictly_positive=False,
+        hint="Use a cutoff >= 0.0 A (default 5.0 A).",
+    )
     if hetatm_policy == HetatmPolicy.PRESERVE:
         return atom_array
 
@@ -354,7 +382,7 @@ def _enforce_hetatm_policy(
         )
         block_coords = _block_heavy_coords(atom_array, s, e)
         min_dist = _min_pairwise_distance(block_coords, opp_coords)
-        is_interface = min_dist <= interface_hetatm_cutoff
+        is_interface = min_dist <= cutoff
         het_blocks.append((b, s, e, label, res_name, min_dist, is_interface))
 
     if not het_blocks:
@@ -366,7 +394,7 @@ def _enforce_hetatm_policy(
     if hetatm_policy == HetatmPolicy.STRICT and iface:
         details = ", ".join(f"{lbl} ({resn}, {dist:.2f} A)" for _, _, _, lbl, resn, dist, _ in iface)
         raise InterfaceHetatmError(
-            f"Interface non-water HETATM block(s) within {interface_hetatm_cutoff:.1f} A "
+            f"Interface non-water HETATM block(s) within {cutoff:.1f} A "
             f"of opposing partner: {details}.",
             hint=(
                 "Re-run with '--hetatm-policy warn_and_strip' to strip interface HETATMs, "
@@ -602,11 +630,12 @@ def validate_mutation_set(
             "MutationSet contains no mutations.",
             hint="Provide at least one target mutation.",
         )
-    if break_radius_angstrom < 0:
-        raise ValidationError(
-            f"break_radius_angstrom must be non-negative, got {break_radius_angstrom}.",
-            hint="Use a radius >= 0.0 A (default 8.0 A).",
-        )
+    break_radius = _validate_finite_real(
+        break_radius_angstrom,
+        "break_radius_angstrom",
+        strictly_positive=False,
+        hint="Use a radius >= 0.0 A (default 8.0 A).",
+    )
 
     target_indices: list[int] = []
     for mut in mutation_set.mutations:
@@ -644,7 +673,7 @@ def validate_mutation_set(
         )
         break_coords = np.vstack([flank_a, flank_b])
         dist = _min_pairwise_distance(target_coords, break_coords)
-        if dist <= break_radius_angstrom:
+        if dist <= break_radius:
             rid_a = prepared.numbering_map.to_residue_id(break_idx).format()
             rid_b = prepared.numbering_map.to_residue_id(break_idx + 1).format()
             near_breaks.append(f"{rid_a} -> {rid_b} ({dist:.2f} A)")
@@ -654,12 +683,12 @@ def validate_mutation_set(
             logger.warning(
                 "Allowing %d polymer chain break(s) within %.1f A of target mutation(s): %s.",
                 len(near_breaks),
-                break_radius_angstrom,
+                break_radius,
                 ", ".join(near_breaks),
             )
             return
         raise InterfaceChainBreakError(
-            f"Polymer chain break(s) within {break_radius_angstrom:.1f} A of target mutation(s): "
+            f"Polymer chain break(s) within {break_radius:.1f} A of target mutation(s): "
             f"{', '.join(near_breaks)}.",
             hint=(
                 "Repair missing backbone coordinates around the break, or pass "

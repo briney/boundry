@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import boundry.scoring as scoring_pkg
+import boundry.scoring.restraints as restraints_mod
 from boundry.scoring.restraints import CaPairRestraints
 
 
@@ -409,3 +410,42 @@ def test_ca_pair_restraints_empty_pairs_preserves_grad_and_validates_inputs():
     zw_out = zero_weight(zw_coords)
     assert torch.equal(zw_out, torch.zeros((1,), dtype=torch.float64))
     assert zw_out.requires_grad is True
+
+
+def test_ca_pair_restraints_validate_false_skips_bounds_sync_and_matches_exact(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ref_coords = torch.tensor(
+        [[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+    )
+    restraints = CaPairRestraints.from_reference_coords(
+        ref_coords=ref_coords,
+        ca_atom_indices=torch.tensor([0, 1], dtype=torch.long),
+        ca_block_indices=torch.tensor([0, 1], dtype=torch.long),
+        shell_indices=frozenset({0}),
+    )
+    frame_idx = torch.tensor([1, 0], dtype=torch.long)
+    ca_idx = torch.tensor([[0, 1], [0, 1]], dtype=torch.long)
+    coords = torch.tensor(
+        [[[0.0, 0.0, 0.0], [5.5, 0.0, 0.0]], [[0.0, 0.0, 0.0], [5.5, 0.0, 0.0]]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    expected = restraints(coords, frame_indices=frame_idx, ca_atom_indices=ca_idx)
+    expected_grad = torch.autograd.grad(expected.sum(), coords)[0]
+
+    def _forbid_bounds(*_args, **_kwargs):
+        raise AssertionError("_validate_bounds must not be called when validate=False")
+
+    monkeypatch.setattr(restraints_mod, "_validate_bounds", _forbid_bounds)
+    fast_coords = coords.detach().clone().requires_grad_(True)
+    fast = restraints(
+        fast_coords,
+        frame_indices=frame_idx,
+        ca_atom_indices=ca_idx,
+        validate=False,
+    )
+    fast_grad = torch.autograd.grad(fast.sum(), fast_coords)[0]
+    assert torch.allclose(fast, expected, atol=1e-12)
+    assert torch.allclose(fast_grad, expected_grad, atol=1e-12)

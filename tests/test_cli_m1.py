@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from boundry.cli import app
 from typer.testing import CliRunner
+
+import boundry.cli as cli_module
+from boundry.cli import app
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -39,6 +41,9 @@ def test_manual_emits_plain_markdown_without_ansi():
     res_schemas = _run_cli("manual", "schemas")
     assert res_schemas.returncode == 0
     assert "ddg_stability_raw" in res_schemas.stdout
+    assert "fa_ljatr" in res_schemas.stdout
+    assert "fa_ljrep" in res_schemas.stdout
+    assert "fa_atr" not in res_schemas.stdout
     assert "PreflightReport" in res_schemas.stdout
     assert "RuntimeInfo" in res_schemas.stdout
     assert not ANSI_RE.search(res_schemas.stdout)
@@ -310,3 +315,74 @@ def test_score_long_inline_mutations_exceeding_name_max(mini_interface_pdb: Path
     report = json.loads(res.stdout)
     assert report["num_mutations"] == len(muts)
     assert report["num_unique_shells"] >= 2
+
+
+def test_score_output_directory_and_oserror_emit_structured_json_error(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    out_dir_no_suffix = tmp_path / "existing_dir"
+    out_dir_no_suffix.mkdir()
+    out_dir_json_suffix = tmp_path / "existing_dir.json"
+    out_dir_json_suffix.mkdir()
+
+    for dir_path in (out_dir_no_suffix, out_dir_json_suffix):
+        res = _run_cli(
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3A",
+            "--device",
+            "cpu",
+            "--check",
+            "--output",
+            str(dir_path),
+            "--json",
+        )
+        assert res.returncode in (3, 4)
+        assert res.stdout == ""
+        payload = json.loads(res.stderr)
+        assert payload["exit_code"] == res.returncode
+        assert str(dir_path) in payload["message"]
+        assert payload["hint"] != ""
+
+    # Also test an OSError raised inside _atomic_write_text (e.g. PermissionError).
+    target_out = tmp_path / "unwritable.json"
+
+    def _fail_write(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cli_module, "_atomic_write_text", _fail_write)
+    runner = CliRunner()
+    res_perm = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3A",
+            "--device",
+            "cpu",
+            "--check",
+            "--output",
+            str(target_out),
+            "--json",
+        ],
+    )
+    assert res_perm.exit_code == 4
+    assert res_perm.stdout == ""
+    perm_payload = json.loads(res_perm.stderr)
+    assert perm_payload["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+    assert perm_payload["exit_code"] == 4
+    assert str(target_out) in perm_payload["message"]
+    assert "Permission denied" in perm_payload["message"]
+    assert perm_payload["hint"] != ""

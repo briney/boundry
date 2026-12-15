@@ -276,13 +276,13 @@ class CaPairRestraints:
             weight=wt,
         )
 
-    def __call__(
+    def validate_call_inputs(
         self,
         coords: torch.Tensor,
         frame_indices: torch.Tensor | None = None,
         ca_atom_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Compute per-pose C-alpha restraint energies [B] anchored to reference frames."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Validate coordinate and optional frame/C-alpha index tensors."""
         coords_3d = _normalize_coords(coords, "coords", promote_half=False)
         batch_size, num_atoms, _ = coords_3d.shape
 
@@ -325,6 +325,37 @@ class CaPairRestraints:
                 )
             ca_idx = ca_atom_indices.to(device=coords_3d.device, dtype=torch.long)
             _validate_bounds(ca_idx, "ca_atom_indices", min_val=0, max_exclusive=num_atoms)
+
+        return coords_3d, frame_idx, ca_idx
+
+    def __call__(
+        self,
+        coords: torch.Tensor,
+        frame_indices: torch.Tensor | None = None,
+        ca_atom_indices: torch.Tensor | None = None,
+        *,
+        validate: bool = True,
+    ) -> torch.Tensor:
+        """Compute per-pose C-alpha restraint energies [B] anchored to reference frames."""
+        if validate:
+            coords_3d, frame_idx, ca_idx = self.validate_call_inputs(
+                coords,
+                frame_indices=frame_indices,
+                ca_atom_indices=ca_atom_indices,
+            )
+        else:
+            coords_3d = coords.unsqueeze(0) if coords.ndim == 2 else coords
+            frame_idx = (
+                None
+                if frame_indices is None
+                else frame_indices.to(device=coords_3d.device, dtype=torch.long)
+            )
+            ca_idx = (
+                None
+                if ca_atom_indices is None
+                else ca_atom_indices.to(device=coords_3d.device, dtype=torch.long)
+            )
+        batch_size = coords_3d.shape[0]
 
         if self.num_pairs == 0:
             # Slice empty atom axis so zero output stays on coords' device/dtype and grad graph.

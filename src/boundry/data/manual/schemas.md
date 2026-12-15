@@ -62,11 +62,11 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
     "ddg_median": -1.42,
     "per_frame_ddg": [-1.42],
     "per_term_interface_deltas": {
-      "fa_atr": -1.80,
-      "fa_rep": 0.25
+      "fa_ljatr": -1.80,
+      "fa_ljrep": 0.25
     },
     "per_term_stability_deltas": {
-      "fa_atr": -0.40,
+      "fa_ljatr": -0.40,
       "dunbrack_rot": 0.12
     }
   }

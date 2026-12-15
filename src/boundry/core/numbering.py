@@ -7,9 +7,31 @@ from pathlib import Path
 import biotite.structure as struc
 import numpy as np
 from biotite.structure.io.pdb import PDBFile
+from biotite.structure.segments import get_segment_starts
 
 from boundry.core.errors import ResidueNotFoundError, ValidationError
 from boundry.core.types import ResidueId
+
+
+def residue_starts(
+    atom_array: struc.AtomArray | struc.AtomArrayStack,
+    *,
+    add_exclusive_stop: bool = False,
+) -> np.ndarray:
+    """Return residue start indices splitting on res_name and optional sym_id.
+
+    Uses ``biotite.structure.segments.get_segment_starts`` directly so ``core``
+    matches native Biotite 2.0.0 semantics even if ``atomworks`` monkey-patches
+    ``biotite.structure.get_residue_starts``.
+    """
+    categories = ["chain_id", "res_id", "ins_code", "res_name"]
+    if "sym_id" in atom_array.get_annotation_categories():
+        categories.append("sym_id")
+    return get_segment_starts(
+        atom_array,
+        add_exclusive_stop=add_exclusive_stop,
+        equal_categories=categories,
+    )
 
 
 class NumberingMap:
@@ -36,7 +58,7 @@ class NumberingMap:
         if atom_array.array_length() == 0:
             return cls(residue_ids=(), block_types=())
 
-        starts = struc.get_residue_starts(atom_array, extra_categories=("res_name",))
+        starts = residue_starts(atom_array)
         residue_ids: list[ResidueId] = []
         block_types: list[str] = []
         seen: set[ResidueId] = set()

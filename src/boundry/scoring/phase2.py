@@ -16,6 +16,9 @@ import biotite.structure as struc
 import numpy as np
 import tmol
 import torch
+from biotite.structure.segments import get_segment_starts
+from tmol.database import ParameterDatabase
+from tmol.database.chemical import DEPROTONATED_STATE
 from tmol.optimization._lbfgs_armijo import LBFGS_Armijo
 from tmol.optimization._minimizers import _run_min
 from tmol.pack._impose_rotamers import (
@@ -47,9 +50,13 @@ from tmol.pose._pose_stack_builder import PoseStackBuilder
 from boundry.core.errors import ValidationError
 from boundry.core.prep import PreparedComplex, _residue_spans, validate_mutation_set
 from boundry.core.runtime import recommend_max_poses_per_batch
-from boundry.core.types import CovalentLink, DdGResult, MutationSet
+from boundry.core.types import AA_1TO3, CovalentLink, DdGResult, MutationSet
 from boundry.scoring.restraints import CaPairRestraints
 from boundry.scoring.shell import group_mutations_by_shell
+
+_STANDARD_AA_NAME3S: frozenset[str] = frozenset(AA_1TO3.values())
+_DNA_NAME3S: frozenset[str] = frozenset({"DA", "DC", "DG", "DT"})
+_RNA_NAME3S: frozenset[str] = frozenset({"A", "C", "G", "U"})
 
 # Strictly intra-molecular, bonded, or 1-body beta2016 terms in tmol.
 # Rigidly translating the antigen leaves these invariant between bound and unbound
@@ -95,36 +102,39 @@ def _register_param_db(pbt: Any, param_db: Any) -> None:
 
 
 def _ensure_biotite_get_residue_starts_compat() -> None:
-    """Restore Biotite's extra_categories support after atomworks monkey-patches Biotite."""
+    """Restore Biotite's extra_categories and sym_id support after atomworks monkey-patches Biotite."""
     current = struc.get_residue_starts
-    if "extra_categories" in inspect.signature(current).parameters:
+    residues_current = struc.residues.get_residue_starts
+    if (
+        "extra_categories" in inspect.signature(current).parameters
+        and "extra_categories" in inspect.signature(residues_current).parameters
+    ):
         return
-
-    from atomworks.io.utils.selection import annot_start_stop_idxs
 
     def _compat_get_residue_starts(
         atom_array: struc.AtomArray | struc.AtomArrayStack,
         add_exclusive_stop: bool = False,
         extra_categories: Sequence[str] = (),
     ) -> np.ndarray:
-        if not extra_categories:
-            return current(atom_array, add_exclusive_stop=add_exclusive_stop)
-        if _ORIG_BIOTITE_GET_RESIDUE_STARTS is not None:
+        existing = atom_array.get_annotation_categories()
+        if (
+            _ORIG_BIOTITE_GET_RESIDUE_STARTS is not None
+            and "transformation_id" not in existing
+        ):
             return _ORIG_BIOTITE_GET_RESIDUE_STARTS(
                 atom_array,
                 add_exclusive_stop=add_exclusive_stop,
                 extra_categories=extra_categories,
             )
-        existing = atom_array.get_annotation_categories()
-        base = ["chain_id", "res_id", "ins_code", "transformation_id"]
+        base = ["chain_id", "res_id", "ins_code", "transformation_id", "sym_id"]
         annots = [a for a in base if a in existing]
         for extra in extra_categories:
             if extra in existing and extra not in annots:
                 annots.append(extra)
-        return annot_start_stop_idxs(
+        return get_segment_starts(
             atom_array,
-            annots=annots,
             add_exclusive_stop=add_exclusive_stop,
+            equal_categories=annots,
         )
 
     struc.get_residue_starts = _compat_get_residue_starts
@@ -311,6 +321,7 @@ def build_pose_stack_from_prepared(
 
     needs_ligand_prep = not bool(np.all(prepared.is_polymer))
     base_array = prepared.atom_array.copy()
+    _ensure_biotite_get_residue_starts_compat()
     if needs_ligand_prep and base_array.bonds is None:
         base_array.bonds = struc.connect_via_residue_names(base_array, inter_residue=False)
         _add_covalent_links_to_bond_list(base_array, prepared.covalent_links)
@@ -653,9 +664,14 @@ class _RestrainedCartesianSfxnNetwork(torch.nn.Module):
         )
         self.segment_ids = pose_for_atom.repeat_interleave(3)
 
+        _, validated_frame_indices, validated_ca_atom_indices = restraints.validate_call_inputs(
+            self.full_coords,
+            frame_indices=frame_indices,
+            ca_atom_indices=ca_atom_indices,
+        )
         self._restraints = restraints
-        self._frame_indices = frame_indices
-        self._ca_atom_indices = ca_atom_indices
+        self._frame_indices = validated_frame_indices
+        self._ca_atom_indices = validated_ca_atom_indices
 
     def forward(self) -> torch.Tensor:
         if not self._all_coords_movable:
@@ -668,6 +684,7 @@ class _RestrainedCartesianSfxnNetwork(torch.nn.Module):
                 self.full_coords,
                 frame_indices=self._frame_indices,
                 ca_atom_indices=self._ca_atom_indices,
+                validate=False,
             )
         return energies
 
@@ -870,6 +887,116 @@ def _evaluate_branch_chunks(
     return torch.cat(bound_chunks, dim=0), torch.cat(unbound_chunks, dim=0), max_drift
 
 
+def _is_compatible_default_db_target(actual_block: str, target_name3: str) -> bool:
+    """Check default PackerPalette exchange compatibility for non-standard polymer blocks."""
+    chem_db = ParameterDatabase.get_default().chemical
+    orig_types = [
+        rt
+        for rt in chem_db.residues
+        if rt.name3 == actual_block
+        and rt.properties.polymer.is_polymer
+        and rt.properties.protonation.protonation_state != DEPROTONATED_STATE
+    ]
+    target_types = [
+        rt
+        for rt in chem_db.residues
+        if rt.name3 == target_name3
+        and rt.properties.is_canonical
+        and rt.properties.polymer.is_polymer
+        and rt.properties.protonation.protonation_state != DEPROTONATED_STATE
+    ]
+    for orig_rt in orig_types:
+        orig_poly = orig_rt.properties.polymer
+        orig_conns = tuple(c.name for c in orig_rt.connections)
+        for alt_rt in target_types:
+            alt_poly = alt_rt.properties.polymer
+            alt_conns = tuple(c.name for c in alt_rt.connections)
+            if (
+                alt_poly.polymer_type != orig_poly.polymer_type
+                or alt_poly.backbone_type != orig_poly.backbone_type
+                or alt_conns != orig_conns
+            ):
+                continue
+            if alt_poly.sidechain_chirality == orig_poly.sidechain_chirality:
+                return True
+            if orig_poly.polymer_type == "amino_acid" and (
+                (orig_poly.sidechain_chirality == "l" and alt_poly.sidechain_chirality == "achiral")
+                or (orig_poly.sidechain_chirality == "achiral" and alt_poly.sidechain_chirality == "l")
+                or (orig_poly.sidechain_chirality == "d" and alt_poly.sidechain_chirality == "achiral")
+            ):
+                return True
+    return False
+
+
+def validate_phase2_mutation_targets(
+    prepared: PreparedComplex,
+    mutation_sets: Sequence[MutationSet],
+) -> None:
+    """Validate that mutant targets are packable and respect covalent links before settle/packing."""
+    if not mutation_sets:
+        return
+
+    disulfide_blocks = {
+        b_idx
+        for link in prepared.covalent_links
+        if link.link_type == "disulfide"
+        for b_idx in (link.block_a, link.block_b)
+    }
+    glycosidic_blocks = {
+        b_idx
+        for link in prepared.covalent_links
+        if link.link_type == "glycosidic"
+        for b_idx in (link.block_a, link.block_b)
+    }
+
+    for mut_set in mutation_sets:
+        for mut in mut_set.mutations:
+            b_idx = prepared.numbering_map.to_index(mut.residue_id)
+            actual_block = prepared.block_types[b_idx]
+            target_name3 = mut.mut_block.upper()
+            rid_str = mut.residue_id.format()
+
+            if b_idx in disulfide_blocks and target_name3 != actual_block:
+                raise ValidationError(
+                    f"Cannot mutate disulfide-bonded cysteine {rid_str} from '{actual_block}' to '{target_name3}'.",
+                    hint=(
+                        "Disulfide-bonded cysteines (CYD) participate in an inter-residue covalent bond "
+                        "and cannot be mutated to another residue type under the default PackerPalette."
+                    ),
+                )
+            if b_idx in glycosidic_blocks and target_name3 != actual_block:
+                raise ValidationError(
+                    f"Cannot mutate covalently conjugated residue {rid_str} from '{actual_block}' to '{target_name3}'.",
+                    hint="Covalently glycosylated blocks cannot be mutated to another chemical block.",
+                )
+            if target_name3 == actual_block:
+                continue
+            if not prepared.is_polymer[b_idx]:
+                raise ValidationError(
+                    f"Cannot mutate non-polymer block {rid_str} ('{actual_block}') to '{target_name3}'.",
+                    hint="Phase-2 packing only supports identity mutations on polymer residues.",
+                )
+
+            if actual_block in _STANDARD_AA_NAME3S:
+                compatible = target_name3 in _STANDARD_AA_NAME3S
+            elif actual_block in _DNA_NAME3S:
+                compatible = target_name3 in _DNA_NAME3S
+            elif actual_block in _RNA_NAME3S:
+                compatible = target_name3 in _RNA_NAME3S
+            else:
+                compatible = _is_compatible_default_db_target(actual_block, target_name3)
+
+            if not compatible:
+                raise ValidationError(
+                    f"Unsupported or non-packable mutant block '{target_name3}' at {rid_str} "
+                    f"(wild-type '{actual_block}').",
+                    hint=(
+                        "Specify a canonical packable target compatible with the default PackerPalette "
+                        "(e.g., one of the 20 standard L-amino acids for protein positions)."
+                    ),
+                )
+
+
 def _validate_inputs(
     prepared: PreparedComplex,
     ensemble_pose_stack: Any,
@@ -911,7 +1038,6 @@ def _validate_inputs(
             hint="Assign distinct non-empty paratope_chains and antigen_chains in ComplexSpec.",
         )
 
-    supported_name3 = {bt.name3 for bt in ensemble_pose_stack.packed_block_types.active_block_types}
     for mut_set in mutation_sets:
         if not isinstance(mut_set, MutationSet):
             raise TypeError(
@@ -923,12 +1049,42 @@ def _validate_inputs(
             allow_interface_breaks=allow_interface_breaks,
             break_radius_angstrom=config.shell_radius,
         )
+
+    validate_phase2_mutation_targets(prepared, mutation_sets)
+    if not mutation_sets:
+        return
+
+    pbt = ensemble_pose_stack.packed_block_types
+    supported_name3 = {bt.name3 for bt in pbt.active_block_types}
+    n_allowed, allowed_bts, _ = PackerPalette().block_types_from_original(
+        pbt,
+        ensemble_pose_stack.block_type_ind64[0:1],
+    )
+    for mut_set in mutation_sets:
         for mut in mut_set.mutations:
+            b_idx = prepared.numbering_map.to_index(mut.residue_id)
             target_name3 = mut.mut_block.upper()
+            rid_str = mut.residue_id.format()
             if target_name3 not in supported_name3:
                 raise ValidationError(
-                    f"Unsupported mutant block '{target_name3}' at {mut.residue_id.format()}.",
+                    f"Unsupported mutant block '{target_name3}' at {rid_str}.",
                     hint="Specify a standard amino-acid or database-supported chemical block.",
+                )
+            n_choices = int(n_allowed[0, b_idx].item())
+            allowed_indices = allowed_bts[0, b_idx, :n_choices].tolist()
+            allowed_name3s = {
+                pbt.active_block_types[idx].name3 for idx in allowed_indices if idx >= 0
+            }
+            if target_name3 not in allowed_name3s:
+                orig_bt_idx = int(ensemble_pose_stack.block_type_ind64[0, b_idx].item())
+                orig_name = (
+                    pbt.active_block_types[orig_bt_idx].name
+                    if orig_bt_idx >= 0
+                    else prepared.block_types[b_idx]
+                )
+                raise ValidationError(
+                    f"Target mutant block '{target_name3}' is not packable at {rid_str} ({orig_name}).",
+                    hint=f"Allowed packable block types at {rid_str}: {sorted(allowed_name3s)}.",
                 )
 
 
@@ -1106,7 +1262,7 @@ def score_phase2_ensemble(
             ddg_terms_per_frame = m_dg_bind - wt_dg_bind_terms
             stab_terms_per_frame = m_unbound - wt_unbound_terms
 
-            per_frame_ddg = ddg_terms_per_frame[:, active_term_indices].sum(dim=1).tolist()
+            per_frame_ddg = ddg_terms_per_frame[:, inter_term_indices].sum(dim=1).tolist()
             per_frame_ddg_float = [float(val) for val in per_frame_ddg]
             per_frame_stab = stab_terms_per_frame[:, active_term_indices].sum(dim=1)
 

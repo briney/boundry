@@ -37,13 +37,13 @@ from boundry.scoring.phase2 import (
     _PARAM_DB_BY_PBT_ID,
     Phase2Config,
     _build_block_type_metadata,
-    _ensure_biotite_get_residue_starts_compat,
     _extract_ca_anchors,
     _map_pose_atoms_to_blocks,
     _pose_ca_atom_indices,
     _RestrainedCartesianSfxnNetwork,
     build_pose_stack_from_prepared,
     score_phase2_ensemble,
+    validate_phase2_mutation_targets,
 )
 from boundry.scoring.restraints import CaPairRestraints
 from boundry.scoring.shell import group_mutations_by_shell
@@ -180,7 +180,6 @@ def check_mutations(
     runtime = _detect_runtime_or_raise(device)
     mutation_sets = _normalize_mutation_sets(mutations)
 
-    _ensure_biotite_get_residue_starts_compat()
     prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
     for mut_set in mutation_sets:
         validate_mutation_set(
@@ -189,6 +188,7 @@ def check_mutations(
             allow_interface_breaks=allow_interface_breaks,
             break_radius_angstrom=float(shell_radius),
         )
+    validate_phase2_mutation_targets(prepared, mutation_sets)
 
     heavy_coords, heavy_block_idx = _extract_heavy_coords_and_blocks(prepared)
     shell_groups = group_mutations_by_shell(
@@ -246,7 +246,6 @@ def score_mutations(
 
     mutation_sets = _normalize_mutation_sets(mutations)
 
-    _ensure_biotite_get_residue_starts_compat()
     prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
     for mut_set in mutation_sets:
         validate_mutation_set(
@@ -255,6 +254,7 @@ def score_mutations(
             allow_interface_breaks=allow_interface_breaks,
             break_radius_angstrom=config.shell_radius,
         )
+    validate_phase2_mutation_targets(prepared, mutation_sets)
 
     if not mutation_sets:
         if ensemble_pose_stack is not None:

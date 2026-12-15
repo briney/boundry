@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import biotite.structure as struc
 import numpy as np
 import pytest
 
@@ -14,6 +15,7 @@ from boundry.core.errors import (
     ValidationError,
     WildTypeMismatchError,
 )
+from boundry.core.numbering import NumberingMap
 from boundry.core.prep import (
     PreparedComplex,
     prepare_complex,
@@ -587,4 +589,86 @@ def test_prepare_complex_maps_biotite_parse_errors_and_loads_model_one_directly(
         [0.0, 0.0, 0.0],
         atol=1e-5,
     )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_prep_rejects_nan_inf_and_bool_scalars(tmp_path: Path, bad_value: float | bool):
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 1, (0.0, 0.0, 4.0))
+    lines.extend(res_lines)
+    pdb_path = tmp_path / "scalar_val.pdb"
+    pdb_path.write_text("".join(lines))
+
+    with pytest.raises(ValidationError) as crop_exc:
+        prepare_complex(
+            ComplexSpec(
+                structure_path=pdb_path,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+                crop_mode="domains",
+                crop_radius_angstrom=bad_value,  # type: ignore[arg-type]
+            )
+        )
+    assert crop_exc.value.exit_code == 3
+
+    with pytest.raises(ValidationError) as het_exc:
+        prepare_complex(
+            ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+            interface_hetatm_cutoff=bad_value,  # type: ignore[arg-type]
+        )
+    assert het_exc.value.exit_code == 3
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    with pytest.raises(ValidationError) as break_exc:
+        validate_mutation_set(
+            prepared,
+            parse_mutation_set("H:A1W"),
+            break_radius_angstrom=bad_value,  # type: ignore[arg-type]
+        )
+    assert break_exc.value.exit_code == 3
+
+
+def test_core_residue_starts_immune_to_biotite_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    orig_get_residue_starts = struc.get_residue_starts
+
+    def _atomworks_style_no_extra(atom_array, add_exclusive_stop=False):
+        return orig_get_residue_starts(atom_array, add_exclusive_stop=add_exclusive_stop)
+
+    monkeypatch.setattr(struc, "get_residue_starts", _atomworks_style_no_extra)
+    monkeypatch.setattr(struc.residues, "get_residue_starts", _atomworks_style_no_extra)
+
+    # Adjacent atoms sharing res_id=10 but differing res_name (ALA vs GLY) and sym_id (0 vs 1).
+    atoms = [
+        struc.Atom([0.0, 0.0, 0.0], chain_id="H", res_id=10, ins_code="", res_name="ALA", atom_name="CA", element="C"),
+        struc.Atom([3.8, 0.0, 0.0], chain_id="H", res_id=10, ins_code="", res_name="GLY", atom_name="CA", element="C"),
+    ]
+    arr = struc.array(atoms)
+    arr.set_annotation("sym_id", np.array([0, 1], dtype=int))
+    with pytest.raises(ValidationError, match="Duplicate residue identifier"):
+        NumberingMap.from_atom_array(arr)
+
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "O", "HOH", "H", 501, (20.0, 20.0, 20.0), element="O", hetero=True))
+    serial += 1
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 1, (0.0, 0.0, 4.0))
+    lines.extend(res_lines)
+    pdb_path = tmp_path / "monkeypatched.pdb"
+    pdb_path.write_text("".join(lines))
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    assert prepared.block_types == ("ALA", "GLY")
+    assert any("water" in w.lower() for w in prepared.warnings)
 
