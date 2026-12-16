@@ -801,3 +801,59 @@ def test_materialize_lead_pdb_preserves_hetatm_and_validates_medoid_inputs(
     )
     assert reloaded_wt.numbering_map.residue_ids == prepared.numbering_map.residue_ids
     assert reloaded_wt.block_types == prepared.block_types
+
+
+def test_materialize_lead_pdb_strips_metal_virtual_atoms(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    raw_lines = [
+        line for line in mini_interface_pdb.read_text().splitlines() if line.strip() != "END"
+    ]
+    zn_line = "HETATM  249 ZN    ZN A 301       5.000   2.000  -2.000  1.00  0.00          ZN  "
+    zn_pdb = tmp_path / "mini_with_zn.pdb"
+    zn_pdb.write_text("\n".join([*raw_lines, zn_line, "END", ""]))
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=zn_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    zn_idx = prepared.numbering_map.to_index(ResidueId("A", 301))
+    assert prepared.block_types[zn_idx] == "ZN"
+
+    out_path = materialize_lead_pdb(
+        prepared,
+        parse_mutation_set("H:A3W"),
+        tmp_path / "lead_zn.pdb",
+        mode="parent_backbone_relax",
+        phase2_config=Phase2Config(max_min_iter=3, seed=0),
+        device="cpu",
+    )
+    reloaded = prepare_complex(
+        ComplexSpec(
+            structure_path=out_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert reloaded.numbering_map.residue_ids == prepared.numbering_map.residue_ids
+    reloaded_zn_idx = reloaded.numbering_map.to_index(ResidueId("A", 301))
+    assert reloaded.block_types[reloaded_zn_idx] == "ZN"
+    assert not bool(reloaded.is_polymer[reloaded_zn_idx])
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("H", 3))] == "TRP"
+
+    spans = _residue_spans(reloaded.atom_array)
+    zn_atoms = reloaded.atom_array[int(spans[reloaded_zn_idx]) : int(spans[reloaded_zn_idx + 1])]
+    assert zn_atoms.array_length() == 1
+    assert str(zn_atoms.atom_name[0]) == "ZN"
+    assert str(zn_atoms.element[0]) == "ZN"
+    assert not np.any(reloaded.atom_array.element == "VR")
+    assert not any(
+        str(name).startswith("V") and str(name)[1:].isdigit()
+        for name in reloaded.atom_array.atom_name
+    )

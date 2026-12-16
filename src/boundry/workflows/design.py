@@ -755,10 +755,17 @@ def pose_to_atom_array_preserving_numbering(
         is_hetero = not bool(prepared.is_polymer[b_idx])
         res_name = str(bt.name3).strip().upper()
 
+        virtual_names = frozenset(getattr(bt.properties, "virtual", ()) or ())
+
         for local_idx, atom in enumerate(bt.atoms):
-            if atom.atom_type.startswith("VIRT"):
-                continue
             atom_name = str(atom.name).strip()
+            if (
+                atom.name in virtual_names
+                or atom_name in virtual_names
+                or atom.atom_type.upper().startswith(("VIRT", "VRT"))
+                or element_by_type.get(atom.atom_type) == "VR"
+            ):
+                continue
             elem = (element_by_type.get(atom.atom_type) or atom_name[0]).upper()
             chain_ids.append(rid.chain)
             res_ids.append(rid.resseq)
