@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import boundry.benchmarks.runner as runner_mod
-from boundry.benchmarks.metrics import ProtocolLeaderboardRow
+from boundry.benchmarks.metrics import ProtocolLeaderboardRow, evaluate_predictions
 from boundry.benchmarks.runner import (
     BenchmarkRunConfig,
     BenchmarkShardPreflight,
@@ -19,10 +19,11 @@ from boundry.benchmarks.runner import (
     run_benchmark_shard,
     summarize_benchmark_runs,
 )
-from boundry.core.errors import ValidationError
+from boundry.benchmarks.skempi import load_benchmark_entries
+from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.prep import prepare_complex
 from boundry.core.types import ComplexSpec, HetatmPolicy
-from boundry.ensembles.base import TmolBackrubConfig
+from boundry.ensembles.base import TmolBackrubConfig, TmolFastRelaxConfig
 from boundry.scoring.gam import GamFitConfig, GamModel, load_gam_artifact
 from boundry.scoring.shell import group_mutations_by_shell
 from boundry.workflows.score import _extract_heavy_coords_and_blocks
@@ -980,3 +981,263 @@ def test_summarize_benchmark_runs_computes_per_split_pareto_frontier(
     assert len(zemu_pareto) >= 1
     assert {r.split for r in report.pareto_rows} == {"ab_ag", "zemu"}
     assert len(report.pareto_rows) == len(ab_pareto) + len(zemu_pareto)
+
+
+def test_cross_dataset_pdb_id_case_shares_complex_key_and_metrics_group(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1VFB.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            ["1VFB_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+            ["1VFB_H_A", "YH2F", "AB/AG", "", "2.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+        ],
+    )
+    (data_dir / "ab_bind.csv").write_text(
+        '#PDB,"Partners(A/B)",Mutation,"ddG(kcal/mol)"\n'
+        '1vfb,H/A,"H:V7A",-0.8\n'
+        '1vfb,H/A,"H:L5A",1.2\n',
+        encoding="utf-8",
+    )
+
+    entries = load_benchmark_entries(data_dir, split="ab_ag")
+    assert len(entries) == 4
+    assert {e.pdb_id for e in entries} == {"1VFB", "1vfb"}
+    direct_metrics = evaluate_predictions(
+        entries, [e.ddg_exp for e in entries], min_complex_mutations=3
+    )
+    assert direct_metrics.num_complexes == 1
+    assert direct_metrics.num_evaluated_complexes == 1
+    assert direct_metrics.per_complex_mean_pearson_r == pytest.approx(1.0)
+
+    out_dir = tmp_path / "runs"
+    cfg = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=out_dir,
+        split="ab_ag",
+        protocols=("single_frame",),
+        num_frames_list=(1,),
+        max_min_iter=5,
+        device="cpu",
+    )
+    preflight = check_benchmark_shard(cfg)
+    assert preflight.total_complexes == 1
+    assert preflight.shard_complexes == 1
+    assert preflight.shard_mutations == 4
+
+    summary = run_benchmark_shard(cfg)
+    assert summary.completed_checkpoints == 1
+    assert len(summary.checkpoint_paths) == 1
+    ckpt_payload = json.loads(summary.checkpoint_paths[0].read_text(encoding="utf-8"))
+    assert ckpt_payload["complex_key"] == "1VFB_H_A"
+    assert {rec["pdb_id"] for rec in ckpt_payload["records"]} == {"1VFB", "1vfb"}
+
+    report = summarize_benchmark_runs(
+        out_dir,
+        tmp_path / "summary",
+        fit_gam_models=False,
+        min_complex_mutations=3,
+    )
+    assert len(report.rows) == 1
+    overall = report.rows[0].overall
+    assert overall.num_complexes == 1
+    assert overall.num_evaluated_complexes == 1
+    assert overall.per_complex_mean_pearson_r is not None
+
+
+def test_run_benchmark_shard_records_openmm_and_runtime_errors_but_reraises_runtime_env_error(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    pdb_text = mini_interface_pdb.read_text(encoding="utf-8")
+    for pdb_id in ("1AAA", "1BBB", "1CCC", "1DDD"):
+        (pdbs_dir / f"{pdb_id}.pdb").write_text(pdb_text, encoding="utf-8")
+
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            ["1AAA_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+            ["1BBB_H_A", "AH3W", "AB/AG", "", "4.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+            ["1CCC_H_A", "AH3W", "AB/AG", "", "3.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+            ["1DDD_H_A", "AH3W", "AB/AG", "", "2.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+        ],
+    )
+
+    class OpenMMException(Exception):
+        pass
+
+    class OpenMMModuleError(Exception):
+        __module__ = "openmm.openmm"
+
+    real_score_task = runner_mod._score_complex_task
+
+    def _mock_score_task(**kwargs: Any) -> Any:
+        entries = kwargs["complex_entries"]
+        pdb_id = entries[0].pdb_id
+        if pdb_id == "1AAA":
+            raise OpenMMException("Particle coordinate is nan")
+        if pdb_id == "1BBB":
+            raise RuntimeError(
+                "OpenMM solute residue count (10) does not match prepared.numbering_map (11)."
+            )
+        if pdb_id == "1CCC":
+            raise OpenMMModuleError("OpenMM internal module error")
+        return real_score_task(**kwargs)
+
+    monkeypatch.setattr(runner_mod, "_score_complex_task", _mock_score_task)
+
+    out_dir = tmp_path / "out_record"
+    summary = run_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            split="ab_ag",
+            protocols=("single_frame",),
+            num_frames_list=(1,),
+            on_complex_error="record",
+            max_min_iter=5,
+            device="cpu",
+        )
+    )
+    assert summary.completed_checkpoints == 1
+    assert summary.failed_complexes == 3
+
+    errors_path = out_dir / "errors_shard_0.jsonl"
+    assert errors_path.is_file()
+    err_records = [
+        json.loads(line)
+        for line in errors_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(err_records) == 3
+    by_key = {r["complex_key"]: r for r in err_records}
+    assert by_key["1AAA_H_A"]["error_type"] == "OpenMMException"
+    assert by_key["1BBB_H_A"]["error_type"] == "RuntimeError"
+    assert by_key["1CCC_H_A"]["error_type"] == "OpenMMModuleError"
+
+    # RuntimeEnvironmentError must ALWAYS re-raise immediately, even under on_complex_error="record".
+    def _raise_env_error(**_kwargs: Any) -> Any:
+        raise RuntimeEnvironmentError("OpenMM CUDA platform is unavailable")
+
+    monkeypatch.setattr(runner_mod, "_score_complex_task", _raise_env_error)
+    with pytest.raises(RuntimeEnvironmentError, match="CUDA platform is unavailable"):
+        run_benchmark_shard(
+            BenchmarkRunConfig(
+                data_dir=data_dir,
+                output_dir=tmp_path / "out_env_err",
+                split="ab_ag",
+                protocols=("single_frame",),
+                num_frames_list=(1,),
+                on_complex_error="record",
+                max_min_iter=5,
+                device="cpu",
+            )
+        )
+
+
+def test_colliding_protocol_labels_reject_distinct_configs_and_dedup_identical(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1MNI.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [["1MNI_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Ag"]],
+    )
+
+    # Identical protocol aliases deduplicate cleanly
+    dedup_cfg = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=tmp_path / "out_dedup",
+        protocols=("C-pre", "tmol_fastrelax"),
+        num_frames_list=(1,),
+        max_min_iter=5,
+        device="cpu",
+    )
+    assert check_benchmark_shard(dedup_cfg).protocols == ("C-pre",)
+
+    # Distinct custom configs sharing normalized label must raise ValidationError
+    for bad_protocols in (
+        (TmolBackrubConfig(num_steps=5_000), TmolBackrubConfig(num_steps=8_000)),
+        ("C-pre", TmolFastRelaxConfig(mode="pre", fa_rep_ramp=(0.1, 1.0))),
+    ):
+        bad_cfg = BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=tmp_path / "out_collide",
+            protocols=bad_protocols,
+            num_frames_list=(1,),
+            max_min_iter=5,
+            device="cpu",
+        )
+        with pytest.raises(ValidationError, match="collide"):
+            check_benchmark_shard(bad_cfg)
+        with pytest.raises(ValidationError, match="collide"):
+            run_benchmark_shard(bad_cfg)
+
+
+def test_checkpoint_loader_rejects_string_booleans_and_bare_string_chains(
+    tmp_path: Path,
+) -> None:
+    ckpt_dir = tmp_path / "checkpoints"
+    valid_path = _write_synthetic_checkpoint(
+        ckpt_dir,
+        split="ab_ag",
+        protocol_label="C-pre",
+        protocol_id="C-pre",
+        num_frames=5,
+        complex_key="1MNI_H_A",
+        cluster_id="c0",
+        phase1_seconds=1.0,
+        phase2_seconds=0.2,
+        n_mutations=2,
+        seed=0,
+        noise_scale=0.1,
+    )
+    base_payload = json.loads(valid_path.read_text(encoding="utf-8"))
+
+    # String "false" for boolean fields must raise ValidationError (never bool("false") == True)
+    bad_bool_payload = json.loads(json.dumps(base_payload))
+    bad_bool_payload["records"][0]["is_censored"] = "false"
+    bad_bool_path = tmp_path / "bad_bool.json"
+    bad_bool_path.write_text(json.dumps(bad_bool_payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="is_censored"):
+        runner_mod._load_checkpoint_payload(bad_bool_path)
+
+    bad_cache_payload = json.loads(json.dumps(base_payload))
+    bad_cache_payload["cache_hit"] = "false"
+    bad_cache_path = tmp_path / "bad_cache.json"
+    bad_cache_path.write_text(json.dumps(bad_cache_payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="cache_hit"):
+        runner_mod._load_checkpoint_payload(bad_cache_path)
+
+    # Bare string chain list ("HL") or empty chain element ([""]) must raise ValidationError
+    bad_chains_payload = json.loads(json.dumps(base_payload))
+    bad_chains_payload["records"][0]["paratope_chains"] = "HL"
+    bad_chains_path = tmp_path / "bad_chains.json"
+    bad_chains_path.write_text(json.dumps(bad_chains_payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="paratope_chains"):
+        runner_mod._load_checkpoint_payload(bad_chains_path)
+
+    empty_chain_payload = json.loads(json.dumps(base_payload))
+    empty_chain_payload["records"][0]["antigen_chains"] = [""]
+    empty_chain_path = tmp_path / "empty_chain.json"
+    empty_chain_path.write_text(json.dumps(empty_chain_payload), encoding="utf-8")
+    with pytest.raises(ValidationError, match="antigen_chains"):
+        runner_mod._load_checkpoint_payload(empty_chain_path)

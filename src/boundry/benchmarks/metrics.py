@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 from typing import Any, Literal
@@ -121,6 +121,25 @@ def _validate_positive_int(value: Any, *, name: str, min_val: int) -> int:
     return ival
 
 
+def _reject_bool_elements(seq: Any, *, name: str) -> None:
+    if isinstance(seq, np.ndarray):
+        if np.issubdtype(seq.dtype, np.bool_) or (
+            seq.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in seq.flat)
+        ):
+            raise ValidationError(
+                f"{name} must contain numeric values, not booleans.",
+                hint=f"Pass numeric values (not bool/np.bool_) for {name}.",
+            )
+        return
+    if isinstance(seq, Iterable):
+        for item in seq:
+            if isinstance(item, (bool, np.bool_)):
+                raise ValidationError(
+                    f"{name} must contain numeric values, not booleans.",
+                    hint=f"Pass numeric values (not bool/np.bool_) for {name}.",
+                )
+
+
 def _coerce_finite_pair_arrays(
     x: Sequence[float],
     y: Sequence[float],
@@ -133,6 +152,8 @@ def _coerce_finite_pair_arrays(
             f"{x_name} and {y_name} must be numeric sequences, not strings or bytes.",
             hint=f"Pass sequences of numeric values for {x_name} and {y_name}.",
         )
+    _reject_bool_elements(x, name=x_name)
+    _reject_bool_elements(y, name=y_name)
     try:
         x_arr = np.asarray(x, dtype=np.float64)
         y_arr = np.asarray(y, dtype=np.float64)
@@ -185,11 +206,17 @@ def _average_ranks(arr: np.ndarray) -> np.ndarray:
 def _centered_unit_vector(arr: np.ndarray) -> np.ndarray | None:
     if arr.size < 2 or bool(np.all(arr == arr[0])):
         return None
-    shifted = arr - arr[0]
-    if not bool(np.all(np.isfinite(shifted))):
+    with np.errstate(over="ignore", invalid="ignore"):
+        shifted = arr - arr[0]
+        mean_shifted = float(np.mean(shifted))
+    if not bool(np.all(np.isfinite(shifted))) or not math.isfinite(mean_shifted):
         scale = float(np.max(np.abs(arr)))
-        shifted = (arr / scale) - float(arr[0] / scale)
-    centered = shifted - float(np.mean(shifted))
+        if not math.isfinite(scale) or scale <= 0.0:
+            return None
+        norm_arr = arr / scale
+        shifted = norm_arr - float(norm_arr[0])
+        mean_shifted = float(np.mean(shifted))
+    centered = shifted - mean_shifted
     max_abs = float(np.max(np.abs(centered)))
     if not math.isfinite(max_abs) or max_abs <= 0.0:
         return None
@@ -309,7 +336,7 @@ def precision_at_top_k_fraction(
 
 
 def _complex_key(entry: BenchmarkEntry) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    return (entry.pdb_id, entry.paratope_chains, entry.antigen_chains)
+    return (entry.pdb_id.upper(), entry.paratope_chains, entry.antigen_chains)
 
 
 def _coerce_single_prediction(raw_pred: Any, index: int) -> float:
@@ -347,6 +374,11 @@ def evaluate_predictions(
     thresh = _validate_finite_float(
         stabilizing_threshold_kcal, name="stabilizing_threshold_kcal"
     )
+    if isinstance(entries, (str, bytes)) or isinstance(predicted_ddg, (str, bytes)):
+        raise ValidationError(
+            "entries and predicted_ddg must be sequences, not strings or bytes.",
+            hint="Pass a sequence of BenchmarkEntry objects and a matching sequence of predictions.",
+        )
     if len(entries) != len(predicted_ddg):
         raise ValidationError(
             f"Length mismatch between entries ({len(entries)}) and predicted_ddg ({len(predicted_ddg)}).",

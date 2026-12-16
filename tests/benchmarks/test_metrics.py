@@ -245,6 +245,22 @@ def test_per_complex_mean_metrics_and_diagnostic_stratifications():
     # Single-class subset has undefined AUROC (None), never NaN
     assert stratified["affinity_improving"].stabilizing_auroc is None
 
+    # Regression: case-insensitive pdb_id grouping merges "1VFB" + "1vfb" into one complex
+    shared_entries = [
+        _make_entry(pdb_id="1VFB", resseq=1, ddg_exp=-2.0),
+        _make_entry(pdb_id="1VFB", resseq=2, ddg_exp=-1.0),
+        _make_entry(pdb_id="1vfb", resseq=3, ddg_exp=1.0),
+        _make_entry(pdb_id="1vfb", resseq=4, ddg_exp=2.0),
+    ]
+    shared_preds = [-2.0, -1.0, 1.0, 2.0]
+    shared_metrics = evaluate_predictions(shared_entries, shared_preds, min_complex_mutations=3)
+    assert shared_metrics.num_mutations == 4
+    assert shared_metrics.num_complexes == 1
+    assert shared_metrics.num_evaluated_complexes == 1
+    assert shared_metrics.per_complex_mean_pearson_r == pytest.approx(1.0)
+    assert shared_entries[0].pdb_id == "1VFB"
+    assert shared_entries[2].pdb_id == "1vfb"
+
     # Empty split safety
     empty_strat = evaluate_stratified_predictions([], [])
     assert empty_strat["overall"].num_mutations == 0
@@ -371,6 +387,25 @@ def test_metrics_validation_censored_boundaries_and_pareto_ties():
         evaluate_predictions(entries[:1], ["bad"])  # type: ignore[list-item]
     with pytest.raises(ValidationError):
         pearson_r("123", "456")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        evaluate_predictions("", "")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        evaluate_predictions(b"", b"")  # type: ignore[arg-type]
+    for bad_bool_seq in (
+        [True, False],
+        [True, 1.0],
+        [np.bool_(True), np.bool_(False)],
+        np.array([True, False], dtype=bool),
+        np.array([True, 1.0], dtype=object),
+    ):
+        with pytest.raises(ValidationError):
+            pearson_r(bad_bool_seq, [1.0, 2.0])  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            spearman_rho([1.0, 2.0], bad_bool_seq)  # type: ignore[arg-type]
+
+    # Huge-magnitude arrays where shifted.mean() would overflow ~1e308 without rescaling
+    assert pearson_r([0.0, 1e308, 1e308], [0.0, 1.0, 1.0]) == pytest.approx(1.0)
+    assert pearson_r([0.0, 0.5e308, 1e308], [0.0, 1.0, 2.0]) == pytest.approx(1.0)
 
     # Pareto tie-breaking: same warm_100 drops lower r, same r drops slower warm_100, exact tie keeps both
     def _simple_row(label: str, warm_100: float, r: float) -> ProtocolLeaderboardRow:

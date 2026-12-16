@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import http.client
+import io
 import math
 import os
 import re
@@ -336,11 +338,11 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
             hint="Verify the benchmark CSV exists and is readable UTF-8 text.",
         ) from exc
 
-    lines = [line for line in raw_text.splitlines() if line.strip()]
-    if not lines:
+    stripped_text = re.sub(r"^(?:[ \t]*\r?\n)+", "", raw_text)
+    if not stripped_text.strip():
         return []
 
-    header = lines[0]
+    header = stripped_text.split("\n", 1)[0]
     if ";" in header:
         delimiter = ";"
     elif "\t" in header and "," not in header:
@@ -348,7 +350,7 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
     else:
         delimiter = ","
 
-    reader = csv.DictReader(lines, delimiter=delimiter)
+    reader = csv.DictReader(io.StringIO(stripped_text, newline=""), delimiter=delimiter)
     rows: list[dict[str, str]] = []
     for raw_row in reader:
         cleaned = {
@@ -551,7 +553,9 @@ def _parse_row_ddg_and_censoring(
     raw_wt = _get_col(row, "Affinity_wt (M)", "Affinity_wt")
     parsed_wt = _get_col(row, "Affinity_wt_parsed")
 
-    has_kd_fields = any((raw_mut, parsed_mut, raw_wt, parsed_wt))
+    has_mut_kd = any(val.lower() not in _NULL_TOKENS for val in (raw_mut, parsed_mut))
+    has_wt_kd = any(val.lower() not in _NULL_TOKENS for val in (raw_wt, parsed_wt))
+    has_kd_fields = has_mut_kd and has_wt_kd
     if has_kd_fields:
         mut_res = _parse_numeric_with_censor(raw_mut, parsed_mut)
         wt_res = _parse_numeric_with_censor(raw_wt, parsed_wt)
@@ -575,6 +579,11 @@ def _parse_row_ddg_and_censoring(
         censor_dir = mut_censor or wt_dir
         ddg_val = R_KCAL_MOL_K * temperature_kelvin * math.log(kd_mut / kd_wt)
         return ddg_val, (censor_dir is not None), censor_dir
+
+    if has_mut_kd and _parse_numeric_with_censor(raw_mut, parsed_mut) is None:
+        return None
+    if has_wt_kd and _parse_numeric_with_censor(raw_wt, parsed_wt) is None:
+        return None
 
     direct_raw = _get_col(
         row,
@@ -637,9 +646,10 @@ def _parse_dataset_csv(
     csv_path: Path,
     *,
     source_dataset: SourceDataset,
-) -> list[_ParsedRow]:
+) -> tuple[list[_ParsedRow], list[tuple[str, tuple[str, ...]]]]:
     raw_rows = _read_csv_rows(csv_path)
     parsed: list[_ParsedRow] = []
+    homology_edges: list[tuple[str, tuple[str, ...]]] = []
     for row in raw_rows:
         mut_spec = _extract_mutation_spec(row)
         if not mut_spec:
@@ -664,14 +674,28 @@ def _parse_dataset_csv(
             pdb_id.lower().startswith("hm_") if explicit_hm is None else explicit_hm
         )
 
-        temp_k = _parse_temperature(_get_col(row, "Temperature", "Temp", "temperature_kelvin"))
+        hold_out_pdbs = _extract_holdout_pdbs(
+            _get_col(row, "Hold_out_proteins", "hold_out_proteins")
+        )
+        homology_edges.append((pdb_id, hold_out_pdbs))
+
+        temp_k = _parse_temperature(
+            _get_col(
+                row,
+                "Temperature",
+                "Temp",
+                "Temperature (K)",
+                "Temp (K)",
+                "temperature_kelvin",
+            )
+        )
         ddg_parsed = _parse_row_ddg_and_censoring(row, temp_k)
         if ddg_parsed is None:
             continue
         ddg_val, is_censored, censor_dir = ddg_parsed
 
-        hold_out_pdbs = _extract_holdout_pdbs(_get_col(row, "Hold_out_proteins", "hold_out_proteins"))
-        explicit_cluster = _get_col(row, "cluster_id") or None
+        raw_cluster = _get_col(row, "cluster_id")
+        explicit_cluster = None if raw_cluster.lower() in _NULL_TOKENS else raw_cluster
 
         parsed.append(
             _ParsedRow(
@@ -691,15 +715,17 @@ def _parse_dataset_csv(
                 is_homology_model=is_homology_model,
             )
         )
-    return parsed
+    return parsed, homology_edges
 
 
-def _build_homology_union_find(rows: Sequence[_ParsedRow]) -> _UnionFind:
+def _build_homology_union_find(
+    edges: Sequence[tuple[str, tuple[str, ...]]],
+) -> _UnionFind:
     uf = _UnionFind()
-    for row in rows:
-        pdb_norm = row.pdb_id.upper()
+    for pdb_id, hold_out_pdbs in edges:
+        pdb_norm = pdb_id.upper()
         uf.add(pdb_norm)
-        for linked_pdb in row.hold_out_pdbs:
+        for linked_pdb in hold_out_pdbs:
             uf.union(pdb_norm, linked_pdb)
     return uf
 
@@ -916,23 +942,23 @@ def load_benchmark_entries(
             hint="Stage 'zemu.csv' in --data-dir.",
         )
 
-    skempi_rows = (
+    skempi_rows, skempi_edges = (
         _parse_dataset_csv(skempi_csv, source_dataset="skempi_v2")
         if skempi_csv.is_file()
-        else []
+        else ([], [])
     )
-    ab_bind_rows = (
+    ab_bind_rows, ab_bind_edges = (
         _parse_dataset_csv(ab_bind_csv, source_dataset="ab_bind")
         if ab_bind_csv.is_file() and split in {"ab_ag", "ab_bind_homology"}
-        else []
+        else ([], [])
     )
-    zemu_rows = (
+    zemu_rows, zemu_edges = (
         _parse_dataset_csv(zemu_csv, source_dataset="zemu")
         if split == "zemu"
-        else []
+        else ([], [])
     )
 
-    uf = _build_homology_union_find([*skempi_rows, *ab_bind_rows, *zemu_rows])
+    uf = _build_homology_union_find([*skempi_edges, *ab_bind_edges, *zemu_edges])
     file_index = _index_structure_files(resolved_dir)
 
     if split == "zemu":
@@ -1013,7 +1039,7 @@ def _download_to_temp(
                     handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         tmp_path.unlink(missing_ok=True)
         raise RuntimeEnvironmentError(
             f"Failed to download benchmark asset from '{url}': {exc}",

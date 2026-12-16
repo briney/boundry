@@ -221,7 +221,7 @@ def _sanitize_filename_token(value: str) -> str:
 
 
 def _complex_key_for_entry(entry: BenchmarkEntry) -> str:
-    return f"{entry.pdb_id}_{''.join(entry.paratope_chains)}_{''.join(entry.antigen_chains)}"
+    return f"{entry.pdb_id.upper()}_{''.join(entry.paratope_chains)}_{''.join(entry.antigen_chains)}"
 
 
 def _format_mutation_set(mut_set: MutationSet) -> str:
@@ -513,20 +513,48 @@ class BenchmarkSummaryReport:
         }
 
 
+def _check_or_register_protocol_config(
+    seen: dict[tuple[str, int], ProtocolConfig],
+    *,
+    protocol_label: str,
+    num_frames: int,
+    proto_cfg: ProtocolConfig,
+) -> bool:
+    key = (protocol_label, num_frames)
+    prev_cfg = seen.get(key)
+    if prev_cfg is None:
+        seen[key] = proto_cfg
+        return True
+    if prev_cfg != proto_cfg:
+        raise ValidationError(
+            f"Protocol configurations collide on label {protocol_label!r} "
+            f"(num_frames={num_frames}) with distinct settings.",
+            hint=(
+                "Pass distinct protocol presets or run colliding custom ProtocolConfig "
+                "settings in separate output directories."
+            ),
+        )
+    return False
+
+
 def _resolve_unique_protocol_specs(config: BenchmarkRunConfig) -> list[tuple[ProtocolConfig | str, str]]:
     """Resolve and preserve unique protocol labels in input order."""
-    seen: set[str] = set()
+    seen: dict[tuple[str, int], ProtocolConfig] = {}
     resolved: list[tuple[ProtocolConfig | str, str]] = []
     first_nf = config.num_frames_list[0]
     for spec in config.protocols:
-        _cfg, _pid, label, _is_ps = _resolve_protocol_descriptor(
+        proto_cfg, _pid, label, _is_ps = _resolve_protocol_descriptor(
             spec,
             num_frames=first_nf,
             seed=config.seed,
             per_site_shell=config.per_site_shell,
         )
-        if label not in seen:
-            seen.add(label)
+        if _check_or_register_protocol_config(
+            seen,
+            protocol_label=label,
+            num_frames=first_nf,
+            proto_cfg=proto_cfg,
+        ):
             resolved.append((spec, label))
     return resolved
 
@@ -802,6 +830,15 @@ def _build_checkpoint_payload(
     }
 
 
+def _is_per_complex_failure(exc: Exception) -> bool:
+    if isinstance(exc, RuntimeEnvironmentError):
+        return False
+    if isinstance(exc, (BoundryError, OSError, ValueError, RuntimeError)):
+        return True
+    cls = exc.__class__
+    return cls.__name__ == "OpenMMException" or cls.__module__.startswith("openmm")
+
+
 def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
     """Execute one deterministic complex shard and write atomic per-complex checkpoints."""
     if not isinstance(config, BenchmarkRunConfig):
@@ -885,8 +922,8 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
             validate_phase2_mutation_targets(prepared, mutation_sets)
         except RuntimeEnvironmentError:
             raise
-        except (BoundryError, OSError, ValueError) as exc:
-            if config.on_complex_error == "raise":
+        except Exception as exc:
+            if not _is_per_complex_failure(exc) or config.on_complex_error == "raise":
                 raise
             failed_complex_keys.add(complex_key)
             _append_shard_error(
@@ -931,8 +968,8 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
                 checkpoint_paths.append(ckpt_path)
             except RuntimeEnvironmentError:
                 raise
-            except (BoundryError, OSError, ValueError) as exc:
-                if config.on_complex_error == "raise":
+            except Exception as exc:
+                if not _is_per_complex_failure(exc) or config.on_complex_error == "raise":
                     raise
                 failed_complex_keys.add(complex_key)
                 _append_shard_error(
@@ -961,7 +998,7 @@ def _resolve_protocol_specs_with_frames(
     config: BenchmarkRunConfig,
 ) -> list[tuple[ProtocolConfig, str, str, int, bool]]:
     resolved: list[tuple[ProtocolConfig, str, str, int, bool]] = []
-    seen_keys: set[tuple[str, int]] = set()
+    seen_configs: dict[tuple[str, int], ProtocolConfig] = {}
     for spec in config.protocols:
         for num_frames in config.num_frames_list:
             proto_cfg, protocol_id, protocol_label, is_per_site = _resolve_protocol_descriptor(
@@ -970,9 +1007,12 @@ def _resolve_protocol_specs_with_frames(
                 seed=config.seed,
                 per_site_shell=config.per_site_shell,
             )
-            key = (protocol_label, num_frames)
-            if key not in seen_keys:
-                seen_keys.add(key)
+            if _check_or_register_protocol_config(
+                seen_configs,
+                protocol_label=protocol_label,
+                num_frames=num_frames,
+                proto_cfg=proto_cfg,
+            ):
                 resolved.append(
                     (proto_cfg, protocol_id, protocol_label, num_frames, is_per_site)
                 )
@@ -1011,6 +1051,34 @@ def _parse_delta_map(raw: Any, *, name: str) -> dict[str, float]:
     return parsed
 
 
+def _parse_chain_sequence(
+    raw: Any,
+    *,
+    field_name: str,
+    path_name: str,
+    idx: int,
+) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ValidationError(
+            f"Malformed benchmark checkpoint '{path_name}': records[{idx}].{field_name} must be a list of non-empty strings.",
+            hint="Regenerate the checkpoint file with run_benchmark_shard().",
+        )
+    chains: list[str] = []
+    for elem_idx, ch in enumerate(raw):
+        if not isinstance(ch, str) or not ch.strip():
+            raise ValidationError(
+                f"Malformed benchmark checkpoint '{path_name}': records[{idx}].{field_name}[{elem_idx}] must be a non-empty string.",
+                hint="Regenerate the checkpoint file with run_benchmark_shard().",
+            )
+        chains.append(ch.strip())
+    if not chains:
+        raise ValidationError(
+            f"Malformed benchmark checkpoint '{path_name}': empty {field_name} in records[{idx}].",
+            hint="Regenerate the checkpoint file with run_benchmark_shard().",
+        )
+    return tuple(chains)
+
+
 def _parse_checkpoint_record(
     raw_rec: Any,
     *,
@@ -1038,13 +1106,18 @@ def _parse_checkpoint_record(
                 hint="Regenerate the checkpoint file with run_benchmark_shard().",
             )
 
-    para_chains = tuple(str(ch).strip() for ch in raw_rec["paratope_chains"])
-    anti_chains = tuple(str(ch).strip() for ch in raw_rec["antigen_chains"])
-    if not para_chains or not anti_chains:
-        raise ValidationError(
-            f"Malformed benchmark checkpoint '{path_name}': empty chain list in records[{idx}].",
-            hint="Regenerate the checkpoint file with run_benchmark_shard().",
-        )
+    para_chains = _parse_chain_sequence(
+        raw_rec["paratope_chains"],
+        field_name="paratope_chains",
+        path_name=path_name,
+        idx=idx,
+    )
+    anti_chains = _parse_chain_sequence(
+        raw_rec["antigen_chains"],
+        field_name="antigen_chains",
+        path_name=path_name,
+        idx=idx,
+    )
 
     ddg_exp = _validate_finite_float(raw_rec["ddg_exp"], name=f"{path_name}.records[{idx}].ddg_exp")
     ddg_raw = _validate_finite_float(raw_rec["ddg_raw"], name=f"{path_name}.records[{idx}].ddg_raw")
@@ -1069,6 +1142,7 @@ def _parse_checkpoint_record(
         censor_dir_raw if censor_dir_raw in ("gt", "lt") else None
     )
 
+    rec_prefix = f"{path_name}.records[{idx}]"
     return {
         "entry_id": str(raw_rec["entry_id"]),
         "pdb_id": str(raw_rec["pdb_id"]),
@@ -1077,13 +1151,22 @@ def _parse_checkpoint_record(
         "cluster_id": str(raw_rec["cluster_id"]),
         "mutations": str(raw_rec.get("mutations", "")),
         "ddg_exp": ddg_exp,
-        "is_censored": bool(raw_rec.get("is_censored", False)),
+        "is_censored": _validate_bool(
+            raw_rec.get("is_censored", False), name=f"{rec_prefix}.is_censored"
+        ),
         "censor_direction": censor_dir,
-        "is_single_point": bool(raw_rec.get("is_single_point", True)),
-        "is_multi_point": bool(raw_rec.get("is_multi_point", False)),
-        "is_small_to_large": bool(raw_rec.get("is_small_to_large", False)),
-        "is_affinity_improving": bool(
-            raw_rec.get("is_affinity_improving", ddg_exp <= -1.0)
+        "is_single_point": _validate_bool(
+            raw_rec.get("is_single_point", True), name=f"{rec_prefix}.is_single_point"
+        ),
+        "is_multi_point": _validate_bool(
+            raw_rec.get("is_multi_point", False), name=f"{rec_prefix}.is_multi_point"
+        ),
+        "is_small_to_large": _validate_bool(
+            raw_rec.get("is_small_to_large", False), name=f"{rec_prefix}.is_small_to_large"
+        ),
+        "is_affinity_improving": _validate_bool(
+            raw_rec.get("is_affinity_improving", ddg_exp <= -1.0),
+            name=f"{rec_prefix}.is_affinity_improving",
         ),
         "ddg_raw": ddg_raw,
         "ddg_stability_raw": ddg_stab,
@@ -1186,8 +1269,10 @@ def _load_checkpoint_payload(path: Path) -> _LoadedCheckpoint:
         complex_key=complex_key,
         phase1_seconds=p1_sec,
         phase2_seconds=p2_sec,
-        cache_hit=bool(payload.get("cache_hit", False)),
-        per_site_shell=bool(payload.get("per_site_shell", False)),
+        cache_hit=_validate_bool(payload.get("cache_hit", False), name=f"{path.name}.cache_hit"),
+        per_site_shell=_validate_bool(
+            payload.get("per_site_shell", False), name=f"{path.name}.per_site_shell"
+        ),
         records=tuple(parsed_records),
     )
 

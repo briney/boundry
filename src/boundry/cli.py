@@ -105,9 +105,13 @@ def _cli_callback(ctx: typer.Context) -> None:
     ctx.with_resource(_cli_stderr_logging())
 
 
+def _dump_json(payload: Any, *, indent: int | None = 2) -> str:
+    return json.dumps(payload, indent=indent, allow_nan=False)
+
+
 def _emit_error(err: BoundryError, *, json_output: bool) -> NoReturn:
     if json_output:
-        sys.stderr.write(json.dumps(err.to_dict()) + "\n")
+        sys.stderr.write(_dump_json(err.to_dict(), indent=None) + "\n")
     else:
         sys.stderr.write(f"{err.error_code}: {err.message}\n")
         if err.hint:
@@ -287,9 +291,9 @@ def _results_to_csv(results: Sequence[DdGResult]) -> str:
                 "ddg_sem": res.ddg_sem,
                 "ddg_median": res.ddg_median,
                 "n_frames": len(res.per_frame_ddg),
-                "per_frame_ddg": json.dumps(res.per_frame_ddg),
-                "per_term_interface_deltas": json.dumps(res.per_term_interface_deltas),
-                "per_term_stability_deltas": json.dumps(res.per_term_stability_deltas),
+                "per_frame_ddg": _dump_json(res.per_frame_ddg, indent=None),
+                "per_term_interface_deltas": _dump_json(res.per_term_interface_deltas, indent=None),
+                "per_term_stability_deltas": _dump_json(res.per_term_stability_deltas, indent=None),
             }
         )
     return buf.getvalue()
@@ -309,7 +313,7 @@ def _preflight_to_csv(report: PreflightReport) -> str:
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
     writer.writeheader()
     payload = report.to_dict()
-    payload["warnings"] = json.dumps(payload["warnings"])
+    payload["warnings"] = _dump_json(payload["warnings"], indent=None)
     writer.writerow(payload)
     return buf.getvalue()
 
@@ -470,7 +474,7 @@ def _write_output_file(
 ) -> None:
     suffix = output_path.suffix.lower()
     if suffix == ".json":
-        content = json.dumps(json_payload, indent=2) + "\n"
+        content = _dump_json(json_payload) + "\n"
     elif suffix == ".csv":
         content = csv_text
     else:
@@ -558,7 +562,7 @@ def runtime(
         )
 
     if json_output:
-        _write_stdout(json.dumps(info.to_dict(), indent=2))
+        _write_stdout(_dump_json(info.to_dict()))
     else:
         _write_stdout(_format_runtime_human(info))
 
@@ -753,7 +757,7 @@ def score(
                     csv_text=_preflight_to_csv(report),
                 )
             if json_output:
-                _write_stdout(json.dumps(report_dict, indent=2))
+                _write_stdout(_dump_json(report_dict))
             else:
                 _write_stdout(_format_preflight_human(report))
             return
@@ -784,7 +788,7 @@ def score(
                 csv_text=_results_to_csv(results),
             )
         if json_output:
-            _write_stdout(json.dumps(records, indent=2))
+            _write_stdout(_dump_json(records))
         else:
             _write_stdout(_format_results_human(results))
     except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
@@ -882,7 +886,7 @@ def benchmark_fetch_data(
         )
         payload = {key: str(path) for key, path in staged.items()}
         if json_output:
-            _write_stdout(json.dumps(payload, indent=2))
+            _write_stdout(_dump_json(payload))
         else:
             _write_stdout("\n".join(f"{k}: {v}" for k, v in payload.items()))
     except (
@@ -1056,14 +1060,14 @@ def benchmark_run(
         if check:
             preflight = check_benchmark_shard(run_cfg)
             if json_output:
-                _write_stdout(json.dumps(preflight.to_dict(), indent=2))
+                _write_stdout(_dump_json(preflight.to_dict()))
             else:
                 _write_stdout(_format_benchmark_preflight_human(preflight))
             return
 
         summary = run_benchmark_shard(run_cfg)
         if json_output:
-            _write_stdout(json.dumps(summary.to_dict(), indent=2))
+            _write_stdout(_dump_json(summary.to_dict()))
         else:
             _write_stdout(_format_benchmark_shard_human(summary))
     except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
@@ -1140,7 +1144,7 @@ def benchmark_summarize(
             min_complex_mutations=min_complex_mutations,
         )
         if json_output:
-            _write_stdout(json.dumps(report.to_dict(), indent=2))
+            _write_stdout(_dump_json(report.to_dict()))
         else:
             _write_stdout(_format_benchmark_summary_human(report))
     except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:

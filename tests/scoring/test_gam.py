@@ -633,3 +633,109 @@ def test_wide_range_beta2016_terms_shrink_strongly_within_shrink_grid_and_enforc
     assert float(np.diff(con_vals).min()) >= -1e-6
 
 
+def test_zero_ridge_wide_range_collinear_monotone_and_input_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.scoring.gam as gam_mod
+
+    rng = np.random.default_rng(17)
+    xs = rng.uniform(-50.0, 50.0, 180)
+    observations: list[GamObservation] = []
+    for idx, x in enumerate(xs):
+        y = float(-0.4 * x + 3.0 * np.cos(x / 8.0) + rng.normal(0.0, 0.2))
+        observations.append(
+            GamObservation(
+                entry_id=f"col_{idx}",
+                cluster_id=f"c_{idx % 5}",
+                ddg_exp=y,
+                interface_deltas={
+                    "fa_ljrep": float(x),
+                    "fa_ljatr": float(2.0 * x + 1.0),
+                },
+            )
+        )
+
+    model = fit_gam(
+        observations,
+        GamFitConfig(
+            n_knots=6,
+            monotone_increasing_terms=("fa_ljrep", "fa_ljatr"),
+        ),
+        ridge_alpha=0.0,
+    )
+    preds = model.predict_batch(observations)
+    assert np.all(np.isfinite(preds))
+
+    feat_map = {f.name: f for f in model.features}
+    assert feat_map["fa_ljrep"].monotone_increasing is True
+    assert feat_map["fa_ljatr"].monotone_increasing is True
+
+    rep_grid = np.linspace(feat_map["fa_ljrep"].clamp_min, feat_map["fa_ljrep"].clamp_max, 200)
+    rep_vals = np.array([model.predict_one({"fa_ljrep": float(v), "fa_ljatr": 0.0}) for v in rep_grid])
+    assert float(np.diff(rep_vals).min()) >= -1e-6
+
+    atr_grid = np.linspace(feat_map["fa_ljatr"].clamp_min, feat_map["fa_ljatr"].clamp_max, 200)
+    atr_vals = np.array([model.predict_one({"fa_ljrep": 0.0, "fa_ljatr": float(v)}) for v in atr_grid])
+    assert float(np.diff(atr_vals).min()) >= -1e-6
+
+    # Numpy array grids accepted without truth-value error; empty grids/observations/keys rejected.
+    arr_cfg = GamFitConfig(
+        ridge_grid=np.array([0.0, 1e-1]),  # type: ignore[arg-type]
+        shrink_grid=np.array([1.0]),  # type: ignore[arg-type]
+    )
+    assert arr_cfg.ridge_grid == (0.0, 0.1)
+    assert arr_cfg.shrink_grid == (1.0,)
+
+    with pytest.raises(ValidationError):
+        GamFitConfig(ridge_grid=())
+    with pytest.raises(ValidationError):
+        GamFitConfig(shrink_grid=())
+    with pytest.raises(ValidationError):
+        group_kfold_indices([], n_splits=2)
+    with pytest.raises(ValidationError):
+        fit_gam([], GamFitConfig())
+    with pytest.raises(ValidationError):
+        fit_gam(
+            [GamObservation("e0", "c0", 1.0, {"": 1.0})],
+            GamFitConfig(),
+        )
+    with pytest.raises(ValidationError):
+        fit_gam(
+            [GamObservation("e0", "c0", 1.0, {"fa_ljatr": 1.0}, stability_deltas={"  ": 0.5})],
+            GamFitConfig(feature_set="interface_plus_stability"),
+        )
+
+    # Packaged GAM lookup uses files("boundry.data").joinpath("gam", norm_protocol, f"{norm_split}.json")
+    pkg_root = tmp_path / "pkg_data"
+    pkg_gam = pkg_root / "gam" / "C-pre" / "ab_bind.json"
+    save_gam_artifact(
+        fit_gam(observations, GamFitConfig(n_knots=4), protocol_id="C-pre", split="ab_ag"),
+        pkg_gam,
+    )
+    monkeypatch.setattr(gam_mod, "files", lambda pkg: pkg_root if pkg == "boundry.data" else None)
+    loaded_pkg = load_gam_artifact("C-pre", "ab_ag")
+    assert loaded_pkg is not None
+    assert loaded_pkg.protocol_id == "C-pre"
+    assert loaded_pkg.split == "ab_bind"
+
+    # Infeasible exit check must raise ValidationError if constraints remain violated
+    monkeypatch.setattr(gam_mod, "_FISTA_MAX_ITER", 0)
+    monkeypatch.setattr(
+        gam_mod,
+        "_solve_monotone_ldp_qp",
+        lambda **_kwargs: np.zeros((3,), dtype=np.float64) - 10.0,
+    )
+    with pytest.raises(ValidationError, match="feasible|feasibility"):
+        gam_mod._solve_joint_spline_qp(
+            np.eye(2, dtype=np.float64),
+            np.array([0.0, -5.0], dtype=np.float64),
+            ridge_alpha=0.0,
+            shrink_alpha=None,
+            parent_intercept=0.0,
+            parent_theta=np.zeros((2,), dtype=np.float64),
+            penalty_scales=np.ones((2,), dtype=np.float64),
+            constraint_g=np.eye(2, dtype=np.float64),
+        )
+
+

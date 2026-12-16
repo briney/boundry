@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import math
 import tarfile
@@ -18,7 +19,7 @@ from boundry.benchmarks.skempi import (
     parse_skempi_mutation_set,
     resolve_benchmark_data_dir,
 )
-from boundry.core.errors import ValidationError
+from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.types import Mutation, ResidueId
 
 _MINIMAL_PDB_TEXT = (
@@ -190,7 +191,7 @@ def test_transitive_hold_out_proteins_union_find_clustering_and_stratifications(
     # Transitive chain: 2AAA -> 2BBB -> 2CCC; 2DDD is isolated.
     # Also test A->W (small->large), W->A (large->small), double mutant, and ddg_exp <= -1.0.
     kd_wt = 1e-8
-    kd_improving = kd_wt * math.exp(-1.0 / (R_KCAL_MOL_K * 298.0))
+    kd_improving = kd_wt * math.exp(-1.1 / (R_KCAL_MOL_K * 298.0))
     kd_neutral = kd_wt * math.exp(-0.5 / (R_KCAL_MOL_K * 298.0))
 
     rows = [
@@ -396,3 +397,60 @@ def test_ab_bind_deduplicates_reversed_multimutant_and_skips_unquantifiable_rows
     assert len(entries[0].mutation_set.mutations) == 2
     assert entries[1].source_dataset == "ab_bind"
     assert entries[1].mutation_set.mutations == (Mutation(ResidueId("A", 56, ""), "ASN", "ASP"),)
+
+
+def test_nb_bridge_edges_null_token_kd_fallback_and_null_cluster_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pdbs_dir = tmp_path / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    for pdb_name in ("3AAA", "3BBB", "3CCC", "3DDD", "3EEE"):
+        (pdbs_dir / f"{pdb_name}.pdb").write_text(_MINIMAL_PDB_TEXT, encoding="utf-8")
+
+    # 3AAA -> 3BBB (n.b. unquantifiable bridge!) -> 3CCC must share one cluster_id.
+    # 3DDD & 3EEE have cluster_id="NA" / "-" and must NOT merge into a literal "NA" / "-" cluster.
+    # 3DDD has Affinity_mut="NA" with valid ddG -> must fall back cleanly to ddG.
+    # 3EEE has Affinity_mut="-", Affinity_wt="1e-9" with valid ddG and multiline quoted description + "Temp (K)".
+    csv_text = (
+        '#Pdb;Mutation(s)_PDB;Hold_out_type;Hold_out_proteins;Affinity_mut (M);Affinity_wt (M);ddG (kcal/mol);Temp (K);cluster_id;Protein 1;Protein 2\n'
+        '3AAA_H_A;AH10W;AB/AG;3BBB_H_A;1e-8;1e-9;;298;;Fab A;Ag A\n'
+        '3BBB_H_A;WH11A;AB/AG;3CCC_H_A;n.b.;1e-9;;298;;Fab B;Ag B\n'
+        '3CCC_H_A;GH12Y;AB/AG;;2e-8;1e-9;;300;;Fab C;Ag C\n'
+        '3DDD_H_A;AH14V;AB/AG;;NA;NA;-1.25;298;NA;Fab D;Ag D\n'
+        '3EEE_H_A;AH15L;AB/AG;;-;1e-9;0.75;310;-;"Fab E\nLine 2";Ag E\n'
+    )
+    (tmp_path / "skempi_v2.csv").write_text(csv_text, encoding="utf-8")
+
+    entries = load_benchmark_entries(tmp_path, split="ab_ag")
+    by_pdb = {e.pdb_id: e for e in entries}
+    assert set(by_pdb) == {"3AAA", "3CCC", "3DDD", "3EEE"}
+    assert by_pdb["3AAA"].cluster_id == by_pdb["3CCC"].cluster_id == "cluster_3AAA"
+    assert by_pdb["3DDD"].cluster_id == "cluster_3DDD"
+    assert by_pdb["3EEE"].cluster_id == "cluster_3EEE"
+    assert by_pdb["3DDD"].ddg_exp == pytest.approx(-1.25)
+    assert by_pdb["3EEE"].ddg_exp == pytest.approx(0.75)
+    assert by_pdb["3EEE"].temperature_kelvin == pytest.approx(310.0)
+
+    # Also verify "Temperature (K)" header alias and HTTPException wrapping in _download_to_temp
+    temp_dir = tmp_path / "temp_alias"
+    (temp_dir / "pdbs").mkdir(parents=True)
+    (temp_dir / "pdbs" / "3FFF.pdb").write_text(_MINIMAL_PDB_TEXT, encoding="utf-8")
+    (temp_dir / "zemu.csv").write_text(
+        "#Pdb,Mutation(s)_PDB,ddG (kcal/mol),Temperature (K)\n3FFF_H_A,AH10W,-0.5,305\n",
+        encoding="utf-8",
+    )
+    zemu_entries = load_benchmark_entries(temp_dir, split="zemu")
+    assert len(zemu_entries) == 1
+    assert zemu_entries[0].temperature_kelvin == pytest.approx(305.0)
+
+    def _raise_http(*_args, **_kwargs):
+        raise http.client.IncompleteRead(b"truncated")
+
+    monkeypatch.setattr("urllib.request.urlopen", _raise_http)
+    with pytest.raises(RuntimeEnvironmentError):
+        fetch_benchmark_data(
+            tmp_path / "http_err_stage",
+            skempi_csv_url="https://example.test/skempi_v2.csv",
+            skempi_pdbs_url="https://example.test/SKEMPI2_PDBs.tgz",
+        )

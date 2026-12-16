@@ -99,6 +99,7 @@ def test_cli_score_gam_missing_warning_routes_to_stderr_keeping_json_stdout_vali
     assert all(r["ddg_gam"] is None for r in records)
     assert abs(records[0]["ddg_raw"]) < 1e-4
     assert "gam" in sub_auto.stderr.lower()
+    assert sub_auto.stderr.count("No calibrated GAM artifact found") == 1
     assert "no calibrated gam" not in sub_auto.stdout.lower()
     assert "WARNING:" in sub_auto.stderr
     assert "WARNING:" not in sub_auto.stdout
@@ -652,3 +653,13 @@ def test_cli_benchmark_oserror_and_http_error_exit_4_with_structured_json(
         payload_run_os = json.loads(res_run_os.stderr)
         assert payload_run_os["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
         assert payload_run_os["exit_code"] == 4
+
+    # Non-finite values in CLI JSON output must be rejected with ValidationError (exit 3)
+    with pytest.raises(cli_module.typer.Exit) as nan_exit:
+        cli_module._handle_cli_exception(
+            ValueError("Out of range float values are not JSON compliant: nan"),
+            json_output=True,
+        )
+    assert nan_exit.value.exit_code == 3
+    with pytest.raises(ValueError):
+        cli_module._dump_json({"x": float("nan")})

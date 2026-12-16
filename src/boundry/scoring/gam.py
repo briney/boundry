@@ -208,7 +208,7 @@ class GamFitConfig:
             )
         object.__setattr__(self, "clamp_quantiles", (q_low, q_high))
 
-        if not self.ridge_grid:
+        if len(self.ridge_grid) == 0:
             raise ValidationError("ridge_grid must be non-empty.", hint="Provide >= 1 ridge alpha.")
         ridge_vals = tuple(
             _validate_non_negative_float(val, name=f"ridge_grid[{idx}]")
@@ -216,7 +216,7 @@ class GamFitConfig:
         )
         object.__setattr__(self, "ridge_grid", ridge_vals)
 
-        if not self.shrink_grid:
+        if len(self.shrink_grid) == 0:
             raise ValidationError("shrink_grid must be non-empty.", hint="Provide >= 1 shrink alpha.")
         shrink_vals = tuple(
             _validate_non_negative_float(val, name=f"shrink_grid[{idx}]")
@@ -637,7 +637,7 @@ def group_kfold_indices(
             "cluster_ids must be a sequence of cluster strings, not a bare string.",
             hint="Pass a list or tuple of cluster_id strings.",
         )
-    if not cluster_ids:
+    if len(cluster_ids) == 0:
         raise ValidationError(
             "cluster_ids must be non-empty for group k-fold splitting.",
             hint="Provide at least 2 observations spanning at least 2 distinct clusters.",
@@ -686,7 +686,7 @@ def _validate_observations(
     *,
     feature_set: GamFeatureSet,
 ) -> None:
-    if not observations:
+    if len(observations) == 0:
         raise ValidationError(
             "observations must be non-empty when fitting a GAM.",
             hint="Provide at least one GamObservation.",
@@ -708,11 +708,21 @@ def _validate_observations(
                 hint="Assign a homologous-complex cluster_id to each observation.",
             )
         _validate_finite_float(obs.ddg_exp, name=f"observations[{idx}].ddg_exp")
-        for key, val in obs.interface_deltas.items():
-            _validate_finite_float(val, name=f"observations[{idx}].interface_deltas[{key!r}]")
-        if check_stability:
-            for key, val in obs.stability_deltas.items():
-                _validate_finite_float(val, name=f"observations[{idx}].stability_deltas[{key!r}]")
+        sources: tuple[tuple[str, Mapping[str, float]], ...] = (
+            (("interface_deltas", obs.interface_deltas), ("stability_deltas", obs.stability_deltas))
+            if check_stability
+            else (("interface_deltas", obs.interface_deltas),)
+        )
+        for mapping_name, delta_map in sources:
+            for key, val in delta_map.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValidationError(
+                        f"observations[{idx}].{mapping_name} keys must be non-empty strings, got {key!r}.",
+                        hint="Use non-empty score-term names as feature keys.",
+                    )
+                _validate_finite_float(
+                    val, name=f"observations[{idx}].{mapping_name}[{key!r}]"
+                )
 
 
 def _is_monotone_feature(
@@ -771,6 +781,110 @@ def _feature_penalty_scales(clamp_min: float, clamp_max: float, width: int) -> n
     return scales
 
 
+def _nnls_lawson_hanson(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Solve non-negative least squares min_{x >= 0} ||A x - b||_2 in pure numpy."""
+    m, n = a.shape
+    max_iter = 10 * max(m, n, 1)
+    x = np.zeros((n,), dtype=np.float64)
+    passive = np.zeros((n,), dtype=bool)
+    tol = 1e-13 * max(1.0, float(np.linalg.norm(a, ord=np.inf)))
+    w = a.T @ (b - a @ x)
+
+    outer_it = 0
+    while np.any(~passive) and float(np.max(w[~passive])) > tol:
+        if outer_it >= max_iter:
+            break
+        outer_it += 1
+        candidates = np.flatnonzero(~passive)
+        t_idx = int(candidates[int(np.argmax(w[candidates]))])
+        passive[t_idx] = True
+
+        inner_it = 0
+        while np.any(passive) and inner_it < max_iter:
+            inner_it += 1
+            p_idx = np.flatnonzero(passive)
+            z = np.zeros((n,), dtype=np.float64)
+            z_p, *_ = np.linalg.lstsq(a[:, p_idx], b, rcond=1e-14)
+            z[p_idx] = z_p
+            if np.all(z[p_idx] > 0.0):
+                x = z
+                break
+            neg_mask = passive & (z <= 0.0)
+            denom = x[neg_mask] - z[neg_mask]
+            ratios = np.where(denom > 0.0, x[neg_mask] / denom, np.inf)
+            alpha = float(np.min(ratios))
+            if not math.isfinite(alpha):
+                x[neg_mask] = 0.0
+                passive[neg_mask] = False
+                break
+            x = x + alpha * (z - x)
+            x[x <= 1e-15] = 0.0
+            passive[x == 0.0] = False
+
+        w = a.T @ (b - a @ x)
+    return x
+
+
+def _solve_monotone_ldp_qp(
+    *,
+    l_chol: np.ndarray,
+    h_spd: np.ndarray,
+    rhs: np.ndarray,
+    w_unc: np.ndarray,
+    g_aug: np.ndarray,
+    viol: np.ndarray,
+) -> np.ndarray:
+    """Exact Least-Distance-Program + KKT fallback when dual FISTA is ill-conditioned."""
+    g_tilde = np.linalg.solve(l_chol, g_aug.T).T
+    h_vec = -viol
+    row_scale = np.maximum(1e-12, np.sqrt(np.sum(g_tilde**2, axis=1) + h_vec**2))
+    g_s = g_tilde / row_scale[:, None]
+    h_s = h_vec / row_scale
+
+    e_mat = np.vstack([g_s.T, h_s[None, :]])
+    f_vec = np.zeros((e_mat.shape[0],), dtype=np.float64)
+    f_vec[-1] = 1.0
+    z = _nnls_lawson_hanson(e_mat, f_vec)
+    res = e_mat @ z - f_vec
+    denom = float(res[-1])
+    if abs(denom) <= 1e-15:
+        raise ValidationError(
+            "Monotone GAM quadratic program constraints are infeasible.",
+            hint="Inspect training observations or increase ridge_alpha.",
+        )
+
+    u_opt = -res[:-1] / denom
+    w_ldp = w_unc + np.linalg.solve(l_chol.T, u_opt)
+
+    active = np.flatnonzero(z > 0.0)
+    if active.size == 0:
+        return w_ldp
+
+    # Solve the equality KKT system on active constraints to remove L^{-T} rounding amplification.
+    g_act = g_aug[active]
+    _u, s_vals, vt_mats = np.linalg.svd(g_act, full_matrices=False)
+    if s_vals.size == 0 or s_vals[0] <= 0.0:
+        return w_ldp
+    rank = int(np.sum(s_vals > 1e-12 * s_vals[0]))
+    if rank <= 0:
+        return w_ldp
+    g_ind = vt_mats[:rank]
+    dim = h_spd.shape[0]
+    kkt = np.zeros((dim + rank, dim + rank), dtype=np.float64)
+    kkt[:dim, :dim] = h_spd
+    kkt[:dim, dim:] = -g_ind.T
+    kkt[dim:, :dim] = g_ind
+    kkt_rhs = np.zeros((dim + rank,), dtype=np.float64)
+    kkt_rhs[:dim] = rhs
+    try:
+        w_kkt = np.linalg.solve(kkt, kkt_rhs)[:dim]
+    except np.linalg.LinAlgError:
+        return w_ldp
+    if np.all(np.isfinite(w_kkt)) and float(np.min(g_aug @ w_kkt)) >= float(np.min(g_aug @ w_ldp)):
+        return w_kkt
+    return w_ldp
+
+
 def _solve_joint_spline_qp(
     basis_matrix: np.ndarray,
     y: np.ndarray,
@@ -802,62 +916,106 @@ def _solve_joint_spline_qp(
         rhs[1:] = (basis_matrix.T @ y) / float(n) + lam_shrink * (penalty_scales * parent_theta)
 
     hessian = 0.5 * (hessian + hessian.T)
+    h_spd: np.ndarray | None = None
+    l_chol: np.ndarray | None = None
     try:
-        np.linalg.cholesky(hessian)
+        l_chol = np.linalg.cholesky(hessian)
         h_spd = hessian
     except np.linalg.LinAlgError:
-        h_spd = hessian + 1e-12 * np.eye(1 + p, dtype=np.float64)
+        scale = max(1.0, float(np.max(np.diag(hessian))))
+        eye = np.eye(1 + p, dtype=np.float64)
+        for eps in (1e-12, 1e-10, 1e-8, 1e-6):
+            cand = hessian + (eps * scale) * eye
+            try:
+                l_chol = np.linalg.cholesky(cand)
+                h_spd = cand
+                break
+            except np.linalg.LinAlgError:
+                continue
 
-    w_unc = np.linalg.solve(h_spd, rhs)
+    if h_spd is None or l_chol is None:
+        raise ValidationError(
+            "GAM quadratic program Hessian remained singular after escalating regularization jitter.",
+            hint="Increase ridge_alpha or remove collinear/redundant features.",
+        )
+
+    w_unc = np.linalg.solve(l_chol.T, np.linalg.solve(l_chol, rhs))
     if constraint_g is None or constraint_g.shape[0] == 0 or p == 0:
         return float(w_unc[0]), w_unc[1:]
 
-    g_aug = np.zeros((constraint_g.shape[0], 1 + p), dtype=np.float64)
-    g_aug[:, 1:] = constraint_g
-    viol = g_aug @ w_unc
+    g_aug_orig = np.zeros((constraint_g.shape[0], 1 + p), dtype=np.float64)
+    g_aug_orig[:, 1:] = constraint_g
+    viol = g_aug_orig @ w_unc
     if float(np.min(viol)) >= -_UNCONSTRAINED_VIOL_TOL:
         return float(w_unc[0]), w_unc[1:]
 
-    h_inv_gt = np.linalg.solve(h_spd, g_aug.T)
-    q_mat = g_aug @ h_inv_gt
+    # Row-normalize G_aug and apply Jacobi dual scaling (1 / sqrt(Q_ii)) for FISTA conditioning.
+    row_norms = np.maximum(1e-12, np.linalg.norm(g_aug_orig, axis=1))
+    g_norm = g_aug_orig / row_norms[:, None]
+    h_inv_gt = np.linalg.solve(l_chol.T, np.linalg.solve(l_chol, g_norm.T))
+    q_mat = g_norm @ h_inv_gt
     q_mat = 0.5 * (q_mat + q_mat.T)
+
+    q_diag = np.diag(q_mat)
+    inv_sqrt_q = np.where(q_diag > 1e-15, 1.0 / np.sqrt(np.maximum(q_diag, 1e-15)), 1.0)
+    h_inv_gt = h_inv_gt * inv_sqrt_q[None, :]
+    q_mat = (q_mat * inv_sqrt_q[:, None]) * inv_sqrt_q[None, :]
+    b_vec = (viol / row_norms) * inv_sqrt_q
+    total_row_scale = row_norms / inv_sqrt_q
+
     eig_max = float(np.linalg.eigvalsh(q_mat)[-1])
     if eig_max <= 1e-15:
-        return float(w_unc[0]), w_unc[1:]
+        w_opt = w_unc
+    else:
+        step = 0.99 / eig_max
+        b_scale = max(1.0, float(np.linalg.norm(b_vec)))
+        mu = np.zeros((constraint_g.shape[0],), dtype=np.float64)
+        y_mu = mu.copy()
+        t = 1.0
 
-    step = 0.99 / eig_max
-    b_vec = viol
-    b_scale = max(1.0, float(np.linalg.norm(b_vec)))
-    mu = np.zeros((constraint_g.shape[0],), dtype=np.float64)
-    y_mu = mu.copy()
-    t = 1.0
+        for _ in range(_FISTA_MAX_ITER):
+            grad = q_mat @ y_mu + b_vec
+            mu_next = np.maximum(0.0, y_mu - step * grad)
 
-    for _ in range(_FISTA_MAX_ITER):
-        grad = q_mat @ y_mu + b_vec
-        mu_next = np.maximum(0.0, y_mu - step * grad)
+            grad_next = q_mat @ mu_next + b_vec
+            primal_orig_min = float(np.min(grad_next * total_row_scale))
+            comp_slack = float(np.max(np.abs(mu_next * grad_next)))
+            step_norm = float(np.linalg.norm(mu_next - mu))
+            if (
+                primal_orig_min >= -_UNCONSTRAINED_VIOL_TOL
+                and comp_slack <= 1e-10 * b_scale
+                and step_norm <= 1e-11 * max(1.0, float(np.linalg.norm(mu_next)))
+            ):
+                mu = mu_next
+                break
 
-        grad_next = q_mat @ mu_next + b_vec
-        primal_min = float(np.min(grad_next))
-        comp_slack = float(np.max(np.abs(mu_next * grad_next)))
-        step_norm = float(np.linalg.norm(mu_next - mu))
-        if (
-            primal_min >= -_UNCONSTRAINED_VIOL_TOL
-            and comp_slack <= 1e-10 * b_scale
-            and step_norm <= 1e-11 * max(1.0, float(np.linalg.norm(mu_next)))
-        ):
+            if float(np.dot(y_mu - mu_next, mu_next - mu)) > 0.0:
+                t_next = 1.0
+                y_mu = mu_next.copy()
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t * t))
+                y_mu = mu_next + ((t - 1.0) / t_next) * (mu_next - mu)
             mu = mu_next
-            break
+            t = t_next
 
-        if float(np.dot(y_mu - mu_next, mu_next - mu)) > 0.0:
-            t_next = 1.0
-            y_mu = mu_next.copy()
-        else:
-            t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t * t))
-            y_mu = mu_next + ((t - 1.0) / t_next) * (mu_next - mu)
-        mu = mu_next
-        t = t_next
+        w_opt = w_unc + h_inv_gt @ mu
 
-    w_opt = w_unc + h_inv_gt @ mu
+    if not np.all(np.isfinite(w_opt)) or float(np.min(g_aug_orig @ w_opt)) < -1e-6:
+        w_opt = _solve_monotone_ldp_qp(
+            l_chol=l_chol,
+            h_spd=h_spd,
+            rhs=rhs,
+            w_unc=w_unc,
+            g_aug=g_aug_orig,
+            viol=viol,
+        )
+
+    if not np.all(np.isfinite(w_opt)) or float(np.min(g_aug_orig @ w_opt)) < -1e-5:
+        raise ValidationError(
+            "Monotone GAM quadratic program failed to achieve primal feasibility.",
+            hint="Increase ridge_alpha or verify training observations are well-conditioned.",
+        )
+
     return float(w_opt[0]), w_opt[1:]
 
 
@@ -1339,10 +1497,10 @@ def load_gam_artifact(
         return load_gam_from_path(candidate)
 
     try:
-        root = files("boundry.data.gam")
+        root = files("boundry.data")
     except ModuleNotFoundError:
         return None
-    resource = root.joinpath(norm_protocol, f"{norm_split}.json")
+    resource = root.joinpath("gam", norm_protocol, f"{norm_split}.json")
     if not resource.is_file():
         return None
     try:
