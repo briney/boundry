@@ -759,6 +759,18 @@ def _monotone_derivative_grid(knots: tuple[float, ...]) -> np.ndarray:
     return np.unique(np.concatenate(chunks))
 
 
+def _feature_penalty_scales(clamp_min: float, clamp_max: float, width: int) -> np.ndarray:
+    """Compute deterministic diagonal ridge/shrinkage scales matching ESL Eq. 5.4 basis magnitude."""
+    if width <= 0:
+        return np.empty((0,), dtype=np.float64)
+    span = max(float(clamp_max) - float(clamp_min), 1.0)
+    scales = np.empty((width,), dtype=np.float64)
+    scales[0] = span * span
+    if width > 1:
+        scales[1:] = span**4
+    return scales
+
+
 def _solve_joint_spline_qp(
     basis_matrix: np.ndarray,
     y: np.ndarray,
@@ -767,6 +779,7 @@ def _solve_joint_spline_qp(
     shrink_alpha: float | None,
     parent_intercept: float,
     parent_theta: np.ndarray,
+    penalty_scales: np.ndarray,
     constraint_g: np.ndarray | None,
 ) -> tuple[float, np.ndarray]:
     """Solve jointly for [intercept, theta] under ridge, parent shrinkage, and monotonicity."""
@@ -783,10 +796,10 @@ def _solve_joint_spline_qp(
         b_mean = basis_matrix.mean(axis=0)
         hessian[0, 1:] = b_mean
         hessian[1:, 0] = b_mean
-        hessian[1:, 1:] = (basis_matrix.T @ basis_matrix) / float(n) + (
-            float(ridge_alpha) + lam_shrink
-        ) * np.eye(p, dtype=np.float64)
-        rhs[1:] = (basis_matrix.T @ y) / float(n) + lam_shrink * parent_theta
+        hessian[1:, 1:] = (basis_matrix.T @ basis_matrix) / float(n) + np.diag(
+            (float(ridge_alpha) + lam_shrink) * penalty_scales
+        )
+        rhs[1:] = (basis_matrix.T @ y) / float(n) + lam_shrink * (penalty_scales * parent_theta)
 
     hessian = 0.5 * (hessian + hessian.T)
     try:
@@ -961,6 +974,7 @@ def fit_gam(
 
     b_blocks: list[np.ndarray] = []
     parent_theta_blocks: list[np.ndarray] = []
+    scale_blocks: list[np.ndarray] = []
     active_col_slices: list[tuple[int, int, tuple[float, ...], bool] | None] = []
     col_offset = 0
 
@@ -986,6 +1000,7 @@ def fit_gam(
         width = int(centered_b.shape[1])
 
         b_blocks.append(centered_b)
+        scale_blocks.append(_feature_penalty_scales(clamp_min, clamp_max, width))
         if parent_model is not None:
             parent_theta_blocks.append(np.asarray(p_coef, dtype=np.float64))
         else:
@@ -998,9 +1013,11 @@ def fit_gam(
     if total_p > 0:
         basis_matrix = np.hstack(b_blocks)
         parent_theta = np.concatenate(parent_theta_blocks)
+        penalty_scales = np.concatenate(scale_blocks)
     else:
         basis_matrix = np.empty((n_obs, 0), dtype=np.float64)
         parent_theta = np.empty((0,), dtype=np.float64)
+        penalty_scales = np.empty((0,), dtype=np.float64)
 
     g_rows: list[np.ndarray] = []
     for spec_slice in active_col_slices:
@@ -1025,6 +1042,7 @@ def fit_gam(
         shrink_alpha=shrink_val if parent_model is not None else None,
         parent_intercept=parent_intercept,
         parent_theta=parent_theta,
+        penalty_scales=penalty_scales,
         constraint_g=constraint_g,
     )
 

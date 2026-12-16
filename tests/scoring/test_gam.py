@@ -521,3 +521,115 @@ def test_gam_validation_and_malformed_json_rejection(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         GamModel.from_dict(bad_mono)
 
+
+def test_wide_range_beta2016_terms_shrink_strongly_within_shrink_grid_and_enforce_monotonicity() -> (
+    None
+):
+    rng = np.random.default_rng(7)
+    parent_obs: list[GamObservation] = []
+    for idx in range(180):
+        rep = float(rng.uniform(-20.0, 20.0))
+        y = 0.15 * rep + 1.5 * float(np.tanh(rep / 4.0))
+        parent_obs.append(
+            GamObservation(
+                entry_id=f"wp_{idx}",
+                cluster_id=f"wpc_{idx % 6}",
+                ddg_exp=y,
+                interface_deltas={"fa_ljrep": rep},
+            )
+        )
+
+    cfg = GamFitConfig(n_knots=5, feature_set="interface_only")
+    parent = fit_gam(
+        parent_obs,
+        cfg,
+        protocol_id="D-gbn2",
+        split="skempi_all",
+        ridge_alpha=1e-3,
+    )
+    y_parent_true = np.array([obs.ddg_exp for obs in parent_obs], dtype=np.float64)
+    y_parent_pred = parent.predict_batch(parent_obs)
+    ss_res = float(np.sum((y_parent_true - y_parent_pred) ** 2))
+    ss_tot = float(np.sum((y_parent_true - np.mean(y_parent_true)) ** 2))
+    assert (1.0 - ss_res / ss_tot) > 0.95
+
+    child_obs: list[GamObservation] = []
+    for idx in range(15):
+        rep = float(rng.uniform(-5.0, 15.0))
+        y = -0.3 * rep + 3.0
+        child_obs.append(
+            GamObservation(
+                entry_id=f"wc_{idx}",
+                cluster_id=f"wcc_{idx % 3}",
+                ddg_exp=y,
+                interface_deltas={"fa_ljrep": rep},
+            )
+        )
+
+    child_weak = fit_gam(
+        child_obs,
+        cfg,
+        protocol_id="D-gbn2",
+        split="ab_bind",
+        ridge_alpha=1e-2,
+        shrink_alpha=0.1,
+        parent_model=parent,
+    )
+    child_strong = fit_gam(
+        child_obs,
+        cfg,
+        protocol_id="D-gbn2",
+        split="ab_bind",
+        ridge_alpha=1e-2,
+        shrink_alpha=10.0,
+        parent_model=parent,
+    )
+
+    pred_parent = parent.predict_batch(parent_obs)
+    pred_weak = child_weak.predict_batch(parent_obs)
+    pred_strong = child_strong.predict_batch(parent_obs)
+
+    mae_strong = float(np.mean(np.abs(pred_strong - pred_parent)))
+    mae_weak = float(np.mean(np.abs(pred_weak - pred_parent)))
+    shape_mae_strong = float(
+        np.mean(
+            np.abs((pred_strong - child_strong.intercept) - (pred_parent - parent.intercept))
+        )
+    )
+    assert mae_strong < 0.15
+    assert shape_mae_strong < 0.05
+    assert mae_weak > 1.0
+    assert mae_strong < mae_weak * 0.1
+
+    # Wide-range [-20, 20] monotone constraint check
+    mono_obs: list[GamObservation] = []
+    for idx in range(180):
+        rep = float(rng.uniform(-20.0, 20.0))
+        y = -0.3 * rep + 2.5 * float(np.cos(rep / 3.0)) + float(rng.normal(0.0, 0.5))
+        mono_obs.append(
+            GamObservation(
+                entry_id=f"wm_{idx}",
+                cluster_id=f"wmc_{idx % 5}",
+                ddg_exp=y,
+                interface_deltas={"fa_ljrep": rep},
+            )
+        )
+
+    unc_wide = fit_gam(
+        mono_obs,
+        GamFitConfig(n_knots=6, monotone_increasing_terms=()),
+        ridge_alpha=1e-3,
+    )
+    con_wide = fit_gam(
+        mono_obs,
+        GamFitConfig(n_knots=6, monotone_increasing_terms=("fa_ljrep",)),
+        ridge_alpha=1e-3,
+    )
+    feat = con_wide.features[0]
+    grid = np.linspace(feat.clamp_min, feat.clamp_max, 200)
+    unc_vals = np.array([unc_wide.predict_one({"fa_ljrep": float(x)}) for x in grid])
+    con_vals = np.array([con_wide.predict_one({"fa_ljrep": float(x)}) for x in grid])
+    assert float(np.diff(unc_vals).min()) < -1e-2
+    assert float(np.diff(con_vals).min()) >= -1e-6
+
+
