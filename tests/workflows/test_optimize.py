@@ -10,15 +10,17 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
+import torch
 
 from boundry.core.errors import (
     RuntimeEnvironmentError,
     ValidationError,
     WildTypeMismatchError,
 )
-from boundry.core.prep import prepare_complex
+from boundry.core.prep import _residue_spans, prepare_complex
 from boundry.core.types import (
     ComplexSpec,
     DdGResult,
@@ -29,8 +31,15 @@ from boundry.core.types import (
 )
 from boundry.ensembles.base import EnsembleResult
 from boundry.scoring.gam import GamModel, SplineFeatureModel
-from boundry.scoring.phase2 import Phase2Config, Phase2Stats
-from boundry.workflows.design import LiabilityFilterConfig
+from boundry.scoring.phase2 import (
+    Phase2Config,
+    Phase2Stats,
+    build_pose_stack_from_prepared,
+)
+from boundry.workflows.design import (
+    LiabilityFilterConfig,
+    pose_to_atom_array_preserving_numbering,
+)
 from boundry.workflows.optimize import (
     BeamLead,
     CandidateRecord,
@@ -916,6 +925,35 @@ def test_optimize_interface_medoid_frame_materialization(
         paratope_chains=("H",),
         antigen_chains=("A",),
     )
+    wt_prepared = prepare_complex(spec)
+    base_coords = np.asarray(wt_prepared.atom_array.coord, dtype=np.float64)
+    h_mask = wt_prepared.atom_array.chain_id == "H"
+
+    frame0 = base_coords.copy()
+    frame1 = base_coords.copy()
+    frame1[h_mask, 2] += 0.30
+    frame2 = base_coords.copy()
+    frame2[h_mask, 2] += 0.60
+    ens_coords = torch.as_tensor(np.stack([frame0, frame1, frame2], axis=0), dtype=torch.float32)
+    ens_ps = build_pose_stack_from_prepared(wt_prepared, ens_coords, torch.device("cpu"))
+
+    def _mock_generate_3frames(
+        prepared: Any,
+        proto_cfg: Any,
+        device: Any,
+        *,
+        active_region: Any = None,
+        cache: Any = None,
+    ) -> EnsembleResult:
+        return EnsembleResult(
+            pose_stack=ens_ps,
+            frame_energies=(0.0, 0.0, 0.0),
+            active_region_indices=frozenset(range(len(prepared.numbering_map))),
+            cache_key=None,
+            cache_hit=False,
+        )
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _mock_generate_3frames)
 
     class OneProposer:
         def propose(self, lead: BeamLead, round_history: RoundHistory) -> Sequence[str]:
@@ -948,16 +986,41 @@ def test_optimize_interface_medoid_frame_materialization(
         proposal_generator=OneProposer(),
     )
 
-    assert result.best_lead.structure_path == out_dir / "round_1" / "lead_1.pdb"
-    assert result.best_lead.structure_path.is_file()
+    lead_pdb = out_dir / "round_1" / "lead_1.pdb"
+    assert result.best_lead.structure_path == lead_pdb
+    assert lead_pdb.is_file()
     reloaded = prepare_complex(
         ComplexSpec(
-            structure_path=result.best_lead.structure_path,
+            structure_path=lead_pdb,
             paratope_chains=("H",),
             antigen_chains=("A",),
         )
     )
     assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("H", 3))] == "TYR"
+
+    # Exterior residue H:8 (>17 A from H:3) must retain frame 1's coordinates (+0.30 A in Z)
+    # rather than frame 0 (+0.00 A) or frame 2 (+0.60 A).
+    medoid_ref_arr = pose_to_atom_array_preserving_numbering(ens_ps.split(1), wt_prepared)
+    ref_spans = _residue_spans(medoid_ref_arr)
+    out_spans = _residue_spans(reloaded.atom_array)
+    h8_idx = reloaded.numbering_map.to_index(ResidueId("H", 8))
+
+    def _ca_coord(arr: Any, spans: np.ndarray, b_idx: int) -> np.ndarray:
+        s, e = int(spans[b_idx]), int(spans[b_idx + 1])
+        names = arr.atom_name[s:e]
+        local_ca = int(np.flatnonzero(names == "CA")[0])
+        return np.asarray(arr.coord[s + local_ca], dtype=np.float64)
+
+    out_h8_ca = _ca_coord(reloaded.atom_array, out_spans, h8_idx)
+    f1_h8_ca = _ca_coord(medoid_ref_arr, ref_spans, h8_idx)
+    f0_arr = pose_to_atom_array_preserving_numbering(ens_ps.split(0), wt_prepared)
+    f2_arr = pose_to_atom_array_preserving_numbering(ens_ps.split(2), wt_prepared)
+    f0_h8_ca = _ca_coord(f0_arr, _residue_spans(f0_arr), h8_idx)
+    f2_h8_ca = _ca_coord(f2_arr, _residue_spans(f2_arr), h8_idx)
+
+    assert np.linalg.norm(out_h8_ca - f1_h8_ca) < 1e-3
+    assert np.linalg.norm(out_h8_ca - f0_h8_ca) > 0.25
+    assert np.linalg.norm(out_h8_ca - f2_h8_ca) > 0.25
 
 
 def test_optimize_interface_rejects_duplicate_target_residue_in_programmatic_proposal_before_scoring(
@@ -1063,14 +1126,24 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
     assert res_complete.halted_early is False
     assert res_complete.best_lead.round_idx == 2
     assert res_complete.best_lead.structure_path is None
+    assert res_complete.best_lead.complex_spec.structure_path == spec.structure_path
+    assert res_complete.best_lead.complex_spec.structure_path.exists()
     assert res_complete.to_dict()["best_lead"]["structure_path"] is None
+    assert res_complete.to_dict()["best_lead"]["complex_spec"]["structure_path"] == str(
+        spec.structure_path
+    )
     for lead in res_complete.final_beam:
         assert lead.structure_path is None
         assert lead.structure_path != spec.structure_path
+        assert lead.complex_spec.structure_path == spec.structure_path
+        assert lead.complex_spec.structure_path.exists()
     for summary in res_complete.history.rounds:
         for lead in summary.selected_leads:
             assert lead.structure_path is None
+            assert lead.complex_spec.structure_path == spec.structure_path
+            assert lead.complex_spec.structure_path.exists()
             assert lead.to_dict()["structure_path"] is None
+            assert lead.to_dict()["complex_spec"]["structure_path"] == str(spec.structure_path)
 
     # Subcase B: early halt on round 2 (round >= 2) with output_dir=None must not leak
     # a deleted TemporaryDirectory path on Round-1 leads retained as final_beam / best_lead.
@@ -1111,12 +1184,21 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
     assert res_halt_r2.halt_reason == "no_improving_candidates"
     assert res_halt_r2.best_lead.round_idx == 1
     assert res_halt_r2.best_lead.structure_path is None
+    assert res_halt_r2.best_lead.complex_spec.structure_path == spec.structure_path
+    assert res_halt_r2.best_lead.complex_spec.structure_path.exists()
     assert res_halt_r2.to_dict()["best_lead"]["structure_path"] is None
+    assert res_halt_r2.to_dict()["best_lead"]["complex_spec"]["structure_path"] == str(
+        spec.structure_path
+    )
     for lead in res_halt_r2.final_beam:
         assert lead.structure_path is None
+        assert lead.complex_spec.structure_path == spec.structure_path
+        assert lead.complex_spec.structure_path.exists()
     for summary in res_halt_r2.history.rounds:
         for lead in summary.selected_leads:
             assert lead.structure_path is None
+            assert lead.complex_spec.structure_path == spec.structure_path
+            assert lead.complex_spec.structure_path.exists()
 
     # Subcase C: early halt on round 1 with output_dir=None preserves WT structure_path.
     monkeypatch.setattr(
@@ -1147,5 +1229,14 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
     assert res_halt_r1.halted_early is True
     assert res_halt_r1.best_lead.round_idx == 0
     assert res_halt_r1.best_lead.structure_path == spec.structure_path
+    assert res_halt_r1.best_lead.complex_spec.structure_path == spec.structure_path
+    assert res_halt_r1.best_lead.complex_spec.structure_path.exists()
+    for lead in res_halt_r1.final_beam:
+        assert lead.complex_spec.structure_path == spec.structure_path
+        assert lead.complex_spec.structure_path.exists()
+    for summary in res_halt_r1.history.rounds:
+        for lead in summary.selected_leads:
+            assert lead.complex_spec.structure_path == spec.structure_path
+            assert lead.complex_spec.structure_path.exists()
 
 

@@ -16,6 +16,7 @@ import biotite.structure as struc
 import numpy as np
 import tmol
 import torch
+from biotite.structure.error import BadStructureError
 from biotite.structure.io.pdb import PDBFile
 
 from boundry.core.errors import InterfaceChainBreakError, ValidationError
@@ -652,6 +653,11 @@ def select_medoid_frame_index(
     pbt = ensemble_pose_stack.packed_block_types
     bt_meta = _build_block_type_metadata(pbt, device)
     bt_all = ensemble_pose_stack.block_type_ind64
+    is_poly_bt = torch.tensor(
+        [bool(bt.properties.polymer.is_polymer) for bt in pbt.active_block_types],
+        dtype=torch.bool,
+        device=device,
+    )
 
     def _valid_ca_blocks(candidates: Sequence[int]) -> torch.Tensor:
         if not candidates:
@@ -660,24 +666,13 @@ def select_medoid_frame_index(
         bt_cand = bt_all[:, cand_t]
         valid_bt = (bt_cand >= 0).all(dim=0)
         safe_bt = bt_cand.clamp_min(0)
+        is_poly = is_poly_bt[safe_bt].all(dim=0)
         has_ca = (bt_meta.ca_local_atom[safe_bt] >= 0).all(dim=0)
-        return cand_t[valid_bt & has_ca]
+        return cand_t[valid_bt & is_poly & has_ca]
 
     ca_blocks = _valid_ca_blocks(sorted(set(validated_active)))
     if ca_blocks.numel() < 2:
-        is_poly_bt = torch.tensor(
-            [bool(bt.properties.polymer.is_polymer) for bt in pbt.active_block_types],
-            dtype=torch.bool,
-            device=device,
-        )
-        valid_all = (bt_all >= 0).all(dim=0)
-        safe_all = bt_all.clamp_min(0)
-        poly_with_ca = (
-            valid_all
-            & is_poly_bt[safe_all].all(dim=0)
-            & (bt_meta.ca_local_atom[safe_all] >= 0).all(dim=0)
-        )
-        ca_blocks = torch.nonzero(poly_with_ca, as_tuple=False).squeeze(-1)
+        ca_blocks = _valid_ca_blocks(range(max_n_blocks))
 
     if ca_blocks.numel() < 2:
         return 0
@@ -791,11 +786,25 @@ def pose_to_atom_array_preserving_numbering(
     return atom_array
 
 
-def _write_pdb_atomically(atom_array: struc.AtomArray, output_path: Path) -> Path:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    pdb_file = PDBFile()
-    pdb_file.set_structure(atom_array)
+def _pdb_export_validation_error(output_path: Path, exc: BadStructureError) -> ValidationError:
+    return ValidationError(
+        f"Cannot write PDB file '{output_path}': {exc}",
+        hint=(
+            "PDB format limits structures to 1-character chain IDs, <=3-character "
+            "residue names, <=4-character atom names, and finite coordinates in "
+            "(-1000, 10000) A."
+        ),
+    )
 
+
+def _write_pdb_atomically(atom_array: struc.AtomArray, output_path: Path) -> Path:
+    pdb_file = PDBFile()
+    try:
+        pdb_file.set_structure(atom_array)
+    except BadStructureError as exc:
+        raise _pdb_export_validation_error(output_path, exc) from exc
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{output_path.stem}.",
         suffix=".tmp",
@@ -808,6 +817,9 @@ def _write_pdb_atomically(atom_array: struc.AtomArray, output_path: Path) -> Pat
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, output_path)
+    except BadStructureError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise _pdb_export_validation_error(output_path, exc) from exc
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

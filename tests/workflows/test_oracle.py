@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -410,11 +411,13 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
         assert part_meta[b"boundry_oracle_schema_version"].decode("utf-8") == ORACLE_SCHEMA_VERSION
         assert part_meta[b"protocol_id"].decode("utf-8") == "single_frame"
         assert part_meta[b"num_frames"].decode("utf-8") == "1"
+        assert part_meta[b"gam_sha256"].decode("utf-8") == "none"
         assert b"complex_id" in part_meta
         assert len(part_meta[b"expected_mutations_sha256"].decode("utf-8")) == 64
 
         shard_table = pq.read_table(summary.shard_parquet_path)
         assert shard_table.schema.equals(expected_schema, check_metadata=False)
+        assert (shard_table.schema.metadata or {})[b"gam_sha256"].decode("utf-8") == "none"
         assert shard_table.num_rows == summary.total_rows_written
         combined_rows.extend(shard_table.to_pylist())
 
@@ -914,3 +917,174 @@ def test_run_oracle_shard_interface_saturation_and_empty_shard(
     assert summary1.shard_parquet_path is None
     assert summary1.part_paths == ()
     assert (out_dir / "shard_1_summary.json").is_file()
+
+
+def test_run_oracle_shard_rejects_gam_mismatch_on_resume_and_unlinks_stale_shard(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "gam_resume.json"
+    manifest_path.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c_gam",
+                    "structure_path": str(mini_interface_pdb),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "explicit",
+                    "mutations": ["H:A3W"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "gam_resume_out"
+    p2_cfg = Phase2Config(max_min_iter=5)
+
+    # 1. Initial run with gam="none" writes ddg_gam=null and gam_sha256="none".
+    run_none = run_oracle_shard(
+        OracleConfig(
+            manifest_path=manifest_path,
+            output_dir=out_dir,
+            protocol="single_frame",
+            phase2_config=p2_cfg,
+            shard_index=0,
+            num_shards=1,
+            gam="none",
+            resume=True,
+            device="cpu",
+        )
+    )
+    assert run_none.completed_complexes == 1
+    assert run_none.shard_parquet_path is not None
+    assert (pq.read_schema(run_none.part_paths[0]).metadata or {})[b"gam_sha256"] == b"none"
+    assert (pq.read_schema(run_none.shard_parquet_path).metadata or {})[b"gam_sha256"] == b"none"
+    assert pq.read_table(run_none.shard_parquet_path).to_pylist()[0]["ddg_gam"] is None
+
+    # 2. Resuming into the same output_dir after switching to a calibrated GamModel must raise
+    # ValidationError rather than silently reusing stale ddg_gam=null parts.
+    demo_gam = _make_demo_gam(protocol_id="single_frame")
+    with pytest.raises(ValidationError, match="gam_sha256"):
+        run_oracle_shard(
+            OracleConfig(
+                manifest_path=manifest_path,
+                output_dir=out_dir,
+                protocol="single_frame",
+                phase2_config=p2_cfg,
+                shard_index=0,
+                num_shards=1,
+                gam=demo_gam,
+                resume=True,
+                on_complex_error="record",
+                device="cpu",
+            )
+        )
+
+    # 3. A fresh directory with demo_gam embeds canonical SHA-256 and rejects both a modified
+    # GamModel and gam="none" on resume.
+    gam_dir = tmp_path / "gam_model_out"
+    expected_gam_sha = hashlib.sha256(
+        json.dumps(
+            demo_gam.to_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    run_gam = run_oracle_shard(
+        OracleConfig(
+            manifest_path=manifest_path,
+            output_dir=gam_dir,
+            protocol="single_frame",
+            phase2_config=p2_cfg,
+            shard_index=0,
+            num_shards=1,
+            gam=demo_gam,
+            resume=True,
+            device="cpu",
+        )
+    )
+    assert run_gam.shard_parquet_path is not None
+    assert (
+        pq.read_schema(run_gam.part_paths[0]).metadata or {}
+    )[b"gam_sha256"].decode("utf-8") == expected_gam_sha
+    assert (
+        pq.read_schema(run_gam.shard_parquet_path).metadata or {}
+    )[b"gam_sha256"].decode("utf-8") == expected_gam_sha
+
+    modified_gam = GamModel(
+        schema_version=demo_gam.schema_version,
+        protocol_id=demo_gam.protocol_id,
+        split=demo_gam.split,
+        feature_set=demo_gam.feature_set,
+        intercept=demo_gam.intercept + 1.0,
+        features=demo_gam.features,
+    )
+    with pytest.raises(ValidationError, match="gam_sha256"):
+        run_oracle_shard(
+            OracleConfig(
+                manifest_path=manifest_path,
+                output_dir=gam_dir,
+                protocol="single_frame",
+                phase2_config=p2_cfg,
+                shard_index=0,
+                num_shards=1,
+                gam=modified_gam,
+                resume=True,
+                device="cpu",
+            )
+        )
+
+    with pytest.raises(ValidationError, match="gam_sha256"):
+        run_oracle_shard(
+            OracleConfig(
+                manifest_path=manifest_path,
+                output_dir=gam_dir,
+                protocol="single_frame",
+                phase2_config=p2_cfg,
+                shard_index=0,
+                num_shards=1,
+                gam="none",
+                resume=True,
+                device="cpu",
+            )
+        )
+
+    # 4. When a subsequent shard run produces no part_paths (e.g., complex now fails or is absent),
+    # any stale consolidated shard_<idx>_of_<n>.parquet must be unlinked.
+    broken_manifest = tmp_path / "broken_manifest.json"
+    broken_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c_broken",
+                    "structure_path": str(tmp_path / "missing.pdb"),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "explicit",
+                    "mutations": ["H:A3W"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    stale_shard_path = out_dir / "shard_0_of_1.parquet"
+    assert stale_shard_path.is_file()
+    empty_summary = run_oracle_shard(
+        OracleConfig(
+            manifest_path=broken_manifest,
+            output_dir=out_dir,
+            protocol="single_frame",
+            phase2_config=p2_cfg,
+            shard_index=0,
+            num_shards=1,
+            gam="none",
+            on_complex_error="record",
+            device="cpu",
+        )
+    )
+    assert empty_summary.part_paths == ()
+    assert empty_summary.shard_parquet_path is None
+    assert not stale_shard_path.exists()

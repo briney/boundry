@@ -284,6 +284,19 @@ def _compute_mutations_sha256(mutation_sets: Sequence[MutationSet]) -> str:
     return hasher.hexdigest()
 
 
+def _compute_gam_sha256(gam_model: GamModel | None) -> str:
+    """Return canonical SHA-256 hex digest for a GAM artifact, or 'none' when disabled."""
+    if gam_model is None:
+        return "none"
+    payload = json.dumps(
+        gam_model.to_dict(),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _part_filename(complex_id: str) -> str:
     return f"part_{_sanitize_filename_token(complex_id)}.parquet"
 
@@ -1135,6 +1148,7 @@ class _PartFooterInfo:
     complex_id: str | None
     protocol_id: str | None
     num_frames: int | None
+    gam_sha256: str | None
     expected_mutations_sha256: str | None
     num_rows: int
     schema_matches: bool
@@ -1156,15 +1170,18 @@ def _inspect_part_footer(
     expected_schema: Any,
     protocol_id: str,
     num_frames: int,
+    gam_sha256: str,
     pa: Any,
     pq: Any,
 ) -> _PartFooterInfo | None:
-    """Read Parquet footer metadata only; raise ValidationError on protocol/num_frames mismatch."""
+    """Read Parquet footer metadata only; raise ValidationError on protocol/num_frames/gam mismatch."""
     if not part_path.is_file() or part_path.name.startswith(".") or part_path.suffix != ".parquet":
         return None
 
     try:
-        part_schema = pq.read_schema(part_path)
+        pf = pq.ParquetFile(part_path)
+        part_schema = pf.schema_arrow
+        num_rows = int(pf.metadata.num_rows)
     except (pa.ArrowInvalid, OSError):
         return None
 
@@ -1172,6 +1189,7 @@ def _inspect_part_footer(
     meta_version = _decode_meta_str(meta, b"boundry_oracle_schema_version")
     meta_protocol = _decode_meta_str(meta, b"protocol_id")
     meta_num_frames_raw = _decode_meta_str(meta, b"num_frames")
+    meta_gam_sha256 = _decode_meta_str(meta, b"gam_sha256")
     meta_complex_id = _decode_meta_str(meta, b"complex_id")
     meta_sha256 = _decode_meta_str(meta, b"expected_mutations_sha256")
 
@@ -1199,11 +1217,15 @@ def _inspect_part_footer(
                 "labels are never mixed."
             ),
         )
-
-    try:
-        num_rows = int(pq.ParquetFile(part_path).metadata.num_rows)
-    except (pa.ArrowInvalid, OSError):
-        return None
+    if meta_gam_sha256 is not None and meta_gam_sha256 != gam_sha256:
+        raise ValidationError(
+            f"Existing oracle part file '{part_path}' has gam_sha256 '{meta_gam_sha256}', "
+            f"which conflicts with configured gam_sha256 '{gam_sha256}'.",
+            hint=(
+                "Use a separate --output-dir per GAM calibration setting so incompatible "
+                "oracle ddg_gam labels are never mixed."
+            ),
+        )
 
     meta_num_frames = int(meta_num_frames_raw) if meta_num_frames_raw is not None else None
     schema_matches = bool(part_schema.equals(expected_schema, check_metadata=False))
@@ -1211,6 +1233,7 @@ def _inspect_part_footer(
         complex_id=meta_complex_id,
         protocol_id=meta_protocol,
         num_frames=meta_num_frames,
+        gam_sha256=meta_gam_sha256,
         expected_mutations_sha256=meta_sha256,
         num_rows=num_rows,
         schema_matches=schema_matches,
@@ -1223,6 +1246,7 @@ def _footer_matches_expected(
     complex_id: str,
     protocol_id: str,
     num_frames: int,
+    gam_sha256: str,
     expected_mutations_sha256: str,
     expected_num_rows: int,
 ) -> bool:
@@ -1233,6 +1257,7 @@ def _footer_matches_expected(
         and footer.complex_id == complex_id
         and footer.protocol_id == protocol_id
         and footer.num_frames == num_frames
+        and footer.gam_sha256 == gam_sha256
         and footer.expected_mutations_sha256 == expected_mutations_sha256
         and footer.num_rows == expected_num_rows
     )
@@ -1261,6 +1286,7 @@ def _build_complex_arrow_table(
     results: Sequence[DdGResult],
     protocol_id: str,
     num_frames: int,
+    gam_sha256: str,
     expected_mutations_sha256: str,
     base_schema: Any,
     pa: Any,
@@ -1318,6 +1344,7 @@ def _build_complex_arrow_table(
             b"complex_id": entry.complex_id.encode("utf-8"),
             b"protocol_id": protocol_id.encode("utf-8"),
             b"num_frames": str(num_frames).encode("utf-8"),
+            b"gam_sha256": gam_sha256.encode("utf-8"),
             b"expected_mutations_sha256": expected_mutations_sha256.encode("utf-8"),
         }
     )
@@ -1456,6 +1483,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
         proto_cfg=proto_cfg,
         gam_split=config.gam_split,
     )
+    gam_sha256 = _compute_gam_sha256(gam_model)
 
     runtime = _detect_runtime_or_raise(config.device)
     _require_tmol_runtime(runtime, caller="run_oracle_shard")
@@ -1481,7 +1509,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
     )
 
     # Pre-check existing non-hidden .parquet part files in parts_dir before any scoring so
-    # incompatible protocol_id / num_frames runs fail fast and never mix oracle labels.
+    # incompatible protocol_id / num_frames / gam_sha256 runs fail fast and never mix oracle labels.
     cached_footers: dict[Path, _PartFooterInfo | None] = {}
     for candidate_path in sorted(parts_dir.iterdir()):
         if (
@@ -1495,6 +1523,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
             expected_schema=base_schema,
             protocol_id=protocol_id,
             num_frames=num_frames,
+            gam_sha256=gam_sha256,
             pa=pa,
             pq=pq,
         )
@@ -1515,6 +1544,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 expected_schema=base_schema,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
+                gam_sha256=gam_sha256,
                 pa=pa,
                 pq=pq,
             )
@@ -1527,6 +1557,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 complex_id=entry.complex_id,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
+                gam_sha256=gam_sha256,
                 expected_mutations_sha256=explicit_sha,
                 expected_num_rows=len(deduped_explicit),
             ):
@@ -1552,6 +1583,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 complex_id=entry.complex_id,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
+                gam_sha256=gam_sha256,
                 expected_mutations_sha256=expected_sha,
                 expected_num_rows=len(mutation_sets),
             ):
@@ -1617,6 +1649,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 results=results,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
+                gam_sha256=gam_sha256,
                 expected_mutations_sha256=expected_sha,
                 base_schema=base_schema,
                 pa=pa,
@@ -1644,13 +1677,17 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
 
     shard_parquet_path: Path | None = None
     total_rows_written = 0
+    target_shard_parquet = (
+        output_dir / f"shard_{config.shard_index}_of_{config.num_shards}.parquet"
+    )
     if part_paths:
-        shard_parquet_path = output_dir / f"shard_{config.shard_index}_of_{config.num_shards}.parquet"
+        shard_parquet_path = target_shard_parquet
         shard_schema = base_schema.with_metadata(
             {
                 b"boundry_oracle_schema_version": ORACLE_SCHEMA_VERSION.encode("utf-8"),
                 b"protocol_id": protocol_id.encode("utf-8"),
                 b"num_frames": str(num_frames).encode("utf-8"),
+                b"gam_sha256": gam_sha256.encode("utf-8"),
                 b"shard_index": str(config.shard_index).encode("utf-8"),
                 b"num_shards": str(config.num_shards).encode("utf-8"),
             }
@@ -1661,6 +1698,8 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
             shard_schema=shard_schema,
             pq=pq,
         )
+    else:
+        target_shard_parquet.unlink(missing_ok=True)
 
     summary = OracleShardSummary(
         output_dir=output_dir,

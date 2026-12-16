@@ -7,9 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 import torch
+from biotite.structure.io import pdbx
+from biotite.structure.io.pdb import PDBFile
 from typer.testing import CliRunner
 
 import boundry
@@ -793,3 +796,131 @@ def test_cli_m4_exit_codes_and_public_exports(
         check=False,
     )
     assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    arr = PDBFile.read(mini_interface_pdb).get_structure(model=1)
+    arr.chain_id = np.where(arr.chain_id == "H", "HL", arr.chain_id)
+    cif_path = tmp_path / "multichar_hl.cif"
+    cif_file = pdbx.CIFFile()
+    pdbx.set_structure(cif_file, arr)
+    cif_file.write(cif_path)
+
+    runner = CliRunner()
+
+    # 1. --check with rounds > 1 must fail fast with exit 3 and JSON on stderr.
+    res_r2 = runner.invoke(
+        app,
+        [
+            "optimize",
+            str(cif_path),
+            "--paratope",
+            "HL",
+            "--antigen",
+            "A",
+            "--rounds",
+            "2",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_r2.exit_code == 3
+    assert res_r2.stdout == ""
+    err_r2 = json.loads(res_r2.stderr)
+    assert err_r2["error_code"] == "VALIDATION_ERROR"
+    assert err_r2["exit_code"] == 3
+
+    # 2. --check with rounds == 1 and --output-dir must also fail fast with exit 3.
+    out_dir = tmp_path / "opt_hl_out"
+    res_r1_out = runner.invoke(
+        app,
+        [
+            "optimize",
+            str(cif_path),
+            "--paratope",
+            "HL",
+            "--antigen",
+            "A",
+            "--rounds",
+            "1",
+            "--output-dir",
+            str(out_dir),
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_r1_out.exit_code == 3
+    assert res_r1_out.stdout == ""
+    err_r1_out = json.loads(res_r1_out.stderr)
+    assert err_r1_out["error_code"] == "VALIDATION_ERROR"
+    assert err_r1_out["exit_code"] == 3
+
+    # 3. Full run with --output-dir must return exit 3 JSON on stderr (never unhandled BadStructureError).
+    res_run = runner.invoke(
+        app,
+        [
+            "optimize",
+            str(cif_path),
+            "--paratope",
+            "HL",
+            "--antigen",
+            "A",
+            "--positions",
+            "HL:3",
+            "--allowed-aas",
+            "A,W",
+            "--rounds",
+            "1",
+            "--beam-width",
+            "1",
+            "--protocol",
+            "single_frame",
+            "--max-min-iter",
+            "5",
+            "--gam",
+            "none",
+            "--no-require-improvement",
+            "--output-dir",
+            str(out_dir),
+            "--device",
+            "cpu",
+            "--json",
+        ],
+    )
+    assert res_run.exit_code == 3
+    assert res_run.stdout == ""
+    err_run = json.loads(res_run.stderr)
+    assert err_run["error_code"] == "VALIDATION_ERROR"
+    assert err_run["exit_code"] == 3
+
+    # 4. --check with rounds == 1 and no --output-dir (no PDB export) succeeds.
+    res_r1_no_out = runner.invoke(
+        app,
+        [
+            "optimize",
+            str(cif_path),
+            "--paratope",
+            "HL",
+            "--antigen",
+            "A",
+            "--positions",
+            "HL:3",
+            "--allowed-aas",
+            "A,W",
+            "--rounds",
+            "1",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_r1_no_out.exit_code == 0, res_r1_no_out.stderr
+    assert json.loads(res_r1_no_out.stdout)["designable_positions"] == ["HL:3"]

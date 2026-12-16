@@ -171,8 +171,9 @@ class BeamLead:
 
     ``structure_path`` holds the Round-0 input structure path when ``round_idx == 0``
     or the materialized mutant PDB path when ``OptimizeConfig.output_dir`` is set.
-    Set ``OptimizeConfig.output_dir`` to persist materialized mutant lead PDBs on disk;
-    when ``output_dir`` is ``None``, returned mutated leads report ``structure_path=None``.
+    Whenever ``structure_path`` is ``None`` (mutated leads when ``OptimizeConfig.output_dir``
+    is ``None``), ``complex_spec`` references the Round-0 WT ``ComplexSpec``; set
+    ``OptimizeConfig.output_dir`` to persist materialized mutant lead PDBs on disk.
     """
 
     lead_id: str
@@ -738,6 +739,27 @@ def _resolve_protocol_and_phase2_bases(
     return proto_cfg, base_phase2
 
 
+def _validate_lead_pdb_chain_ids(prepared: PreparedComplex, cfg: OptimizeConfig) -> None:
+    """Fail fast on multi-character chain IDs when lead PDB materialization will occur."""
+    if cfg.rounds <= 1 and cfg.output_dir is None:
+        return
+    bad_chains = sorted(
+        {
+            rid.chain
+            for rid in prepared.numbering_map.residue_ids
+            if len(rid.chain) > 1
+        }
+    )
+    if bad_chains:
+        raise ValidationError(
+            f"Cannot materialize lead PDB files for multi-character chain ID(s) {bad_chains}.",
+            hint=(
+                "PDB format only supports 1-character chain IDs. Rename multi-character mmCIF "
+                "chains to single characters, or run with rounds=1 and output_dir=None."
+            ),
+        )
+
+
 def check_optimize(
     complex_spec: ComplexSpec,
     config: OptimizeConfig | None = None,
@@ -761,6 +783,7 @@ def check_optimize(
     )
     runtime = _detect_runtime_or_raise(cfg.device)
     prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
+    _validate_lead_pdb_chain_ids(prepared, cfg)
 
     positions = resolve_designable_positions(
         prepared,
@@ -993,11 +1016,16 @@ def _validate_unique_target_residues(mut_set: MutationSet) -> None:
         seen.add(mut.residue_id)
 
 
-def _clear_ephemeral_structure_path(lead: BeamLead) -> BeamLead:
-    """Clear non-persistent mutant structure paths once an ephemeral temp directory exits."""
-    if lead.round_idx == 0 or lead.structure_path is None:
+def _clear_ephemeral_structure_path(
+    lead: BeamLead,
+    round0_spec: ComplexSpec,
+) -> BeamLead:
+    """Clear ephemeral mutant PDB paths and restore the Round-0 WT ComplexSpec."""
+    if lead.round_idx == 0:
         return lead
-    return replace(lead, structure_path=None)
+    if lead.structure_path is None and lead.complex_spec == round0_spec:
+        return lead
+    return replace(lead, complex_spec=round0_spec, structure_path=None)
 
 
 def optimize_interface(
@@ -1043,6 +1071,7 @@ def optimize_interface(
     _require_tmol_runtime(runtime, caller="optimize_interface")
 
     round0_prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
+    _validate_lead_pdb_chain_ids(round0_prepared, cfg)
 
     if missing_auto_gam is not None:
         proto_id, split_id = missing_auto_gam
@@ -1500,12 +1529,14 @@ def optimize_interface(
             active_beam = next_beam
 
     if persistent_out_dir is None:
-        active_beam = [_clear_ephemeral_structure_path(lead) for lead in active_beam]
+        active_beam = [
+            _clear_ephemeral_structure_path(lead, complex_spec) for lead in active_beam
+        ]
         round_summaries = [
             replace(
                 summary,
                 selected_leads=tuple(
-                    _clear_ephemeral_structure_path(lead)
+                    _clear_ephemeral_structure_path(lead, complex_spec)
                     for lead in summary.selected_leads
                 ),
             )

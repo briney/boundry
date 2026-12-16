@@ -7,7 +7,9 @@ import biotite.structure as struc
 import numpy as np
 import pytest
 import torch
+from biotite.structure.io import pdbx
 from biotite.structure.io.pdb import PDBFile
+from tmol.pose._pose_stack_builder import PoseStackBuilder
 
 from boundry.core.errors import (
     InterfaceChainBreakError,
@@ -36,6 +38,7 @@ from boundry.scoring.shell import resolve_shell
 from boundry.workflows.design import (
     STANDARD_AMINO_ACIDS_3,
     LiabilityFilterConfig,
+    _write_pdb_atomically,
     check_sequence_liabilities,
     detect_helical_block_indices,
     enumerate_single_site_mutations,
@@ -599,8 +602,15 @@ def test_select_medoid_frame_index_is_se3_invariant_and_picks_central_frame(
     frame2 = base_coords.copy()
     frame2[h_mask, 2] += 0.6
 
-    stacked = torch.as_tensor(np.stack([frame0, frame1, frame2], axis=0), dtype=torch.float32)
-    pose_stack = build_pose_stack_from_prepared(prepared, stacked, torch.device("cpu"))
+    pose_frames = [
+        build_pose_stack_from_prepared(
+            prepared,
+            torch.as_tensor(frame, dtype=torch.float32),
+            torch.device("cpu"),
+        )
+        for frame in (frame0, frame1, frame2)
+    ]
+    pose_stack = PoseStackBuilder.from_poses(pose_frames, device=torch.device("cpu"))
 
     active_blocks = frozenset(range(len(prepared.numbering_map)))
     assert select_medoid_frame_index(pose_stack, active_blocks) == 1
@@ -857,3 +867,95 @@ def test_materialize_lead_pdb_strips_metal_virtual_atoms(
         str(name).startswith("V") and str(name)[1:].isdigit()
         for name in reloaded.atom_array.atom_name
     )
+
+
+def test_select_medoid_frame_index_ignores_non_polymer_calcium_ca(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    raw_lines = [
+        line for line in mini_interface_pdb.read_text().splitlines() if line.strip() != "END"
+    ]
+    ca_ion_line = "HETATM  249 CA    CA A 301       5.000   2.000  -2.000  1.00  0.00          CA  "
+    ca_pdb = tmp_path / "mini_with_ca_ion.pdb"
+    ca_pdb.write_text("\n".join([*raw_lines, ca_ion_line, "END", ""]), encoding="utf-8")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=ca_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    ca_ion_idx = prepared.numbering_map.to_index(ResidueId("A", 301))
+    assert prepared.block_types[ca_ion_idx] == "CA"
+    assert not bool(prepared.is_polymer[ca_ion_idx])
+
+    base_coords = np.asarray(prepared.atom_array.coord, dtype=np.float64)
+    h_mask = prepared.atom_array.chain_id == "H"
+    ca_ion_atom_mask = (prepared.atom_array.chain_id == "A") & (prepared.atom_array.res_id == 301)
+
+    frame0 = base_coords.copy()
+    frame1 = base_coords.copy()
+    frame1[h_mask, 2] += 0.30
+    # Displace the non-polymer calcium "CA" ion sharply in frame 1 so if it were treated as
+    # a backbone C-alpha anchor, frame 1 would never be selected as the medoid.
+    frame1[ca_ion_atom_mask, 0] += 50.0
+    frame2 = base_coords.copy()
+    frame2[h_mask, 2] += 0.60
+
+    pose_frames = [
+        build_pose_stack_from_prepared(
+            prepared,
+            torch.as_tensor(frame, dtype=torch.float32),
+            torch.device("cpu"),
+        )
+        for frame in (frame0, frame1, frame2)
+    ]
+    pose_stack = PoseStackBuilder.from_poses(pose_frames, device=torch.device("cpu"))
+
+    # Pass 1 polymer residue + the calcium ion (2 blocks total): _valid_ca_blocks must reject
+    # the non-polymer calcium "CA" block so ca_blocks has < 2 entries and falls back to all
+    # polymer C-alpha blocks, selecting frame 1.
+    h1_idx = prepared.numbering_map.to_index(ResidueId("H", 1))
+    assert select_medoid_frame_index(pose_stack, frozenset({h1_idx, ca_ion_idx})) == 1
+    # Also when all blocks (including calcium) are active, polymer C-alphas alone determine frame 1.
+    assert select_medoid_frame_index(pose_stack, frozenset(range(len(prepared.numbering_map)))) == 1
+
+
+def test_materialize_lead_pdb_converts_bad_structure_error_to_validation_error(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    arr = PDBFile.read(mini_interface_pdb).get_structure(model=1)
+    arr.chain_id = np.where(arr.chain_id == "H", "HL", arr.chain_id)
+    cif_path = tmp_path / "multichar_chain.cif"
+    cif_file = pdbx.CIFFile()
+    pdbx.set_structure(cif_file, arr)
+    cif_file.write(cif_path)
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=cif_path,
+            paratope_chains=("HL",),
+            antigen_chains=("A",),
+        )
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        materialize_lead_pdb(
+            prepared,
+            None,
+            tmp_path / "bad_chain.pdb",
+            mode="parent_backbone_relax",
+            device="cpu",
+        )
+    assert "1-character chain IDs" in exc_info.value.hint
+
+    # Coordinates outside (-1000, 10000) A must also raise ValidationError with PDB hint.
+    out_of_range = PDBFile.read(mini_interface_pdb).get_structure(model=1).copy()
+    out_of_range.coord[0, 0] = 15000.0
+    with pytest.raises(ValidationError) as coord_exc:
+        _write_pdb_atomically(out_of_range, tmp_path / "bad_coords.pdb")
+    assert "(-1000, 10000)" in coord_exc.value.hint
