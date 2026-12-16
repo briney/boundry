@@ -1,0 +1,961 @@
+from __future__ import annotations
+
+import builtins
+import csv
+import json
+import logging
+import sys
+import warnings
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import pytest
+
+from boundry.core.errors import (
+    RuntimeEnvironmentError,
+    ValidationError,
+    WildTypeMismatchError,
+)
+from boundry.core.prep import prepare_complex
+from boundry.core.types import (
+    ComplexSpec,
+    DdGResult,
+    Mutation,
+    MutationSet,
+    ResidueId,
+    parse_mutation_set,
+)
+from boundry.ensembles.base import EnsembleResult
+from boundry.scoring.gam import GamModel, SplineFeatureModel
+from boundry.scoring.phase2 import Phase2Config, Phase2Stats
+from boundry.workflows.design import LiabilityFilterConfig
+from boundry.workflows.optimize import (
+    BeamLead,
+    CandidateRecord,
+    OptimizeConfig,
+    OptimizePreflightReport,
+    OptimizeResult,
+    ProposalGenerator,
+    RoundHistory,
+    RoundSummary,
+    check_optimize,
+    compose_cumulative_mutations,
+    optimize_interface,
+)
+
+
+def _mini_pdb_with_icode(mini_interface_pdb: Path, dst_path: Path) -> Path:
+    """Create a mini_interface_pdb variant with insertion code H:100A on H:4 (ASP)."""
+    lines = mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+    updated: list[str] = []
+    for line in lines:
+        if line.startswith("ATOM") and line[21] == "H" and line[22:26].strip() == "4":
+            line = f"{line[:22]} 100A{line[27:]}"
+        updated.append(line)
+    dst_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+    return dst_path
+
+
+def _two_antibody_chain_pdb(mini_interface_pdb: Path, dst_path: Path) -> Path:
+    """Extend mini_interface_pdb with a tiny chain L residue L:9 (SER) for cross-chain composition."""
+    lines = mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+    chain_l_lines = [
+        "ATOM    301  N   SER L   9      30.000   0.000   0.000  1.00  0.00           N  ",
+        "ATOM    302  CA  SER L   9      31.458   0.000   0.000  1.00  0.00           C  ",
+        "ATOM    303  C   SER L   9      32.009   1.420   0.000  1.00  0.00           C  ",
+        "ATOM    304  O   SER L   9      31.540   2.278  -0.748  1.00  0.00           O  ",
+        "ATOM    305  CB  SER L   9      31.980  -0.754  -1.207  1.00  0.00           C  ",
+        "ATOM    306  OG  SER L   9      30.925  -1.243  -1.989  1.00  0.00           O  ",
+        "TER",
+    ]
+    out_lines: list[str] = []
+    for line in lines:
+        if line.strip() == "END":
+            out_lines.extend(chain_l_lines)
+        out_lines.append(line)
+    dst_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return dst_path
+
+
+def _make_ddg_result(
+    mut_set: MutationSet,
+    *,
+    ddg_raw: float,
+    ddg_stability_raw: float = 0.0,
+    ddg_sem: float = 0.0,
+    ddg_std: float | None = None,
+    ddg_median: float | None = None,
+    ddg_gam: float | None = None,
+) -> DdGResult:
+    std_val = ddg_sem if ddg_std is None else ddg_std
+    med_val = ddg_raw if ddg_median is None else ddg_median
+    return DdGResult(
+        mutation_set=mut_set,
+        ddg_raw=ddg_raw,
+        ddg_gam=ddg_gam,
+        ddg_stability_raw=ddg_stability_raw,
+        ddg_std=std_val,
+        ddg_sem=ddg_sem,
+        ddg_median=med_val,
+        per_frame_ddg=[ddg_raw],
+        per_term_interface_deltas={"fa_ljatr": ddg_raw},
+        per_term_stability_deltas={"dunbrack_rot": ddg_stability_raw},
+    )
+
+
+def _mut_key(mut_set: MutationSet) -> tuple[tuple[str, int, str, str, str], ...]:
+    return tuple(
+        (m.residue_id.chain, m.residue_id.resseq, m.residue_id.icode, m.wt_block, m.mut_block)
+        for m in mut_set.mutations
+    )
+
+
+def test_compose_cumulative_mutations_handles_remutation_and_wt_reversion(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    pdb_hl = _two_antibody_chain_pdb(mini_interface_pdb, tmp_path / "hl_complex.pdb")
+    spec = ComplexSpec(
+        structure_path=pdb_hl,
+        paratope_chains=("H", "L"),
+        antigen_chains=("A",),
+    )
+    round0_prepared = prepare_complex(spec)
+
+    # Remutation: H:A3Y then H:Y3W -> (H:A3W,)
+    step1 = compose_cumulative_mutations(
+        round0_prepared,
+        MutationSet(mutations=()),
+        parse_mutation_set("H:A3Y"),
+    )
+    assert step1.mutations == (
+        Mutation(residue_id=ResidueId("H", 3, ""), wt_block="ALA", mut_block="TYR"),
+    )
+
+    remutated = compose_cumulative_mutations(
+        round0_prepared,
+        step1,
+        parse_mutation_set("H:Y3W"),
+    )
+    assert remutated.mutations == (
+        Mutation(residue_id=ResidueId("H", 3, ""), wt_block="ALA", mut_block="TRP"),
+    )
+
+    # Reversion to Round-0 WT ALA: H:A3Y then H:Y3A -> empty MutationSet
+    reverted = compose_cumulative_mutations(
+        round0_prepared,
+        step1,
+        parse_mutation_set("H:Y3A"),
+    )
+    assert reverted == MutationSet(mutations=())
+
+    # Multi-chain canonical sorting regardless of application order: (H:A3Y, L:S9D)
+    expected_pair = (
+        Mutation(residue_id=ResidueId("H", 3, ""), wt_block="ALA", mut_block="TYR"),
+        Mutation(residue_id=ResidueId("L", 9, ""), wt_block="SER", mut_block="ASP"),
+    )
+    composed_hl = compose_cumulative_mutations(
+        round0_prepared,
+        parse_mutation_set("H:A3Y"),
+        parse_mutation_set("L:S9D"),
+    )
+    composed_lh = compose_cumulative_mutations(
+        round0_prepared,
+        parse_mutation_set("L:S9D"),
+        parse_mutation_set("H:A3Y"),
+    )
+    assert composed_hl.mutations == expected_pair
+    assert composed_lh.mutations == expected_pair
+
+    # Mismatched incremental WT against parent raises WildTypeMismatchError.
+    with pytest.raises(WildTypeMismatchError):
+        compose_cumulative_mutations(
+            round0_prepared,
+            step1,
+            parse_mutation_set("H:A3W"),
+        )
+
+
+def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_stability_and_preserves_icodes(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    icode_pdb = _mini_pdb_with_icode(mini_interface_pdb, tmp_path / "mini_icode.pdb")
+    spec = ComplexSpec(
+        structure_path=icode_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class ConvergentProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[MutationSet | str]:
+            assert isinstance(round_history, RoundHistory)
+            if lead.round_idx == 0:
+                # 1 unstable high-affinity variant (H:Y2W), 2 stable variants (H:A3Y, H:S1T),
+                # and 1 UCB-penalized variant (H:A3F).
+                return ["H:Y2W", "H:A3Y", "H:S1T", "H:A3F"]
+            if lead.round_idx == 1:
+                muts = {(m.residue_id.format(), m.mut_block) for m in lead.cumulative_mutations.mutations}
+                if ("H:3", "TYR") in muts:
+                    # Convergent path 1 -> (H:S1T, H:A3Y) plus an alternative (H:A3Y, H:D100AE)
+                    return ["H:S1T", "H:D100AE"]
+                if ("H:1", "THR") in muts:
+                    # Convergent path 2 -> (H:S1T, H:A3Y) plus an alternative with high SEM (H:S1T, H:Y2F)
+                    return ["H:A3Y", "H:Y2F"]
+            return []
+
+    proposer = ConvergentProposer()
+    assert isinstance(proposer, ProposalGenerator)
+
+    def _mock_score_phase2_ensemble(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        results: list[DdGResult] = []
+        block_h1 = prepared.block_types[prepared.numbering_map.to_index(ResidueId("H", 1))]
+        block_h3 = prepared.block_types[prepared.numbering_map.to_index(ResidueId("H", 3))]
+
+        for mut_set in mutation_sets:
+            key = _mut_key(mut_set)
+            # Round 1 (WT parent: H:1=SER, H:3=ALA)
+            if block_h1 == "SER" and block_h3 == "ALA":
+                if key == (("H", 2, "", "TYR", "TRP"),):
+                    # High affinity but unstable -> must be rejected (> 2.5)
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-5.0, ddg_stability_raw=4.0, ddg_sem=0.1)
+                    )
+                elif key == (("H", 3, "", "ALA", "TYR"),):
+                    # cumulative = -1.5, ranking = -1.5 + 0.5*0.2 = -1.40 (rank 1)
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-1.5, ddg_stability_raw=0.5, ddg_sem=0.2)
+                    )
+                elif key == (("H", 1, "", "SER", "THR"),):
+                    # cumulative = -1.3, ranking = -1.3 + 0.5*0.2 = -1.20 (rank 2)
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-1.3, ddg_stability_raw=0.4, ddg_sem=0.2)
+                    )
+                elif key == (("H", 3, "", "ALA", "PHE"),):
+                    # Better raw ddG (-1.45) than H:S1T (-1.3), but high SEM (0.8) makes
+                    # UCB ranking = -1.45 + 0.5*0.8 = -1.05 (worse than -1.20 -> rank 3, dropped!)
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-1.45, ddg_stability_raw=0.3, ddg_sem=0.8)
+                    )
+                else:
+                    raise AssertionError(f"Unexpected Round-1 mutation: {key}")
+            # Round 2 from Lead1 (H:A3Y -> H:3=TYR, H:1=SER)
+            elif block_h3 == "TYR" and block_h1 == "SER":
+                if key == (("H", 1, "", "SER", "THR"),):
+                    # Convergent double (H:S1T, H:A3Y): cum = -1.5 + (-1.0) = -2.5, rank = -2.5 + 0.5*0.2 = -2.40
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-1.0, ddg_stability_raw=0.6, ddg_sem=0.2)
+                    )
+                elif key == (("H", 100, "A", "ASP", "GLU"),):
+                    # Alternative (H:A3Y, H:D100AE): cum = -1.5 + (-0.9) = -2.4, rank = -2.4 + 0.5*0.4 = -2.20
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-0.9, ddg_stability_raw=0.7, ddg_sem=0.4)
+                    )
+                else:
+                    raise AssertionError(f"Unexpected Round-2 Lead1 mutation: {key}")
+            # Round 2 from Lead2 (H:S1T -> H:1=THR, H:3=ALA)
+            elif block_h1 == "THR" and block_h3 == "ALA":
+                if key == (("H", 3, "", "ALA", "TYR"),):
+                    # Convergent double (H:S1T, H:A3Y): cum = -1.3 + (-0.8) = -2.1, rank = -2.1 + 0.5*0.2 = -2.00
+                    # Must deduplicate against Lead1's -2.40 path and occupy only 1 beam slot!
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-0.8, ddg_stability_raw=0.5, ddg_sem=0.2)
+                    )
+                elif key == (("H", 2, "", "TYR", "PHE"),):
+                    # Better raw cumulative (-1.3 + -1.2 = -2.5) than D100AE (-2.4),
+                    # but high SEM (1.0) makes UCB = -2.5 + 0.5*1.0 = -2.00 > -2.20 (loses to D100AE!)
+                    results.append(
+                        _make_ddg_result(mut_set, ddg_raw=-1.2, ddg_stability_raw=0.5, ddg_sem=1.0)
+                    )
+                else:
+                    raise AssertionError(f"Unexpected Round-2 Lead2 mutation: {key}")
+            else:
+                raise AssertionError(f"Unexpected parent blocks: H:1={block_h1}, H:3={block_h3}")
+
+        return results, Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0)
+
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score_phase2_ensemble)
+
+    out_dir = tmp_path / "opt_out"
+    cfg = OptimizeConfig(
+        rounds=2,
+        beam_width=2,
+        max_stability_ddg=2.5,
+        ucb_lambda=0.5,
+        require_improvement=True,
+        protocol="single_frame",
+        phase2_config=Phase2Config(max_min_iter=5),
+        output_dir=out_dir,
+        gam="none",
+        device="cpu",
+    )
+    result = optimize_interface(spec, cfg, proposal_generator=proposer)
+
+    assert isinstance(result, OptimizeResult)
+    assert result.scoring_metric == "ddg_raw"
+    assert result.halted_early is False
+    assert result.halt_reason is None
+    assert len(result.history.rounds) == 2
+
+    # Round 1 checks: unstable variant rejected; UCB penalty puts H:S1T ahead of H:A3F.
+    r1 = result.history.rounds[0]
+    assert isinstance(r1, RoundSummary)
+    assert r1.round_idx == 1
+    assert r1.num_active_leads == 1
+    assert r1.num_stability_filtered == 1
+    assert len(r1.selected_leads) == 2
+    assert r1.selected_leads[0].cumulative_mutations.mutations == (
+        Mutation(ResidueId("H", 3), "ALA", "TYR"),
+    )
+    assert r1.selected_leads[1].cumulative_mutations.mutations == (
+        Mutation(ResidueId("H", 1), "SER", "THR"),
+    )
+    r1_unstable = [
+        rec
+        for rec in result.history.records
+        if rec.round_idx == 1 and "H:2:TYR->TRP" in rec.incremental_mutations
+    ]
+    assert len(r1_unstable) == 1
+    assert r1_unstable[0].passed_stability is False
+    assert r1_unstable[0].selected_for_beam is False
+
+    # Round 2 checks: convergent double deduplicated to 1 slot; UCB picks D100AE (-2.20) over Y2F (-2.00).
+    r2 = result.history.rounds[1]
+    assert r2.round_idx == 2
+    assert r2.num_active_leads == 2
+    assert r2.num_deduplicated >= 1
+    assert len(r2.selected_leads) == 2
+    assert len(result.final_beam) == 2
+    assert result.best_lead == result.final_beam[0]
+
+    # Rank 1: (H:S1T, H:A3Y) from Lead1 with ranking_score = -2.40
+    assert result.final_beam[0].cumulative_mutations.mutations == (
+        Mutation(ResidueId("H", 1), "SER", "THR"),
+        Mutation(ResidueId("H", 3), "ALA", "TYR"),
+    )
+    assert result.final_beam[0].ranking_score == pytest.approx(-2.40)
+    # Rank 2: (H:A3Y, H:D100AE) with ranking_score = -2.20 (beats H:S1T+H:Y2F at -2.00 under UCB)
+    assert result.final_beam[1].cumulative_mutations.mutations == (
+        Mutation(ResidueId("H", 3), "ALA", "TYR"),
+        Mutation(ResidueId("H", 100, "A"), "ASP", "GLU"),
+    )
+    assert result.final_beam[1].ranking_score == pytest.approx(-2.20)
+
+    # Only 1 beam slot occupied by the convergent sequence
+    final_cum_keys = {lead.cumulative_mutations.mutations for lead in result.final_beam}
+    assert len(final_cum_keys) == 2
+
+    # Materialized Round-1 & Round-2 PDBs exist on disk and reload cleanly with intact H:100A.
+    for round_summary in result.history.rounds:
+        for rank, lead in enumerate(round_summary.selected_leads, start=1):
+            expected_pdb = out_dir / f"round_{round_summary.round_idx}" / f"lead_{rank}.pdb"
+            assert lead.structure_path == expected_pdb
+            assert expected_pdb.is_file()
+            reloaded = prepare_complex(
+                ComplexSpec(
+                    structure_path=expected_pdb,
+                    paratope_chains=("H",),
+                    antigen_chains=("A",),
+                )
+            )
+            assert ResidueId("H", 100, "A") in reloaded.numbering_map
+            for mut in lead.cumulative_mutations.mutations:
+                b_idx = reloaded.numbering_map.to_index(mut.residue_id)
+                assert reloaded.block_types[b_idx] == mut.mut_block
+
+    # Artifacts written atomically and match result.history.records.
+    assert result.round_history_parquet_path == out_dir / "round_history.parquet"
+    assert result.round_history_csv_path == out_dir / "round_history.csv"
+    assert result.summary_json_path == out_dir / "summary.json"
+    assert result.round_history_parquet_path.is_file()
+    assert result.round_history_csv_path.is_file()
+    assert result.summary_json_path.is_file()
+
+    pq_table = pq.read_table(result.round_history_parquet_path)
+    pq_rows = pq_table.to_pylist()
+    assert len(pq_rows) == len(result.history.records)
+    for pq_row, rec in zip(pq_rows, result.history.records, strict=True):
+        assert isinstance(rec, CandidateRecord)
+        assert pq_row["round_idx"] == rec.round_idx
+        assert pq_row["parent_lead_id"] == rec.parent_lead_id
+        assert pq_row["incremental_mutations"] == rec.incremental_mutations
+        assert pq_row["cumulative_mutations"] == rec.cumulative_mutations
+        assert pq_row["ddg_raw"] == pytest.approx(rec.ddg_raw)
+        assert pq_row["ddg_gam"] is None
+        assert pq_row["ranking_score"] == pytest.approx(rec.ranking_score)
+        assert pq_row["passed_stability"] is rec.passed_stability
+        assert pq_row["selected_for_beam"] is rec.selected_for_beam
+
+    with result.round_history_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+    assert len(csv_rows) == len(result.history.records)
+    assert [int(row["round_idx"]) for row in csv_rows] == [
+        rec.round_idx for rec in result.history.records
+    ]
+
+    summary_payload = json.loads(result.summary_json_path.read_text(encoding="utf-8"))
+    assert summary_payload["scoring_metric"] == "ddg_raw"
+    assert summary_payload["best_lead"]["lead_id"] == result.best_lead.lead_id
+    assert len(summary_payload["history"]["records"]) == len(result.history.records)
+
+
+def test_optimize_interface_standalone_saturation_and_two_stage_epistasis_reuses_phase1_ensemble(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    cfg = OptimizeConfig(
+        designable_positions=("H:2", "H:3"),
+        allowed_amino_acids=("ALA", "TYR", "PHE"),
+        rounds=1,
+        beam_width=2,
+        mutations_per_round=2,
+        top_k_singles=2,
+        require_improvement=False,
+        protocol="single_frame",
+        phase2_config=Phase2Config(max_min_iter=5),
+        output_dir=tmp_path / "standalone_out",
+        gam="none",
+        device="cpu",
+    )
+
+    # First verify check_optimize reports accurate CPU preflight counts without invoking tmol.
+    def _forbid_phase1(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("check_optimize must not run Phase 1 / tmol.")
+
+    def _forbid_phase2(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("check_optimize must not run Phase 2 / tmol.")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(optimize_module, "_generate_from_prepared", _forbid_phase1)
+        mp.setattr(optimize_module, "score_phase2_ensemble", _forbid_phase2)
+        report = check_optimize(spec, cfg)
+
+    assert isinstance(report, OptimizePreflightReport)
+    assert report.designable_positions == ("H:2", "H:3")
+    # H:2 is TYR -> (ALA, PHE); H:3 is ALA -> (PHE, TYR) => 4 single candidates
+    assert report.first_round_single_candidates == 4
+    assert report.first_round_liability_filtered == 0
+    assert report.unique_shells == 2
+    assert report.rounds == 1
+    assert report.beam_width == 2
+    assert report.mutations_per_round == 2
+    assert report.recommended_max_poses_per_batch >= 1
+    assert report.to_dict()["unique_shells"] == 2
+
+    # Now run real CPU tmol scoring while spying on _generate_from_prepared.
+    phase1_calls: list[Any] = []
+    orig_generate = optimize_module._generate_from_prepared
+
+    def _spy_generate(*args: Any, **kwargs: Any) -> EnsembleResult:
+        ens = orig_generate(*args, **kwargs)
+        phase1_calls.append(ens.pose_stack)
+        return ens
+
+    phase2_pose_stacks: list[int] = []
+    orig_score = optimize_module.score_phase2_ensemble
+
+    def _spy_score(*args: Any, **kwargs: Any) -> tuple[list[DdGResult], Phase2Stats]:
+        pose_stack = kwargs.get("ensemble_pose_stack", args[1] if len(args) > 1 else None)
+        phase2_pose_stacks.append(id(pose_stack))
+        return orig_score(*args, **kwargs)
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _spy_generate)
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _spy_score)
+
+    result = optimize_interface(spec, cfg)
+
+    # Phase 1 must run exactly ONCE for Round 1; Stage-ii 2-point pair reuses Stage-i's PoseStack.
+    assert len(phase1_calls) == 1
+    assert len(phase2_pose_stacks) == 2
+    assert all(ps_id == id(phase1_calls[0]) for ps_id in phase2_pose_stacks)
+    assert result.halted_early is False
+    assert len(result.history.rounds) == 1
+    assert result.history.rounds[0].num_scored == 5
+    double_records = [
+        rec for rec in result.history.records if "," in rec.incremental_mutations
+    ]
+    assert len(double_records) == 1
+    assert result.best_lead.structure_path.is_file()
+
+
+def test_optimize_interface_reanchor_and_early_stop_on_no_improvement(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class SingleStepProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[MutationSet | str]:
+            if lead.round_idx == 0:
+                return ["H:A3Y"]
+            if lead.round_idx == 1:
+                return ["H:S1T"]
+            return []
+
+    round0_ps_ids: list[int] = []
+    reanchor_seen: list[tuple[int, MutationSet]] = []
+    orig_generate = optimize_module._generate_from_prepared
+
+    def _spy_generate(*args: Any, **kwargs: Any) -> EnsembleResult:
+        ens = orig_generate(*args, **kwargs)
+        if not round0_ps_ids:
+            round0_ps_ids.append(id(ens.pose_stack))
+        return ens
+
+    def _mock_score_reanchor(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        results: list[DdGResult] = []
+        for mut_set in mutation_sets:
+            if len(mut_set.mutations) == 2:
+                # Re-anchored double scored directly against Round-0 WT ensemble!
+                reanchor_seen.append((id(ensemble_pose_stack), mut_set))
+                results.append(_make_ddg_result(mut_set, ddg_raw=-2.35, ddg_stability_raw=0.4))
+            elif _mut_key(mut_set) == (("H", 3, "", "ALA", "TYR"),):
+                reanchor_seen.append((id(ensemble_pose_stack), mut_set))
+                results.append(_make_ddg_result(mut_set, ddg_raw=-1.25, ddg_stability_raw=0.2))
+            else:
+                results.append(_make_ddg_result(mut_set, ddg_raw=-1.10, ddg_stability_raw=0.2))
+        return results, Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0)
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _spy_generate)
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score_reanchor)
+
+    cfg_reanchor = OptimizeConfig(
+        rounds=2,
+        beam_width=1,
+        reanchor_every_n_rounds=1,
+        require_improvement=True,
+        protocol="single_frame",
+        phase2_config=Phase2Config(max_min_iter=5),
+        output_dir=tmp_path / "reanchor_out",
+        gam="none",
+        device="cpu",
+    )
+    res_reanchor = optimize_interface(
+        spec,
+        cfg_reanchor,
+        proposal_generator=SingleStepProposer(),
+    )
+
+    assert res_reanchor.halted_early is False
+    assert res_reanchor.history.rounds[0].selected_leads[0].reanchored_ddg == pytest.approx(-1.25)
+    assert res_reanchor.best_lead.round_idx == 2
+    assert res_reanchor.best_lead.reanchored_ddg == pytest.approx(-2.35)
+    # Re-anchor scoring for Round 2 double must use Round-0's WT PoseStack.
+    double_reanchors = [ps_id for ps_id, ms in reanchor_seen if len(ms.mutations) == 2]
+    assert double_reanchors == [round0_ps_ids[0]]
+
+    # Early stop test: require_improvement=True with all candidates having incremental_ddg >= 0.0.
+    def _mock_score_no_improvement(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        results = [
+            _make_ddg_result(mut_set, ddg_raw=0.0 if idx == 0 else 0.75, ddg_stability_raw=0.1)
+            for idx, mut_set in enumerate(mutation_sets)
+        ]
+        return results, Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0)
+
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score_no_improvement)
+
+    cfg_stop = OptimizeConfig(
+        rounds=3,
+        beam_width=2,
+        require_improvement=True,
+        improvement_margin=0.0,
+        protocol="single_frame",
+        phase2_config=Phase2Config(max_min_iter=5),
+        gam="none",
+        device="cpu",
+    )
+    res_stop = optimize_interface(spec, cfg_stop, proposal_generator=SingleStepProposer())
+
+    assert res_stop.halted_early is True
+    assert res_stop.halt_reason == "no_improving_candidates"
+    assert res_stop.best_lead.round_idx == 0
+    assert len(res_stop.final_beam) == 1
+    assert res_stop.final_beam[0].round_idx == 0
+    assert len(res_stop.history.rounds) == 1
+    assert res_stop.history.rounds[0].selected_leads == ()
+
+
+def test_optimize_interface_two_stage_epistasis_scores_pairs_and_filters_liabilities(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    scored_batches: list[list[MutationSet]] = []
+    pose_stack_ids: list[int] = []
+    phase1_count = 0
+    orig_generate = optimize_module._generate_from_prepared
+
+    def _spy_generate(*args: Any, **kwargs: Any) -> EnsembleResult:
+        nonlocal phase1_count
+        phase1_count += 1
+        return orig_generate(*args, **kwargs)
+
+    def _mock_score(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        scored_batches.append(list(mutation_sets))
+        pose_stack_ids.append(id(ensemble_pose_stack))
+        results: list[DdGResult] = []
+        for mut_set in mutation_sets:
+            if len(mut_set.mutations) == 1:
+                m = mut_set.mutations[0]
+                # Make H:Y2N and H:D4T the top 2 singles so combining them creates an emergent
+                # N-X-T N-glycan sequon at H:2(ASN)-H:3(ALA)-H:4(THR)!
+                # Also make H:A3F rank 3 so (H:Y2N, H:A3F) and (H:A3F, H:D4T) are valid pairs.
+                if (m.residue_id.resseq, m.mut_block) == (2, "ASN"):
+                    ddg = -2.0
+                elif (m.residue_id.resseq, m.mut_block) == (4, "THR"):
+                    ddg = -1.9
+                elif (m.residue_id.resseq, m.mut_block) == (3, "PHE"):
+                    ddg = -1.8
+                else:
+                    ddg = -0.5
+                results.append(_make_ddg_result(mut_set, ddg_raw=ddg, ddg_stability_raw=0.2))
+            else:
+                results.append(_make_ddg_result(mut_set, ddg_raw=-3.2, ddg_stability_raw=0.3))
+        return results, Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0)
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _spy_generate)
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score)
+
+    cfg = OptimizeConfig(
+        designable_positions=("H:2", "H:3", "H:4"),
+        allowed_amino_acids=("ASN", "PHE", "THR"),
+        rounds=1,
+        beam_width=2,
+        mutations_per_round=2,
+        top_k_singles=3,
+        max_combinations_per_lead=10,
+        liability_filter=LiabilityFilterConfig(
+            exclude_unpaired_cys=True,
+            exclude_n_glycan_motif=True,
+        ),
+        protocol="single_frame",
+        gam="none",
+        device="cpu",
+    )
+    result = optimize_interface(spec, cfg)
+
+    assert phase1_count == 1
+    assert len(scored_batches) == 2
+    assert pose_stack_ids[0] == pose_stack_ids[1]
+
+    stage2_keys = {_mut_key(ms) for ms in scored_batches[1]}
+    # Emergent N-glycan pair (H:2 ASN + H:4 THR with H:3 ALA) MUST be filtered out before scoring.
+    glycan_pair = (
+        ("H", 2, "", "TYR", "ASN"),
+        ("H", 4, "", "ASP", "THR"),
+    )
+    assert glycan_pair not in stage2_keys
+    assert len(stage2_keys) == 2
+    assert result.history.rounds[0].num_liability_filtered >= 1
+    assert len(result.best_lead.cumulative_mutations.mutations) == 2
+
+
+def test_optimize_interface_gam_fallback_warns_once_and_gam_model_sets_scoring_metric(
+    mini_interface_pdb: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class TwoRoundProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[MutationSet | str]:
+            return ["H:A3Y"] if lead.round_idx == 0 else ["H:S1T"]
+
+    def _mock_score(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        return (
+            [_make_ddg_result(ms, ddg_raw=-1.0, ddg_stability_raw=0.2) for ms in mutation_sets],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        )
+
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score)
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"),
+        warnings.catch_warnings(record=True) as py_warnings,
+    ):
+        warnings.simplefilter("always")
+        res_auto = optimize_interface(
+            spec,
+            OptimizeConfig(
+                rounds=2,
+                beam_width=1,
+                protocol="single_frame",
+                phase2_config=Phase2Config(max_min_iter=5),
+                gam="auto",
+                device="cpu",
+            ),
+            proposal_generator=TwoRoundProposer(),
+        )
+
+    assert res_auto.scoring_metric == "ddg_raw"
+    assert res_auto.best_lead.round_idx == 2
+    assert res_auto.round_history_parquet_path is None
+    assert res_auto.round_history_csv_path is None
+    assert res_auto.summary_json_path is None
+    gam_warnings = [
+        rec
+        for rec in caplog.records
+        if rec.name == "boundry.scoring.gam" and rec.levelno == logging.WARNING
+    ]
+    assert len(gam_warnings) == 1
+    assert [w for w in py_warnings if "boundry" in str(getattr(w, "filename", ""))] == []
+
+    # Explicit GamModel activates ddg_gam scoring_metric and emits zero warnings.
+    gam_model = GamModel(
+        schema_version="1.0",
+        protocol_id="single_frame",
+        split="ab_bind",
+        feature_set="interface_only",
+        intercept=-0.5,
+        features=(
+            SplineFeatureModel(
+                name="fa_ljatr",
+                source="interface",
+                knots=(-5.0, 5.0),
+                clamp_min=-5.0,
+                clamp_max=5.0,
+                basis_means=(0.0,),
+                coef=(2.0,),
+            ),
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"):
+        res_gam = optimize_interface(
+            spec,
+            OptimizeConfig(
+                rounds=1,
+                beam_width=1,
+                protocol="single_frame",
+                phase2_config=Phase2Config(max_min_iter=5),
+                gam=gam_model,
+                device="cpu",
+            ),
+            proposal_generator=TwoRoundProposer(),
+        )
+
+    assert res_gam.scoring_metric == "ddg_gam"
+    assert res_gam.best_lead.ddg_gam == pytest.approx(-2.5)
+    assert res_gam.best_lead.cumulative_ddg == pytest.approx(-2.5)
+    assert [rec for rec in caplog.records if rec.name == "boundry.scoring.gam"] == []
+
+
+def test_optimize_interface_lazy_pyarrow_missing_raises_runtime_error(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class OneProposer:
+        def propose(self, lead: BeamLead, round_history: RoundHistory) -> Sequence[str]:
+            return ["H:A3Y"]
+
+    monkeypatch.setattr(
+        optimize_module,
+        "score_phase2_ensemble",
+        lambda *args, **kwargs: (
+            [_make_ddg_result(ms, ddg_raw=-1.0, ddg_stability_raw=0.1) for ms in kwargs["mutation_sets"]],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        ),
+    )
+
+    real_import = builtins.__import__
+
+    def _block_pyarrow(
+        name: str,
+        globals_: Any = None,
+        locals_: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "pyarrow" or name.startswith("pyarrow."):
+            raise ImportError("Simulated missing pyarrow under --no-deps")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
+    monkeypatch.setattr(builtins, "__import__", _block_pyarrow)
+
+    with pytest.raises(RuntimeEnvironmentError) as exc_info:
+        optimize_interface(
+            spec,
+            OptimizeConfig(
+                rounds=1,
+                beam_width=1,
+                output_dir=tmp_path / "no_pyarrow_out",
+                phase2_config=Phase2Config(max_min_iter=5),
+                gam="none",
+                device="cpu",
+            ),
+            proposal_generator=OneProposer(),
+        )
+    assert "pip install pyarrow" in exc_info.value.hint
+
+
+def test_optimize_config_validation_guards() -> None:
+    with pytest.raises(ValidationError):
+        OptimizeConfig(rounds=0)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(beam_width=0)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(mutations_per_round=0)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(ucb_lambda=-0.1)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(improvement_margin=-0.5)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(reanchor_every_n_rounds=0)
+    with pytest.raises(ValidationError):
+        OptimizeConfig(designable_positions="H:2")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        OptimizeConfig(lead_materialization="invalid")  # type: ignore[arg-type]
+
+
+def test_optimize_interface_medoid_frame_materialization(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class OneProposer:
+        def propose(self, lead: BeamLead, round_history: RoundHistory) -> Sequence[str]:
+            return ["H:A3Y"]
+
+    monkeypatch.setattr(
+        optimize_module,
+        "score_phase2_ensemble",
+        lambda *args, **kwargs: (
+            [
+                _make_ddg_result(ms, ddg_raw=-1.2, ddg_stability_raw=0.2)
+                for ms in kwargs["mutation_sets"]
+            ],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        ),
+    )
+
+    out_dir = tmp_path / "medoid_out"
+    result = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=1,
+            beam_width=1,
+            lead_materialization="medoid_frame",
+            output_dir=out_dir,
+            phase2_config=Phase2Config(max_min_iter=5),
+            gam="none",
+            device="cpu",
+        ),
+        proposal_generator=OneProposer(),
+    )
+
+    assert result.best_lead.structure_path == out_dir / "round_1" / "lead_1.pdb"
+    assert result.best_lead.structure_path.is_file()
+    reloaded = prepare_complex(
+        ComplexSpec(
+            structure_path=result.best_lead.structure_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        )
+    )
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("H", 3))] == "TYR"
+
