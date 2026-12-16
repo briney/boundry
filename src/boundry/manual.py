@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from importlib.resources import files
 
-AVAILABLE_TOPICS: tuple[str, ...] = ("overview", "cli", "protocols", "benchmarks", "schemas")
+AVAILABLE_TOPICS: tuple[str, ...] = (
+    "overview",
+    "cli",
+    "protocols",
+    "workflows",
+    "benchmarks",
+    "schemas",
+)
 
 
 def load_manual(topic: str = "overview") -> str:

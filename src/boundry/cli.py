@@ -1,4 +1,4 @@
-"""Agent-first Typer CLI for boundry (manual, runtime, score, and benchmark)."""
+"""Agent-first Typer CLI for boundry (manual, runtime, score, optimize, oracle-dataset, and benchmark)."""
 
 from __future__ import annotations
 
@@ -46,6 +46,25 @@ from boundry.ensembles.base import parse_protocol_config
 from boundry.manual import AVAILABLE_TOPICS, load_manual
 from boundry.scoring.gam import load_gam_from_path, normalize_gam_split
 from boundry.scoring.phase2 import Phase2Config
+from boundry.workflows.design import (
+    STANDARD_AMINO_ACIDS_3,
+    LeadMaterializationMode,
+    LiabilityFilterConfig,
+)
+from boundry.workflows.optimize import (
+    OptimizeConfig,
+    OptimizePreflightReport,
+    OptimizeResult,
+    check_optimize,
+    optimize_interface,
+)
+from boundry.workflows.oracle import (
+    OracleConfig,
+    OracleShardPreflight,
+    OracleShardSummary,
+    check_oracle_shard,
+    run_oracle_shard,
+)
 from boundry.workflows.score import check_mutations, score_mutations
 
 app = typer.Typer(
@@ -401,6 +420,98 @@ def _format_benchmark_summary_human(report: BenchmarkSummaryReport) -> str:
     return "\n".join(lines)
 
 
+def _format_optimize_preflight_human(report: OptimizePreflightReport) -> str:
+    positions = ", ".join(report.designable_positions) if report.designable_positions else "none"
+    lines = [
+        f"structure: {report.structure_path}",
+        f"designable_positions: {positions}",
+        f"first_round_single_candidates: {report.first_round_single_candidates}",
+        f"first_round_liability_filtered: {report.first_round_liability_filtered}",
+        f"unique_shells: {report.unique_shells}",
+        f"rounds: {report.rounds}",
+        f"beam_width: {report.beam_width}",
+        f"mutations_per_round: {report.mutations_per_round}",
+        f"recommended_max_poses_per_batch: {report.recommended_max_poses_per_batch}",
+        f"warnings: {len(report.warnings)}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_optimize_result_human(result: OptimizeResult) -> str:
+    best = result.best_lead
+    cum_muts = _format_mutation_set(best.cumulative_mutations) or "WT"
+    lines = [
+        f"scoring_metric: {result.scoring_metric}",
+        f"halted_early: {result.halted_early}",
+        f"halt_reason: {result.halt_reason if result.halt_reason is not None else 'none'}",
+        f"best_lead: {best.lead_id}",
+        f"best_mutations: {cum_muts}",
+        f"best_cumulative_ddg: {best.cumulative_ddg:.4f}",
+        f"best_ranking_score: {best.ranking_score:.4f}",
+        f"best_structure_path: {best.structure_path if best.structure_path is not None else 'none'}",
+        f"final_beam_size: {len(result.final_beam)}",
+        f"rounds_completed: {len(result.history.rounds)}",
+        f"total_candidates_scored: {len(result.history.records)}",
+        (
+            "round_history_parquet_path: "
+            f"{result.round_history_parquet_path if result.round_history_parquet_path is not None else 'none'}"
+        ),
+        (
+            "summary_json_path: "
+            f"{result.summary_json_path if result.summary_json_path is not None else 'none'}"
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def _format_oracle_preflight_human(report: OracleShardPreflight) -> str:
+    lines = [
+        f"manifest_path: {report.manifest_path}",
+        f"total_complexes: {report.total_complexes}",
+        f"shard_complexes: {report.shard_complexes}",
+        f"estimated_shard_mutations: {report.estimated_shard_mutations}",
+        f"protocol_id: {report.protocol_id}",
+        f"num_frames: {report.num_frames}",
+        f"shard_index: {report.shard_index}",
+        f"num_shards: {report.num_shards}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_oracle_summary_human(summary: OracleShardSummary) -> str:
+    lines = [
+        f"output_dir: {summary.output_dir}",
+        (
+            "shard_parquet_path: "
+            f"{summary.shard_parquet_path if summary.shard_parquet_path is not None else 'none'}"
+        ),
+        f"shard_index: {summary.shard_index}",
+        f"num_shards: {summary.num_shards}",
+        f"completed_complexes: {summary.completed_complexes}",
+        f"skipped_complexes: {summary.skipped_complexes}",
+        f"failed_complexes: {summary.failed_complexes}",
+        f"total_rows_written: {summary.total_rows_written}",
+        f"part_paths: {len(summary.part_paths)}",
+    ]
+    return "\n".join(lines)
+
+
+def _validate_dir_option(path: Path | None, *, flag_name: str) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists() and not path.is_dir():
+            raise ValidationError(
+                f"{flag_name} path '{path}' exists and is not a directory.",
+                hint=f"Specify a directory path for {flag_name}.",
+            )
+    except OSError as exc:
+        raise ValidationError(
+            f"Invalid {flag_name} path '{path}': {exc}",
+            hint=f"Specify a writable directory path for {flag_name}.",
+        ) from exc
+
+
 def _split_comma_option(
     raw_items: Sequence[str],
     *,
@@ -507,7 +618,7 @@ def manual(
     topic: Annotated[
         str,
         typer.Argument(
-            help="Manual topic to display (overview, cli, protocols, benchmarks, schemas)."
+            help="Manual topic to display (overview, cli, protocols, workflows, benchmarks, schemas)."
         ),
     ] = "overview",
 ) -> None:
@@ -797,6 +908,589 @@ def score(
             json_output=json_output,
             runtime_hint=(
                 "Use '--device cpu' or verify CUDA availability, file permissions, and disk space."
+            ),
+        )
+
+
+@app.command()
+def optimize(
+    structure: Annotated[
+        Path,
+        typer.Argument(help="Path to input PDB or mmCIF structure."),
+    ],
+    paratope: Annotated[
+        str,
+        typer.Option(
+            "--paratope",
+            help="Comma-separated paratope chain IDs (e.g. 'H,L').",
+        ),
+    ],
+    antigen: Annotated[
+        str,
+        typer.Option(
+            "--antigen",
+            help="Comma-separated antigen chain IDs (e.g. 'A').",
+        ),
+    ],
+    positions: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--positions",
+            help=(
+                "Explicit designable residue IDs (e.g. 'H:100A,H:101'), comma-separated or repeated. "
+                "Auto-selects paratope contacts within --design-radius if omitted."
+            ),
+        ),
+    ] = None,
+    design_radius: Annotated[
+        float,
+        typer.Option(
+            "--design-radius",
+            help="Auto-selection heavy-atom interface cutoff in Angstroms.",
+        ),
+    ] = 6.0,
+    allowed_aas: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-aas",
+            help=(
+                "Allowed canonical amino acids (1- or 3-letter), comma-separated or repeated "
+                "(default: all 20 standard amino acids)."
+            ),
+        ),
+    ] = None,
+    rounds: Annotated[
+        int,
+        typer.Option(
+            "--rounds",
+            help="Number of iterative beam-search optimization rounds (>= 1).",
+        ),
+    ] = 3,
+    beam_width: Annotated[
+        int,
+        typer.Option(
+            "--beam-width",
+            help="Maximum top leads retained per round (>= 1).",
+        ),
+    ] = 4,
+    mutations_per_round: Annotated[
+        int,
+        typer.Option(
+            "--mutations-per-round",
+            help=(
+                "Maximum simultaneous mutations per round "
+                "(1 = single-site saturation, >= 2 enables two-stage epistasis)."
+            ),
+        ),
+    ] = 1,
+    top_k_singles: Annotated[
+        int,
+        typer.Option(
+            "--top-k-singles",
+            help="Top stability-passing single mutants combined in Stage-2 epistasis.",
+        ),
+    ] = 15,
+    max_stability_ddg: Annotated[
+        float,
+        typer.Option(
+            "--max-stability-ddg",
+            help="Maximum allowed unbound monomer stability delta (ddg_stability_raw) in REU.",
+        ),
+    ] = 2.5,
+    ucb_lambda: Annotated[
+        float,
+        typer.Option(
+            "--ucb-lambda",
+            help="Conservative uncertainty penalty multiplier on ddg_sem (>= 0.0).",
+        ),
+    ] = 0.0,
+    require_improvement: Annotated[
+        bool,
+        typer.Option(
+            "--require-improvement/--no-require-improvement",
+            help="Require incremental improvement over the parent lead (halt early otherwise).",
+        ),
+    ] = True,
+    reanchor_every: Annotated[
+        int | None,
+        typer.Option(
+            "--reanchor-every",
+            help="Optional round interval for direct cumulative ddG re-anchoring against Round-0 WT.",
+        ),
+    ] = None,
+    lead_materialization: Annotated[
+        str,
+        typer.Option(
+            "--lead-materialization",
+            help="Lead PDB materialization mode: parent_backbone_relax or medoid_frame.",
+        ),
+    ] = "parent_backbone_relax",
+    exclude_unpaired_cys: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-unpaired-cys/--allow-unpaired-cys",
+            help="Exclude mutations introducing unpaired cysteines.",
+        ),
+    ] = True,
+    exclude_n_glycan_motif: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-n-glycan-motif/--allow-n-glycan-motif",
+            help="Exclude mutations creating emergent N-X-[S/T] (X != P) glycosylation sequons.",
+        ),
+    ] = True,
+    exclude_pro_in_helix: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-pro-in-helix/--allow-pro-in-helix",
+            help="Exclude proline substitutions inside alpha-helical backbone regions.",
+        ),
+    ] = False,
+    protocol: Annotated[
+        str,
+        typer.Option(
+            "--protocol",
+            help=(
+                "Phase-1 ensemble protocol or preset "
+                "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
+                "C-pre, C-post, D-gbn2, D-tip3p)."
+            ),
+        ),
+    ] = "single_frame",
+    num_frames: Annotated[
+        int | None,
+        typer.Option(
+            "--num-frames",
+            help="Override number of Phase-1 ensemble frames.",
+        ),
+    ] = None,
+    max_min_iter: Annotated[
+        int,
+        typer.Option(
+            "--max-min-iter",
+            help="Maximum Phase-2 Cartesian L-BFGS iterations.",
+        ),
+    ] = 200,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
+        ),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--output-dir",
+            help=(
+                "Optional output directory for materialized lead PDBs, "
+                "round_history.parquet/csv, and summary.json."
+            ),
+        ),
+    ] = None,
+    gam: Annotated[
+        str,
+        typer.Option(
+            "--gam",
+            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
+        ),
+    ] = "auto",
+    gam_split: Annotated[
+        str,
+        typer.Option(
+            "--gam-split",
+            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
+        ),
+    ] = "ab_bind",
+    hetatm_policy: Annotated[
+        HetatmPolicy,
+        typer.Option(
+            "--hetatm-policy",
+            case_sensitive=False,
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+        ),
+    ] = HetatmPolicy.STRICT,
+    allow_interface_breaks: Annotated[
+        bool,
+        typer.Option(
+            "--allow-interface-breaks",
+            help="Allow polymer chain breaks within the active shell.",
+        ),
+    ] = False,
+    device: Annotated[
+        str | None,
+        typer.Option(
+            "--device",
+            help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
+        ),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option(
+            "--seed",
+            help="Random seed for Phase-1 sampling and Phase-2 scoring.",
+        ),
+    ] = 0,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Run fast CPU preflight validation without invoking tmol scoring.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit strict JSON to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Run Mode 2 iterative beam-search affinity optimization (or --check preflight)."""
+    try:
+        _validate_dir_option(cache_dir, flag_name="--cache-dir")
+        _validate_dir_option(output_dir, flag_name="--output-dir")
+        paratope_chains = _parse_chain_list(paratope, "--paratope")
+        antigen_chains = _parse_chain_list(antigen, "--antigen")
+        parsed_positions = (
+            tuple(
+                _split_comma_option(
+                    positions,
+                    flag_name="--positions",
+                    hint="Provide residue IDs such as 'H:3' or 'H:100A,L:91'.",
+                )
+            )
+            if positions is not None
+            else None
+        )
+        parsed_allowed_aas = (
+            tuple(
+                _split_comma_option(
+                    allowed_aas,
+                    flag_name="--allowed-aas",
+                    hint=(
+                        "Provide canonical 1- or 3-letter amino-acid codes "
+                        "such as 'A,W' or 'ALA,TRP'."
+                    ),
+                )
+            )
+            if allowed_aas is not None
+            else STANDARD_AMINO_ACIDS_3
+        )
+        protocol_config = parse_protocol_config(
+            protocol,
+            num_frames=num_frames,
+            seed=seed,
+        )
+        phase2_config = Phase2Config(max_min_iter=max_min_iter, seed=seed)
+        liability_filter = LiabilityFilterConfig(
+            exclude_unpaired_cys=exclude_unpaired_cys,
+            exclude_n_glycan_motif=exclude_n_glycan_motif,
+            exclude_pro_in_helix=exclude_pro_in_helix,
+        )
+        complex_spec = ComplexSpec(
+            structure_path=structure,
+            paratope_chains=paratope_chains,
+            antigen_chains=antigen_chains,
+        )
+        opt_cfg = OptimizeConfig(
+            designable_positions=parsed_positions,
+            design_radius_angstrom=design_radius,
+            allowed_amino_acids=parsed_allowed_aas,
+            rounds=rounds,
+            beam_width=beam_width,
+            mutations_per_round=mutations_per_round,
+            top_k_singles=top_k_singles,
+            max_stability_ddg=max_stability_ddg,
+            ucb_lambda=ucb_lambda,
+            require_improvement=require_improvement,
+            reanchor_every_n_rounds=reanchor_every,
+            lead_materialization=cast(LeadMaterializationMode, lead_materialization),
+            liability_filter=liability_filter,
+            protocol=protocol_config,
+            phase2_config=phase2_config,
+            cache_dir=cache_dir,
+            output_dir=output_dir,
+            gam=gam,
+            gam_split=gam_split,
+            hetatm_policy=hetatm_policy,
+            allow_interface_breaks=allow_interface_breaks,
+            device=device,
+            seed=seed,
+        )
+
+        if check:
+            _validate_score_gam_preflight(gam, gam_split)
+            report = check_optimize(complex_spec, opt_cfg)
+            if json_output:
+                _write_stdout(_dump_json(report.to_dict()))
+            else:
+                _write_stdout(_format_optimize_preflight_human(report))
+            return
+
+        result = optimize_interface(complex_spec, opt_cfg)
+        if json_output:
+            _write_stdout(_dump_json(result.to_dict()))
+        else:
+            _write_stdout(_format_optimize_result_human(result))
+    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint=(
+                "Use '--device cpu' or verify CUDA availability, file permissions, and disk space."
+            ),
+        )
+
+
+@app.command("oracle-dataset")
+def oracle_dataset(
+    manifest: Annotated[
+        Path,
+        typer.Argument(help="Path to oracle complex manifest (.json, .jsonl, or .csv)."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help=(
+                "Output directory for per-complex Parquet parts, consolidated shard Parquet, "
+                "shard summary JSON, and error logs."
+            ),
+        ),
+    ],
+    structures_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--structures-dir",
+            help="Optional base directory for resolving relative structure_path entries.",
+        ),
+    ] = None,
+    protocol: Annotated[
+        str,
+        typer.Option(
+            "--protocol",
+            help=(
+                "Phase-1 ensemble protocol or preset "
+                "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
+                "C-pre, C-post, D-gbn2, D-tip3p)."
+            ),
+        ),
+    ] = "C-pre",
+    num_frames: Annotated[
+        int | None,
+        typer.Option(
+            "--num-frames",
+            help="Override number of Phase-1 ensemble frames.",
+        ),
+    ] = None,
+    max_min_iter: Annotated[
+        int,
+        typer.Option(
+            "--max-min-iter",
+            help="Maximum Phase-2 Cartesian L-BFGS iterations.",
+        ),
+    ] = 200,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
+        ),
+    ] = None,
+    shard_index: Annotated[
+        int,
+        typer.Option(
+            "--shard-index",
+            help="Zero-based shard index in [0, num-shards).",
+        ),
+    ] = 0,
+    num_shards: Annotated[
+        int,
+        typer.Option(
+            "--num-shards",
+            help="Total number of complex-level shards (>= 1).",
+        ),
+    ] = 1,
+    allowed_aas: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-aas",
+            help=(
+                "Allowed canonical amino acids for saturation scan policies (1- or 3-letter), "
+                "comma-separated or repeated (default: all 20 standard amino acids)."
+            ),
+        ),
+    ] = None,
+    exclude_unpaired_cys: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-unpaired-cys/--allow-unpaired-cys",
+            help="Exclude saturation mutations introducing unpaired cysteines (default: allow).",
+        ),
+    ] = False,
+    exclude_n_glycan_motif: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-n-glycan-motif/--allow-n-glycan-motif",
+            help="Exclude saturation mutations creating emergent N-X-[S/T] (X != P) sequons (default: allow).",
+        ),
+    ] = False,
+    exclude_pro_in_helix: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-pro-in-helix/--allow-pro-in-helix",
+            help="Exclude proline substitutions inside alpha-helical backbone regions (default: allow).",
+        ),
+    ] = False,
+    gam: Annotated[
+        str,
+        typer.Option(
+            "--gam",
+            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
+        ),
+    ] = "auto",
+    gam_split: Annotated[
+        str,
+        typer.Option(
+            "--gam-split",
+            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
+        ),
+    ] = "ab_bind",
+    hetatm_policy: Annotated[
+        HetatmPolicy,
+        typer.Option(
+            "--hetatm-policy",
+            case_sensitive=False,
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+        ),
+    ] = HetatmPolicy.STRICT,
+    allow_interface_breaks: Annotated[
+        bool,
+        typer.Option(
+            "--allow-interface-breaks",
+            help="Allow polymer chain breaks within the active shell.",
+        ),
+    ] = False,
+    on_complex_error: Annotated[
+        str,
+        typer.Option(
+            "--on-complex-error",
+            help="Complex failure policy: record (log to errors_shard_*.jsonl) or raise.",
+        ),
+    ] = "record",
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume/--no-resume",
+            help="Skip valid matching per-complex Parquet part files already present in --output-dir/parts/.",
+        ),
+    ] = True,
+    device: Annotated[
+        str | None,
+        typer.Option(
+            "--device",
+            help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
+        ),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option(
+            "--seed",
+            help="Random seed for Phase-1 sampling and Phase-2 scoring.",
+        ),
+    ] = 0,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Run fast CPU shard preflight without invoking tmol scoring.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit strict JSON to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Stream one complex-sharded Mode 3 Parquet/Arrow oracle dataset (or --check preflight)."""
+    try:
+        _validate_dir_option(output_dir, flag_name="--output-dir")
+        _validate_dir_option(cache_dir, flag_name="--cache-dir")
+        _validate_dir_option(structures_dir, flag_name="--structures-dir")
+        parsed_allowed_aas = (
+            tuple(
+                _split_comma_option(
+                    allowed_aas,
+                    flag_name="--allowed-aas",
+                    hint=(
+                        "Provide canonical 1- or 3-letter amino-acid codes "
+                        "such as 'A,W' or 'ALA,TRP'."
+                    ),
+                )
+            )
+            if allowed_aas is not None
+            else STANDARD_AMINO_ACIDS_3
+        )
+        liability_filter = (
+            LiabilityFilterConfig(
+                exclude_unpaired_cys=exclude_unpaired_cys,
+                exclude_n_glycan_motif=exclude_n_glycan_motif,
+                exclude_pro_in_helix=exclude_pro_in_helix,
+            )
+            if (exclude_unpaired_cys or exclude_n_glycan_motif or exclude_pro_in_helix)
+            else None
+        )
+        protocol_config = parse_protocol_config(
+            protocol,
+            num_frames=num_frames,
+            seed=seed,
+        )
+        phase2_config = Phase2Config(max_min_iter=max_min_iter, seed=seed)
+        oracle_cfg = OracleConfig(
+            manifest_path=manifest,
+            output_dir=output_dir,
+            structures_dir=structures_dir,
+            protocol=protocol_config,
+            phase2_config=phase2_config,
+            cache_dir=cache_dir,
+            shard_index=shard_index,
+            num_shards=num_shards,
+            allowed_amino_acids=parsed_allowed_aas,
+            liability_filter=liability_filter,
+            gam=gam,
+            gam_split=gam_split,
+            hetatm_policy=hetatm_policy,
+            allow_interface_breaks=allow_interface_breaks,
+            on_complex_error=cast(Literal["record", "raise"], on_complex_error),
+            resume=resume,
+            device=device,
+            seed=seed,
+        )
+
+        if check:
+            _validate_score_gam_preflight(gam, gam_split)
+            preflight = check_oracle_shard(oracle_cfg)
+            if json_output:
+                _write_stdout(_dump_json(preflight.to_dict()))
+            else:
+                _write_stdout(_format_oracle_preflight_human(preflight))
+            return
+
+        summary = run_oracle_shard(oracle_cfg)
+        if json_output:
+            _write_stdout(_dump_json(summary.to_dict()))
+        else:
+            _write_stdout(_format_oracle_summary_human(summary))
+    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint=(
+                "Verify --device (or use '--device cpu') and permissions for "
+                "--output-dir / --cache-dir."
             ),
         )
 
