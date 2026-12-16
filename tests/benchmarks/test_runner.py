@@ -1,0 +1,762 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import boundry.benchmarks.runner as runner_mod
+from boundry.benchmarks.metrics import ProtocolLeaderboardRow
+from boundry.benchmarks.runner import (
+    BenchmarkRunConfig,
+    BenchmarkShardPreflight,
+    BenchmarkShardSummary,
+    BenchmarkSummaryReport,
+    check_benchmark_shard,
+    run_benchmark_shard,
+    summarize_benchmark_runs,
+)
+from boundry.core.errors import ValidationError
+from boundry.core.prep import prepare_complex
+from boundry.core.types import ComplexSpec, HetatmPolicy
+from boundry.ensembles.base import TmolBackrubConfig
+from boundry.scoring.gam import GamFitConfig, GamModel, load_gam_artifact
+from boundry.scoring.shell import group_mutations_by_shell
+from boundry.workflows.score import _extract_heavy_coords_and_blocks
+
+
+def _write_skempi_csv(csv_path: Path, rows: list[list[str]]) -> None:
+    header = [
+        "#Pdb",
+        "Mutation(s)_PDB",
+        "Hold_out_type",
+        "Hold_out_proteins",
+        "Affinity_mut (M)",
+        "Affinity_wt (M)",
+        "Temperature",
+        "Protein 1",
+        "Protein 2",
+    ]
+    lines = [";".join(header), *[";".join(row) for row in rows]]
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_complex_level_sharding_partitions_all_complexes_without_splitting_any_complex(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    pdb_text = mini_interface_pdb.read_text(encoding="utf-8")
+
+    complexes = [
+        ("1AAA", "H", "A", ["AH3W", "YH2F", "VH7A"]),
+        ("1BBB", "H", "A", ["AH3G", "DH4A"]),
+        ("1CCC", "H", "A", ["AH3Y", "LH5A", "KH6A"]),
+        ("1DDD", "H", "A", ["SH1A", "AH3L"]),
+    ]
+    csv_rows: list[list[str]] = []
+    for pdb_id, p_chain, a_chain, muts in complexes:
+        (pdbs_dir / f"{pdb_id}.pdb").write_text(pdb_text, encoding="utf-8")
+        for idx, mut in enumerate(muts):
+            kd_mut = f"{(idx + 2):.1f}e-8"
+            csv_rows.append(
+                [
+                    f"{pdb_id}_{p_chain}_{a_chain}",
+                    mut,
+                    "AB/AG",
+                    "",
+                    kd_mut,
+                    "1.0e-9",
+                    "298",
+                    "Antibody Fab",
+                    "Target Antigen",
+                ]
+            )
+    _write_skempi_csv(data_dir / "skempi_v2.csv", csv_rows)
+
+    cfg0 = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=tmp_path / "out",
+        split="ab_ag",
+        protocols=("C-pre",),
+        num_frames_list=(1,),
+        shard_index=0,
+        num_shards=2,
+    )
+    cfg1 = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=tmp_path / "out",
+        split="ab_ag",
+        protocols=("C-pre",),
+        num_frames_list=(1,),
+        shard_index=1,
+        num_shards=2,
+    )
+
+    pre0 = check_benchmark_shard(cfg0)
+    pre1 = check_benchmark_shard(cfg1)
+    assert isinstance(pre0, BenchmarkShardPreflight)
+    assert pre0.total_complexes == 4
+    assert pre1.total_complexes == 4
+    assert pre0.shard_complexes == 2
+    assert pre1.shard_complexes == 2
+    assert pre0.shard_mutations + pre1.shard_mutations == 10
+    assert pre0.protocols == ("C-pre",)
+    assert pre0.num_frames_list == (1,)
+
+    # Sorted complexes: 1AAA (3), 1BBB (2), 1CCC (3), 1DDD (2)
+    # Even shard 0 -> 1AAA + 1CCC (6 muts); odd shard 1 -> 1BBB + 1DDD (4 muts).
+    assert pre0.shard_mutations == 6
+    assert pre1.shard_mutations == 4
+
+    # Check 4-way sharding keeps every complex's mutations intact on a single shard.
+    single_counts = sorted(
+        check_benchmark_shard(
+            BenchmarkRunConfig(
+                data_dir=data_dir,
+                output_dir=tmp_path / "out",
+                split="ab_ag",
+                shard_index=s_idx,
+                num_shards=4,
+            )
+        ).shard_mutations
+        for s_idx in range(4)
+    )
+    assert single_counts == [2, 2, 3, 3]
+
+    # Invalid shard bounds must raise ValidationError.
+    with pytest.raises(ValidationError):
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=tmp_path / "out",
+            shard_index=2,
+            num_shards=2,
+        )
+    with pytest.raises(ValidationError):
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=tmp_path / "out",
+            shard_index=-1,
+            num_shards=2,
+        )
+    with pytest.raises(ValidationError):
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=tmp_path / "out",
+            shard_index=0,
+            num_shards=0,
+        )
+
+
+def test_run_benchmark_shard_atomic_checkpoint_resume_ignores_tmp_and_records_errors(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1MNI.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (pdbs_dir / "9BAD.pdb").write_text("NOT A VALID PDB FILE\n", encoding="utf-8")
+
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            [
+                "1MNI_H_A",
+                "AH3W",
+                "AB/AG",
+                "",
+                "5.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+            [
+                "1MNI_H_A",
+                "AH3G",
+                "AB/AG",
+                "",
+                "2.0e-9",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+            [
+                "9BAD_H_A",
+                "AH3W",
+                "AB/AG",
+                "",
+                "1.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+        ],
+    )
+
+    out_dir = tmp_path / "run_out"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    # Seed stale/preempted .tmp files that must be ignored on resume and summary.
+    leftover_tmp = ckpt_dir / "single_frame__n1__1MNI_H_A.json.tmp"
+    leftover_tmp.write_text("{corrupt partial tmp", encoding="utf-8")
+
+    cfg = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=out_dir,
+        split="ab_ag",
+        protocols=("single_frame", "C-pre"),
+        num_frames_list=(1,),
+        cache_dir=tmp_path / "ensemble_cache",
+        shard_index=0,
+        num_shards=1,
+        hetatm_policy=HetatmPolicy.WARN_AND_STRIP,
+        on_complex_error="record",
+        resume=True,
+        max_min_iter=5,
+        seed=0,
+        device="cpu",
+    )
+
+    summary1 = run_benchmark_shard(cfg)
+    assert isinstance(summary1, BenchmarkShardSummary)
+    assert summary1.completed_checkpoints == 2
+    assert summary1.skipped_checkpoints == 0
+    assert summary1.failed_complexes == 1
+    assert len(summary1.checkpoint_paths) == 2
+    assert leftover_tmp.exists()
+
+    for ckpt_path in summary1.checkpoint_paths:
+        assert ckpt_path.is_file()
+        assert ckpt_path.suffix == ".json"
+        payload = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        assert payload["split"] == "ab_ag"
+        assert payload["num_frames"] == 1
+        assert payload["complex_key"] == "1MNI_H_A"
+        assert payload["phase1_seconds"] >= 0.0
+        assert payload["phase2_seconds"] >= 0.0
+        records = payload["records"]
+        assert len(records) == 2
+        for rec in records:
+            assert np.isfinite(rec["ddg_raw"])
+            assert np.isfinite(rec["ddg_stability_raw"])
+            assert isinstance(rec["per_term_interface_deltas"], dict)
+            assert isinstance(rec["per_term_stability_deltas"], dict)
+
+    errors_path = out_dir / "errors_shard_0.jsonl"
+    assert errors_path.is_file()
+    error_lines = [json.loads(line) for line in errors_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(error_lines) == 1
+    assert error_lines[0]["complex_key"] == "9BAD_H_A"
+
+    # Second call with resume=True must skip both completed checkpoints.
+    summary2 = run_benchmark_shard(cfg)
+    assert summary2.skipped_checkpoints == 2
+    assert summary2.completed_checkpoints == 0
+    assert summary2.failed_complexes == 1
+
+    # Verify on_complex_error="raise" aborts when encountering the corrupt complex.
+    raise_cfg = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=out_dir,
+        split="ab_ag",
+        protocols=("single_frame",),
+        num_frames_list=(1,),
+        on_complex_error="raise",
+        resume=True,
+        max_min_iter=5,
+        device="cpu",
+    )
+    with pytest.raises(ValidationError):
+        run_benchmark_shard(raise_cfg)
+
+
+def test_per_site_shell_mode_passes_8a_shell_as_active_region_to_protocol_b(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    pdb_file = pdbs_dir / "1MNI.pdb"
+    pdb_file.write_text(mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # SH1A (N-term) and VH7A (far end of chain H) occupy distinct 8.0 A shells.
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            [
+                "1MNI_H_A",
+                "SH1A",
+                "AB/AG",
+                "",
+                "2.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+            [
+                "1MNI_H_A",
+                "VH7A",
+                "AB/AG",
+                "",
+                "5.0e-9",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+        ],
+    )
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_file, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.WARN_AND_STRIP,
+    )
+    heavy_coords, heavy_block_idx = _extract_heavy_coords_and_blocks(prepared)
+    from boundry.benchmarks.skempi import load_benchmark_entries
+
+    entries = load_benchmark_entries(data_dir, split="ab_ag")
+    expected_groups = group_mutations_by_shell(
+        mutation_sets=[e.mutation_set for e in entries],
+        numbering_map=prepared.numbering_map,
+        heavy_coords=heavy_coords,
+        heavy_block_idx=heavy_block_idx,
+        radius_angstrom=8.0,
+    )
+    assert len(expected_groups) == 2
+    expected_shells = [g.shell_indices for g in expected_groups]
+
+    captured_active_regions: list[frozenset[int] | None] = []
+    real_generate = runner_mod._generate_from_prepared
+
+    def spy_generate(
+        prep_arg: Any,
+        proto_cfg: Any,
+        device: Any,
+        *,
+        active_region: frozenset[int] | None = None,
+        cache: Any = None,
+    ) -> Any:
+        captured_active_regions.append(active_region)
+        return real_generate(
+            prep_arg,
+            proto_cfg,
+            device,
+            active_region=active_region,
+            cache=cache,
+        )
+
+    monkeypatch.setattr(runner_mod, "_generate_from_prepared", spy_generate)
+
+    out_dir = tmp_path / "per_site_out"
+    backrub_cfg = TmolBackrubConfig(num_frames=1, num_steps=4, settle_max_iter=5, seed=0)
+    summary = run_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            split="ab_ag",
+            protocols=(backrub_cfg,),
+            num_frames_list=(1,),
+            per_site_shell=True,
+            max_min_iter=5,
+            device="cpu",
+        )
+    )
+
+    assert summary.completed_checkpoints == 1
+    assert summary.failed_complexes == 0
+    assert len(captured_active_regions) == 2
+    assert all(isinstance(reg, frozenset) for reg in captured_active_regions)
+    assert captured_active_regions == expected_shells
+
+    ckpt_path = summary.checkpoint_paths[0]
+    assert "per_site_shell" in ckpt_path.name
+    assert "+" not in ckpt_path.name
+    payload = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    assert payload["protocol_label"] == "tmol_backrub+per_site_shell"
+    assert payload["per_site_shell"] is True
+    assert len(payload["records"]) == 2
+
+
+def _write_synthetic_checkpoint(
+    ckpt_dir: Path,
+    *,
+    split: str,
+    protocol_label: str,
+    protocol_id: str,
+    num_frames: int,
+    complex_key: str,
+    cluster_id: str,
+    phase1_seconds: float,
+    phase2_seconds: float,
+    n_mutations: int,
+    seed: int,
+    noise_scale: float,
+) -> Path:
+    rng = np.random.default_rng(seed)
+    pdb_id, para_str, anti_str = complex_key.split("_")
+    records: list[dict[str, Any]] = []
+    for idx in range(n_mutations):
+        fa_ljatr = float(rng.uniform(-3.0, 3.0))
+        fa_ljrep = float(rng.uniform(-2.0, 2.0))
+        fa_elec = float(rng.uniform(-1.5, 1.5))
+        stab_atr = float(rng.uniform(-1.0, 1.0))
+        ddg_exp = float(0.8 * fa_ljatr + 0.4 * np.tanh(fa_ljrep) - 0.5 * fa_elec - 1.0 + rng.normal(0.0, 0.05))
+        ddg_raw = float(ddg_exp + rng.normal(0.0, noise_scale) + 0.5)
+        ddg_stab = float(stab_atr)
+        records.append(
+            {
+                "entry_id": f"skempi_v2:{pdb_id}:{para_str}_{anti_str}:H:{idx + 1}:ALA->TRP",
+                "pdb_id": pdb_id,
+                "paratope_chains": list(para_str),
+                "antigen_chains": list(anti_str),
+                "cluster_id": cluster_id,
+                "ddg_exp": ddg_exp,
+                "is_censored": False,
+                "is_single_point": idx % 2 == 0,
+                "is_multi_point": idx % 2 == 1,
+                "is_small_to_large": idx % 3 == 0,
+                "is_affinity_improving": ddg_exp <= -1.0,
+                "ddg_raw": ddg_raw,
+                "ddg_stability_raw": ddg_stab,
+                "ddg_std": 0.1,
+                "ddg_sem": 0.05,
+                "ddg_median": ddg_raw,
+                "per_term_interface_deltas": {
+                    "fa_ljatr": fa_ljatr,
+                    "fa_ljrep": fa_ljrep,
+                    "fa_elec": fa_elec,
+                },
+                "per_term_stability_deltas": {
+                    "fa_ljatr": stab_atr,
+                },
+            }
+        )
+
+    payload = {
+        "schema_version": "1.0",
+        "split": split,
+        "protocol_label": protocol_label,
+        "protocol_id": protocol_id,
+        "num_frames": num_frames,
+        "complex_key": complex_key,
+        "phase1_seconds": phase1_seconds,
+        "phase2_seconds": phase2_seconds,
+        "cache_hit": False,
+        "per_site_shell": False,
+        "records": records,
+    }
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    path = ckpt_dir / f"{protocol_label}__n{num_frames}__{complex_key}.json"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def test_summarize_benchmark_runs_produces_raw_and_nested_cv_gam_leaderboards_and_exports_artifacts(
+    tmp_path: Path,
+) -> None:
+    skempi_runs = tmp_path / "skempi_runs"
+    ckpt_dir = skempi_runs / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "ignored_partial.json.tmp").write_text("{broken", encoding="utf-8")
+
+    # 6 distinct clusters, 5 mutations each, across 2 protocols (C-pre fast & slightly noisier; D-gbn2 slower & cleaner).
+    for c_idx in range(6):
+        pdb_id = f"1C{c_idx:02d}"
+        ckey = f"{pdb_id}_H_A"
+        cid = f"cluster_{c_idx}"
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="skempi_all",
+            protocol_label="C-pre",
+            protocol_id="C-pre",
+            num_frames=35,
+            complex_key=ckey,
+            cluster_id=cid,
+            phase1_seconds=5.0,
+            phase2_seconds=0.5,
+            n_mutations=5,
+            seed=100 + c_idx,
+            noise_scale=0.6,
+        )
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="skempi_all",
+            protocol_label="D-gbn2",
+            protocol_id="D-gbn2",
+            num_frames=35,
+            complex_key=ckey,
+            cluster_id=cid,
+            phase1_seconds=40.0,
+            phase2_seconds=1.5,
+            n_mutations=5,
+            seed=200 + c_idx,
+            noise_scale=0.08,
+        )
+
+    gam_cfg = GamFitConfig(
+        n_knots=4,
+        ridge_grid=(1e-2, 1e-1),
+        shrink_grid=(0.1, 1.0),
+        outer_folds=3,
+        inner_folds=2,
+        seed=0,
+    )
+    parent_gam_dir = tmp_path / "exported_parent_gam"
+    parent_summary_dir = tmp_path / "parent_summary"
+    report = summarize_benchmark_runs(
+        skempi_runs,
+        parent_summary_dir,
+        fit_gam_models=True,
+        export_gam_dir=parent_gam_dir,
+        gam_config=gam_cfg,
+        min_complex_mutations=3,
+    )
+
+    assert isinstance(report, BenchmarkSummaryReport)
+    assert len(report.rows) == 6
+    assert all(isinstance(row, ProtocolLeaderboardRow) for row in report.rows)
+    heads_by_proto = {
+        (row.protocol_label, row.scoring_head) for row in report.rows
+    }
+    assert heads_by_proto == {
+        ("C-pre", "raw"),
+        ("C-pre", "gam_interface"),
+        ("C-pre", "gam_interface_stability"),
+        ("D-gbn2", "raw"),
+        ("D-gbn2", "gam_interface"),
+        ("D-gbn2", "gam_interface_stability"),
+    }
+
+    assert report.pareto_rows
+    assert any(row.on_pareto_frontier for row in report.rows)
+    assert sum(1 for row in report.rows if row.on_pareto_frontier) == len(report.pareto_rows)
+
+    for path in (
+        report.leaderboard_md_path,
+        report.leaderboard_csv_path,
+        report.predictions_csv_path,
+        report.summary_json_path,
+    ):
+        assert path.is_file()
+
+    md_text = report.leaderboard_md_path.read_text(encoding="utf-8")
+    assert "C-pre" in md_text
+    assert "D-gbn2" in md_text
+    assert "gam_interface" in md_text
+    assert "gam_interface_stability" in md_text
+    assert "\x1b[" not in md_text
+
+    with report.leaderboard_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        lb_rows = list(csv.DictReader(handle))
+    assert len(lb_rows) == 6
+    assert {r["scoring_head"] for r in lb_rows} == {
+        "raw",
+        "gam_interface",
+        "gam_interface_stability",
+    }
+
+    with report.predictions_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        pred_rows = list(csv.DictReader(handle))
+    assert len(pred_rows) == 60  # 2 protocols * 6 complexes * 5 mutations
+
+    summary_payload = json.loads(report.summary_json_path.read_text(encoding="utf-8"))
+    assert len(summary_payload["leaderboard"]) == 6
+    assert len(summary_payload["pareto_frontier"]) == len(report.pareto_rows)
+
+    assert len(report.exported_gam_paths) == 2
+    for proto_id in ("C-pre", "D-gbn2"):
+        expected_gam_file = parent_gam_dir / proto_id / "skempi_all.json"
+        assert expected_gam_file.is_file()
+        loaded = load_gam_artifact(proto_id, "skempi_all", gam_dir=parent_gam_dir)
+        assert isinstance(loaded, GamModel)
+        assert loaded.protocol_id == proto_id
+        assert loaded.feature_set == "interface_only"
+
+    # Second call on ab_ag split using parent_gam_dir for hierarchical L2 shrinkage,
+    # verifying normalized export path ("ab_ag" -> "ab_bind.json").
+    ab_runs = tmp_path / "ab_runs"
+    ab_ckpt_dir = ab_runs / "checkpoints"
+    for c_idx in range(4):
+        pdb_id = f"2A{c_idx:02d}"
+        ckey = f"{pdb_id}_HL_A"
+        cid = f"ab_cluster_{c_idx}"
+        _write_synthetic_checkpoint(
+            ab_ckpt_dir,
+            split="ab_ag",
+            protocol_label="C-pre",
+            protocol_id="C-pre",
+            num_frames=35,
+            complex_key=ckey,
+            cluster_id=cid,
+            phase1_seconds=6.0,
+            phase2_seconds=0.5,
+            n_mutations=4,
+            seed=300 + c_idx,
+            noise_scale=0.3,
+        )
+
+    ab_gam_dir = tmp_path / "exported_ab_gam"
+    ab_report = summarize_benchmark_runs(
+        ab_runs,
+        tmp_path / "ab_summary",
+        fit_gam_models=True,
+        export_gam_dir=ab_gam_dir,
+        parent_gam_dir=parent_gam_dir,
+        gam_config=gam_cfg,
+        min_complex_mutations=3,
+    )
+    assert len(ab_report.rows) == 3
+    ab_exported = ab_gam_dir / "C-pre" / "ab_bind.json"
+    assert ab_exported.is_file()
+    reloaded_ab = load_gam_artifact("C-pre", "ab_ag", gam_dir=ab_gam_dir)
+    assert reloaded_ab is not None
+    assert reloaded_ab.split == "ab_bind"
+    assert reloaded_ab.training_metadata["parent_split"] == "skempi_all"
+    assert reloaded_ab.training_metadata["shrink_alpha"] is not None
+
+
+def test_benchmarks_reexports_and_runner_edge_cases(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    import boundry.benchmarks as bench_pkg
+
+    for name in (
+        "BenchmarkRunConfig",
+        "BenchmarkShardPreflight",
+        "BenchmarkShardSummary",
+        "BenchmarkSummaryReport",
+        "check_benchmark_shard",
+        "run_benchmark_shard",
+        "summarize_benchmark_runs",
+        "evaluate_stratified_predictions",
+        "compute_pareto_frontier",
+        "load_benchmark_entries",
+    ):
+        assert hasattr(bench_pkg, name), f"Missing boundry.benchmarks.{name}"
+
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1MNI.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [["1MNI_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Antigen"]],
+    )
+
+    preflight = check_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=tmp_path / "out",
+            protocols=("B-35k", "C-pre"),
+            num_frames_list=(5,),
+            per_site_shell=True,
+        )
+    )
+    assert preflight.protocols == ("B-35k+per_site_shell", "C-pre")
+
+    # Single-cluster censored + uncensored checkpoints placed directly in runs_dir
+    direct_runs = tmp_path / "direct_runs"
+    direct_runs.mkdir()
+    _write_synthetic_checkpoint(
+        direct_runs,
+        split="ab_ag",
+        protocol_label="C-pre",
+        protocol_id="C-pre",
+        num_frames=5,
+        complex_key="1MNI_H_A",
+        cluster_id="single_cluster",
+        phase1_seconds=1.0,
+        phase2_seconds=0.2,
+        n_mutations=4,
+        seed=42,
+        noise_scale=0.1,
+    )
+
+    no_gam_report = summarize_benchmark_runs(
+        direct_runs,
+        tmp_path / "no_gam_out",
+        fit_gam_models=False,
+        export_gam_dir=tmp_path / "unused_gam_export",
+    )
+    assert len(no_gam_report.rows) == 1
+    assert no_gam_report.rows[0].scoring_head == "raw"
+    assert no_gam_report.exported_gam_paths == ()
+
+    # < 2 clusters skips GAM cleanly even when fit_gam_models=True
+    one_cluster_report = summarize_benchmark_runs(
+        direct_runs,
+        tmp_path / "one_cluster_out",
+        fit_gam_models=True,
+    )
+    assert len(one_cluster_report.rows) == 1
+    assert one_cluster_report.rows[0].scoring_head == "raw"
+
+    # Multi-cluster with censored row: censored row excluded from CV fold, stays in predictions.csv
+    cens_runs = tmp_path / "cens_runs"
+    for c_idx in range(3):
+        p = _write_synthetic_checkpoint(
+            cens_runs / "checkpoints",
+            split="ab_ag",
+            protocol_label="C-pre",
+            protocol_id="C-pre",
+            num_frames=5,
+            complex_key=f"1X{c_idx:02d}_H_A",
+            cluster_id=f"c_{c_idx}",
+            phase1_seconds=1.0,
+            phase2_seconds=0.2,
+            n_mutations=4,
+            seed=70 + c_idx,
+            noise_scale=0.1,
+        )
+        if c_idx == 0:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+            payload["records"][0]["is_censored"] = True
+            payload["records"][0]["censor_direction"] = "gt"
+            payload["records"][0]["ddg_exp"] = 3.0
+            p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    cens_report = summarize_benchmark_runs(
+        cens_runs,
+        tmp_path / "cens_out",
+        fit_gam_models=True,
+        gam_config=GamFitConfig(n_knots=3, outer_folds=2, inner_folds=2),
+        min_complex_mutations=3,
+    )
+    assert len(cens_report.rows) == 3
+    with cens_report.predictions_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        pred_rows = list(csv.DictReader(handle))
+    cens_pred_rows = [r for r in pred_rows if r["is_censored"] == "True"]
+    assert len(cens_pred_rows) == 1
+    assert cens_pred_rows[0]["gam_outer_fold"] == ""
+    assert cens_pred_rows[0]["ddg_gam_interface"] != ""
+
+    # Error validation guards
+    with pytest.raises(ValidationError):
+        summarize_benchmark_runs(tmp_path / "missing_runs", tmp_path / "out")
+    with pytest.raises(ValidationError):
+        summarize_benchmark_runs(
+            cens_runs,
+            tmp_path / "out_bad_parent",
+            parent_gam_dir=tmp_path / "missing_parent",
+        )
+    file_target = tmp_path / "not_a_dir.txt"
+    file_target.write_text("x", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        summarize_benchmark_runs(cens_runs, file_target)
