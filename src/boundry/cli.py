@@ -25,6 +25,7 @@ from boundry.core.types import (
     PreflightReport,
     parse_mutation_set,
 )
+from boundry.ensembles.base import parse_protocol_config
 from boundry.manual import AVAILABLE_TOPICS, load_manual
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.score import check_mutations, score_mutations
@@ -270,6 +271,7 @@ def _format_runtime_human(info: RuntimeInfo) -> str:
         f"has_cuda: {info.has_cuda}",
         f"has_tmol: {info.has_tmol}",
         f"has_openmm: {info.has_openmm}",
+        f"has_tmol_cuda: {info.has_tmol_cuda}",
     ]
     return "\n".join(lines)
 
@@ -341,7 +343,7 @@ def _write_output_file(
 def manual(
     topic: Annotated[
         str,
-        typer.Argument(help="Manual topic to display (overview, cli, schemas)."),
+        typer.Argument(help="Manual topic to display (overview, cli, protocols, schemas)."),
     ] = "overview",
 ) -> None:
     """Print packaged plain-Markdown documentation to stdout."""
@@ -427,6 +429,38 @@ def score(
             help="Inline mutation spec(s) or path to a newline-delimited mutation file.",
         ),
     ],
+    protocol: Annotated[
+        str,
+        typer.Option(
+            "--protocol",
+            help=(
+                "Phase-1 ensemble protocol or preset "
+                "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
+                "C-pre, C-post, D-gbn2, D-tip3p)."
+            ),
+        ),
+    ] = "single_frame",
+    num_frames: Annotated[
+        int | None,
+        typer.Option(
+            "--num-frames",
+            help="Override number of Phase-1 ensemble frames.",
+        ),
+    ] = None,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
+        ),
+    ] = None,
+    seed: Annotated[
+        int | None,
+        typer.Option(
+            "--seed",
+            help="Override random seed for Phase-1 sampling and Phase-2 scoring.",
+        ),
+    ] = None,
     hetatm_policy: Annotated[
         HetatmPolicy,
         typer.Option(
@@ -499,6 +533,24 @@ def score(
                     hint="Specify an output path ending in '.json' or '.csv'.",
                 )
 
+        if cache_dir is not None:
+            try:
+                if cache_dir.exists() and not cache_dir.is_dir():
+                    raise ValidationError(
+                        f"Cache path '{cache_dir}' exists and is not a directory.",
+                        hint="Specify a directory path for --cache-dir.",
+                    )
+            except OSError as exc:
+                raise ValidationError(
+                    f"Invalid --cache-dir path '{cache_dir}': {exc}",
+                    hint="Specify a writable directory path for --cache-dir.",
+                ) from exc
+
+        protocol_config = parse_protocol_config(
+            protocol,
+            num_frames=num_frames,
+            seed=seed,
+        )
         paratope_chains = _parse_chain_list(paratope, "--paratope")
         antigen_chains = _parse_chain_list(antigen, "--antigen")
         mutation_sets = _parse_mutations_inputs(mutations)
@@ -512,6 +564,7 @@ def score(
             report = check_mutations(
                 complex_spec,
                 mutation_sets,
+                protocol=protocol_config,
                 hetatm_policy=hetatm_policy,
                 allow_interface_breaks=allow_interface_breaks,
                 device=device,
@@ -529,14 +582,17 @@ def score(
                 _write_stdout(_format_preflight_human(report))
             return
 
-        config = (
-            Phase2Config()
-            if max_poses_per_batch is None
-            else Phase2Config(max_poses_per_batch=max_poses_per_batch)
-        )
+        p2_kwargs: dict[str, Any] = {}
+        if max_poses_per_batch is not None:
+            p2_kwargs["max_poses_per_batch"] = max_poses_per_batch
+        if seed is not None:
+            p2_kwargs["seed"] = seed
+        config = Phase2Config(**p2_kwargs)
         results = score_mutations(
             complex_spec,
             mutation_sets,
+            protocol=protocol_config,
+            cache_dir=cache_dir,
             phase2_config=config,
             hetatm_policy=hetatm_policy,
             allow_interface_breaks=allow_interface_breaks,

@@ -1,16 +1,17 @@
 # Boundry Manual
 
-Boundry (`v0.0.1`, Milestone 1) is a GPU-accelerated conformational-ensemble ddG engine for antibody-antigen interfaces built on `tmol`.
+Boundry (`v0.0.1`, Milestone 2) is a GPU-accelerated conformational-ensemble ddG engine for antibody-antigen interfaces built on `tmol` and optional OpenMM.
 
-## Capabilities (M1)
+## Capabilities (M1 + M2)
 
 - **Structure preparation & validation**: Reads `.pdb`, `.cif`, `.mmcif`, `.pdbx`, and `.bcif` complexes, maps residue numbering losslessly (negative residue numbers and insertion codes), crops to partner chains (`--paratope` and `--antigen`), strips crystallographic waters, maps `MSE` to `MET`, and detects disulfide and glycosidic covalent links.
 - **HETATM policy (`HetatmPolicy`)**:
   - `strict` (default): Fails with `INTERFACE_HETATM` (exit `3`) if any non-water `HETATM` lies within `5.0 A` of the opposing partner; strips distal `HETATM` blocks with a warning on `stderr`.
   - `warn_and_strip`: Strips all non-water `HETATM` blocks and logs warnings to `stderr`.
   - `preserve`: Retains interface non-polymer `HETATM` blocks and parameterizes them via `tmol` ligand preparation.
-- **Fast CPU preflight (`--check`)**: Validates the structure, partner chains, mutation syntax, wild-type residue identity, and interface chain-break rules; counts unique `8.0 A` heavy-atom neighborhood shells; and recommends VRAM-bounded `PoseStack` batch sizes without invoking `tmol` scoring kernels.
-- **Phase-2 ensemble ddG scoring**: Runs an initial C-alpha-restrained `beta2016` settle minimization, packs WT + mutant rotamers deterministically per shell, runs shell-masked Cartesian L-BFGS minimization with SE(3)-invariant C-alpha pair restraints, and computes both interface binding ddG (`ddg_raw`) and unbound monomer stability delta (`ddg_stability_raw`) with per-term decompositions.
+- **Fast CPU preflight (`--check`)**: Validates the structure, protocol preset, partner chains, mutation syntax, wild-type residue identity, and interface chain-break rules; counts unique `8.0 A` heavy-atom neighborhood shells; and recommends VRAM-bounded `PoseStack` batch sizes without invoking `tmol` scoring kernels.
+- **Phase-1 conformational ensemble protocols (`--protocol`, `generate_ensemble`)**: Supports `single_frame`, Protocol A (`openmm_md` / `A-gbn2` / `A-tip3p`), Protocol B (`tmol_backrub` / `B-35k` / `B-short` / `B-mala`), Protocol C (`tmol_fastrelax` / `C-pre` / `C-post`), and Protocol D (`openmm_md_fastrelax` / `D-gbn2` / `D-tip3p`), with atomic on-disk caching via `EnsembleCache` (`--cache-dir`).
+- **Phase-2 ensemble ddG scoring**: Runs an initial C-alpha-restrained `beta2016` settle minimization (or consumes a Phase-1 ensemble), packs WT + mutant rotamers deterministically per shell, runs shell-masked Cartesian L-BFGS minimization with SE(3)-invariant C-alpha pair restraints (and optional `fa_ljrep` ramping / perturbations), and computes both interface binding ddG (`ddg_raw`) and unbound monomer stability delta (`ddg_stability_raw`) with per-term decompositions.
 
 ## Manual Topics
 
@@ -18,6 +19,7 @@ Run `boundry manual <topic>` for focused reference pages:
 
 - `overview` (default): Architecture, policies, and exit codes.
 - `cli`: Exact command syntax, mutation grammar, and flags.
+- `protocols`: Phase-1 ensemble protocols (A/B/C/D), presets, restraints, and `EnsembleCache`.
 - `schemas`: JSON and CSV output schemas and structured error payloads.
 
 ## Stream Hygiene & Exit Codes

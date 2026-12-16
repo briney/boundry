@@ -29,6 +29,7 @@ class RuntimeInfo:
     has_cuda: bool
     has_tmol: bool
     has_openmm: bool
+    has_tmol_cuda: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -40,13 +41,26 @@ class RuntimeInfo:
             "has_cuda": self.has_cuda,
             "has_tmol": self.has_tmol,
             "has_openmm": self.has_openmm,
+            "has_tmol_cuda": self.has_tmol_cuda,
         }
+
+
+def _probe_tmol_cuda(has_tmol: bool) -> bool:
+    if not has_tmol:
+        return False
+    try:
+        import tmol
+
+        return bool(tmol.has_cuda())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def detect_runtime(device: str | torch.device | None = None) -> RuntimeInfo:
     """Inspect compute device capabilities and available molecular backends."""
     cuda_available = torch.cuda.is_available()
     has_tmol = importlib.util.find_spec("tmol") is not None
+    has_tmol_cuda = _probe_tmol_cuda(has_tmol)
     has_openmm = importlib.util.find_spec("openmm") is not None
 
     if device is None:
@@ -59,7 +73,12 @@ def detect_runtime(device: str | torch.device | None = None) -> RuntimeInfo:
             raise RuntimeError(
                 f"CUDA device '{dev}' requested, but CUDA is not available in this environment."
             )
-        index = dev.index if dev.index is not None else torch.cuda.current_device()
+        device_count = int(torch.cuda.device_count())
+        index = dev.index if dev.index is not None else int(torch.cuda.current_device())
+        if index < 0 or index >= device_count:
+            raise RuntimeError(
+                f"CUDA device index {index} is out of range for {device_count} available CUDA device(s)."
+            )
         dev = torch.device("cuda", index)
         props = torch.cuda.get_device_properties(dev)
         return RuntimeInfo(
@@ -70,6 +89,7 @@ def detect_runtime(device: str | torch.device | None = None) -> RuntimeInfo:
             has_cuda=True,
             has_tmol=has_tmol,
             has_openmm=has_openmm,
+            has_tmol_cuda=has_tmol_cuda,
         )
 
     if dev.type == "cpu":
@@ -82,6 +102,7 @@ def detect_runtime(device: str | torch.device | None = None) -> RuntimeInfo:
             has_cuda=False,
             has_tmol=has_tmol,
             has_openmm=has_openmm,
+            has_tmol_cuda=has_tmol_cuda,
         )
 
     raise ValueError(f"Unsupported device type '{dev.type}'; expected 'cpu' or 'cuda'.")

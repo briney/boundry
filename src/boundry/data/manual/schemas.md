@@ -12,13 +12,15 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
   "sm_arch": null,
   "has_cuda": false,
   "has_tmol": true,
-  "has_openmm": false
+  "has_openmm": false,
+  "has_tmol_cuda": false
 }
 ```
 
 - `device`: Canonical PyTorch device string (`"cpu"`, `"cuda:0"`, etc.).
 - `vram_bytes`: Total GPU VRAM in bytes, or `null` on CPU.
 - `sm_arch`: CUDA SM architecture string (e.g., `"sm_89"`), or `null` on CPU.
+- `has_tmol_cuda`: Whether the active `tmol` installation includes compiled CUDA kernels.
 
 ## `PreflightReport` (`boundry score --check --json`)
 
@@ -74,7 +76,7 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 ```
 
 - `ddg_raw`: Mean interface binding ddG in REU (`dG_bind(mut) - dG_bind(wt)`). Negative values indicate predicted affinity improvement.
-- `ddg_gam`: Reserved calibration field (`null` in Milestone 1).
+- `ddg_gam`: Reserved calibration field (`null` until GAM calibration artifacts are loaded).
 - `ddg_stability_raw`: Mean unbound monomer stability delta in REU (`E_unbound(mut) - E_unbound(wt)`).
 - `per_term_interface_deltas`: Per-term mean interface deltas excluding strictly intra-molecular/1-body terms and `constraint`.
 - `per_term_stability_deltas`: Per-term mean unbound stability deltas across all score types excluding `constraint`.
