@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import http.client
 import io
 import json
 import logging
@@ -14,7 +15,10 @@ from typing import Self
 import pytest
 from typer.testing import CliRunner
 
+import boundry
+import boundry.cli as cli_module
 from boundry.cli import app
+from boundry.core.types import ComplexSpec
 from boundry.scoring.gam import GamFitConfig, GamObservation, fit_gam, save_gam_artifact
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -99,42 +103,7 @@ def test_cli_score_gam_missing_warning_routes_to_stderr_keeping_json_stdout_vali
     assert "WARNING:" in sub_auto.stderr
     assert "WARNING:" not in sub_auto.stdout
 
-    # 2. CliRunner invocation with --gam auto --json still propagates to pytest caplog
-    runner = CliRunner()
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"):
-        cli_auto = runner.invoke(
-            app,
-            [
-                "score",
-                str(mini_interface_pdb),
-                "--paratope",
-                "H",
-                "--antigen",
-                "A",
-                "--mutations",
-                "H:A3A,H:A3W",
-                "--protocol",
-                "single_frame",
-                "--gam",
-                "auto",
-                "--device",
-                "cpu",
-                "--json",
-            ],
-        )
-    assert cli_auto.exit_code == 0, cli_auto.stderr
-    cli_records = json.loads(cli_auto.stdout)
-    assert len(cli_records) == 2
-    assert all(r["ddg_gam"] is None for r in cli_records)
-    assert "WARNING:" in cli_auto.stderr
-    assert "WARNING:" not in cli_auto.stdout
-    assert any(
-        rec.name == "boundry.scoring.gam" and rec.levelno == logging.WARNING
-        for rec in caplog.records
-    )
-
-    # 3. --gam none emits zero boundry GAM warnings
+    # 2. --gam none emits zero boundry GAM warnings (also initializes tmol/atomworks before root stdout test)
     sub_none = _run_cli(
         "score",
         str(mini_interface_pdb),
@@ -158,6 +127,7 @@ def test_cli_score_gam_missing_warning_routes_to_stderr_keeping_json_stdout_vali
     none_records = json.loads(sub_none.stdout)
     assert all(r["ddg_gam"] is None for r in none_records)
 
+    runner = CliRunner()
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"):
         cli_none = runner.invoke(
@@ -183,6 +153,111 @@ def test_cli_score_gam_missing_warning_routes_to_stderr_keeping_json_stdout_vali
     assert cli_none.exit_code == 0, cli_none.stderr
     assert cli_none.stderr == ""
     assert [r for r in caplog.records if r.name == "boundry.scoring.gam"] == []
+
+    # 3. CliRunner + subprocess with root stdout handler keep --json stdout pure and stderr warning once
+    root_logger = logging.getLogger()
+
+    class _DynamicRootStdoutHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            sys.stdout.write(self.format(record) + "\n")
+
+    root_stdout_handler = _DynamicRootStdoutHandler()
+    root_stdout_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    prev_root_level = root_logger.level
+    root_logger.addHandler(root_stdout_handler)
+    root_logger.setLevel(logging.INFO)
+    try:
+        cli_auto = runner.invoke(
+            app,
+            [
+                "score",
+                str(mini_interface_pdb),
+                "--paratope",
+                "H",
+                "--antigen",
+                "A",
+                "--mutations",
+                "H:A3A,H:A3W",
+                "--protocol",
+                "single_frame",
+                "--gam",
+                "auto",
+                "--device",
+                "cpu",
+                "--json",
+            ],
+        )
+    finally:
+        root_logger.removeHandler(root_stdout_handler)
+        root_logger.setLevel(prev_root_level)
+
+    assert cli_auto.exit_code == 0, cli_auto.stderr
+    cli_records = json.loads(cli_auto.stdout)
+    assert len(cli_records) == 2
+    assert all(r["ddg_gam"] is None for r in cli_records)
+    assert cli_auto.stderr.count("No calibrated GAM artifact found") == 1
+    assert "WARNING:" not in cli_auto.stdout
+
+    # Subprocess with logging.StreamHandler(sys.stdout) on root logger stays isolated too
+    sub_root_stdout = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib, logging, sys; "
+                "from boundry.cli import app; "
+                "importlib.import_module('atomworks'); "
+                "root = logging.getLogger(); "
+                "root.addHandler(logging.StreamHandler(sys.stdout)); "
+                "root.setLevel(logging.INFO); "
+                "sys.argv = sys.argv[1:]; "
+                "app()"
+            ),
+            "boundry",
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3A,H:A3W",
+            "--protocol",
+            "single_frame",
+            "--gam",
+            "auto",
+            "--device",
+            "cpu",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sub_root_stdout.returncode == 0, sub_root_stdout.stderr
+    sub_root_records = json.loads(sub_root_stdout.stdout)
+    assert len(sub_root_records) == 2
+    assert sub_root_stdout.stderr.count("No calibrated GAM artifact found") == 1
+
+    # After CLI exits, boundry logger propagation is restored so library caplog still captures
+    assert logging.getLogger("boundry").propagate is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"):
+        boundry.score_mutations(
+            ComplexSpec(
+                structure_path=mini_interface_pdb,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+            ),
+            ["H:A3A"],
+            protocol="single_frame",
+            gam="auto",
+            device="cpu",
+        )
+    assert any(
+        rec.name == "boundry.scoring.gam" and rec.levelno == logging.WARNING
+        for rec in caplog.records
+    )
 
     # 4. Explicit --gam <path> populates ddg_gam cleanly
     obs = [
@@ -496,3 +571,84 @@ def test_cli_benchmark_check_run_summarize_and_manual_benchmarks(
     fetch_payload = json.loads(res_fetch.stdout)
     assert Path(fetch_payload["skempi_v2"]).is_file()
     assert Path(fetch_payload["pdbs_dir"]).is_dir()
+
+
+def test_cli_benchmark_oserror_and_http_error_exit_4_with_structured_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = CliRunner()
+
+    def _raise_perm(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    def _raise_http(*_args, **_kwargs):
+        raise http.client.IncompleteRead(b"partial")
+
+    with monkeypatch.context() as m:
+        m.setattr(cli_module, "fetch_benchmark_data", _raise_perm)
+        res_fetch_os = runner.invoke(
+            app,
+            ["benchmark", "fetch-data", "--data-dir", str(tmp_path / "unwritable"), "--json"],
+        )
+        assert res_fetch_os.exit_code == 4
+        assert res_fetch_os.stdout == ""
+        payload_fetch_os = json.loads(res_fetch_os.stderr)
+        assert payload_fetch_os["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+        assert payload_fetch_os["exit_code"] == 4
+        assert "Permission denied" in payload_fetch_os["message"]
+
+    with monkeypatch.context() as m:
+        m.setattr(cli_module, "fetch_benchmark_data", _raise_http)
+        res_fetch_http = runner.invoke(
+            app,
+            ["benchmark", "fetch-data", "--data-dir", str(tmp_path / "http_fail"), "--json"],
+        )
+        assert res_fetch_http.exit_code == 4
+        assert res_fetch_http.stdout == ""
+        payload_fetch_http = json.loads(res_fetch_http.stderr)
+        assert payload_fetch_http["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+        assert payload_fetch_http["exit_code"] == 4
+
+    with monkeypatch.context() as m:
+        m.setattr(cli_module, "summarize_benchmark_runs", _raise_perm)
+        res_sum_os = runner.invoke(
+            app,
+            [
+                "benchmark",
+                "summarize",
+                "--runs-dir",
+                str(tmp_path / "runs"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--json",
+            ],
+        )
+        assert res_sum_os.exit_code == 4
+        assert res_sum_os.stdout == ""
+        payload_sum_os = json.loads(res_sum_os.stderr)
+        assert payload_sum_os["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+        assert payload_sum_os["exit_code"] == 4
+        assert "Permission denied" in payload_sum_os["message"]
+
+    valid_data_dir = tmp_path / "valid_data"
+    valid_data_dir.mkdir()
+    with monkeypatch.context() as m:
+        m.setattr(cli_module, "run_benchmark_shard", _raise_perm)
+        res_run_os = runner.invoke(
+            app,
+            [
+                "benchmark",
+                "run",
+                "--data-dir",
+                str(valid_data_dir),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--json",
+            ],
+        )
+        assert res_run_os.exit_code == 4
+        assert res_run_os.stdout == ""
+        payload_run_os = json.loads(res_run_os.stderr)
+        assert payload_run_os["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+        assert payload_run_os["exit_code"] == 4

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import csv
+import http.client
 import io
 import json
 import logging
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn, cast
 
@@ -76,22 +78,31 @@ class _DynamicStderrHandler(logging.Handler):
             self.handleError(record)
 
 
-def _configure_logging() -> None:
-    """Route boundry library logs to active stderr while preserving root propagation."""
+@contextmanager
+def _cli_stderr_logging() -> Iterator[None]:
+    """Temporarily route boundry logs exclusively to active sys.stderr."""
     boundry_logger = logging.getLogger("boundry")
-    if not any(isinstance(h, _DynamicStderrHandler) for h in boundry_logger.handlers):
-        boundry_logger.handlers.clear()
-        handler = _DynamicStderrHandler()
-        handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-        boundry_logger.addHandler(handler)
-    boundry_logger.propagate = True
+    prev_handlers = list(boundry_logger.handlers)
+    prev_propagate = boundry_logger.propagate
+    prev_level = boundry_logger.level
+
+    handler = _DynamicStderrHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    boundry_logger.handlers = [handler]
+    boundry_logger.propagate = False
     boundry_logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        boundry_logger.handlers = prev_handlers
+        boundry_logger.propagate = prev_propagate
+        boundry_logger.setLevel(prev_level)
 
 
 @app.callback()
-def _cli_callback() -> None:
-    """Configure stream hygiene before any subcommand runs."""
-    _configure_logging()
+def _cli_callback(ctx: typer.Context) -> None:
+    """Configure stream hygiene for the active CLI invocation."""
+    ctx.with_resource(_cli_stderr_logging())
 
 
 def _emit_error(err: BoundryError, *, json_output: bool) -> NoReturn:
@@ -113,7 +124,7 @@ def _handle_cli_exception(
 ) -> NoReturn:
     if isinstance(exc, BoundryError):
         _emit_error(exc, json_output=json_output)
-    if isinstance(exc, RuntimeError):
+    if isinstance(exc, (RuntimeError, OSError, http.client.HTTPException)):
         _emit_error(
             RuntimeEnvironmentError(str(exc), hint=runtime_hint),
             json_output=json_output,
@@ -776,8 +787,14 @@ def score(
             _write_stdout(json.dumps(records, indent=2))
         else:
             _write_stdout(_format_results_human(results))
-    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
-        _handle_cli_exception(exc, json_output=json_output)
+    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint=(
+                "Use '--device cpu' or verify CUDA availability, file permissions, and disk space."
+            ),
+        )
 
 
 @benchmark_app.command("fetch-data")
@@ -868,7 +885,14 @@ def benchmark_fetch_data(
             _write_stdout(json.dumps(payload, indent=2))
         else:
             _write_stdout("\n".join(f"{k}: {v}" for k, v in payload.items()))
-    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+    except (
+        BoundryError,
+        RuntimeError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        TypeError,
+    ) as exc:
         _handle_cli_exception(
             exc,
             json_output=json_output,
@@ -1042,8 +1066,15 @@ def benchmark_run(
             _write_stdout(json.dumps(summary.to_dict(), indent=2))
         else:
             _write_stdout(_format_benchmark_shard_human(summary))
-    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
-        _handle_cli_exception(exc, json_output=json_output)
+    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint=(
+                "Verify --device (or use '--device cpu') and permissions for "
+                "--output-dir / --cache-dir."
+            ),
+        )
 
 
 @benchmark_app.command("summarize")
@@ -1112,7 +1143,7 @@ def benchmark_summarize(
             _write_stdout(json.dumps(report.to_dict(), indent=2))
         else:
             _write_stdout(_format_benchmark_summary_human(report))
-    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
         _handle_cli_exception(
             exc,
             json_output=json_output,
