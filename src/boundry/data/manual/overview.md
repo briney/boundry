@@ -1,8 +1,8 @@
 # Boundry Manual
 
-Boundry (`v0.0.1`, Milestone 2) is a GPU-accelerated conformational-ensemble ddG engine for antibody-antigen interfaces built on `tmol` and optional OpenMM.
+Boundry (`v0.0.1`, Milestone 3) is a GPU-accelerated conformational-ensemble ddG engine for antibody-antigen interfaces built on `tmol` and optional OpenMM.
 
-## Capabilities (M1 + M2)
+## Capabilities
 
 - **Structure preparation & validation**: Reads `.pdb`, `.cif`, `.mmcif`, `.pdbx`, and `.bcif` complexes, maps residue numbering losslessly (negative residue numbers and insertion codes), crops to partner chains (`--paratope` and `--antigen`), strips crystallographic waters, maps `MSE` to `MET`, and detects disulfide and glycosidic covalent links.
 - **HETATM policy (`HetatmPolicy`)**:
@@ -12,6 +12,8 @@ Boundry (`v0.0.1`, Milestone 2) is a GPU-accelerated conformational-ensemble ddG
 - **Fast CPU preflight (`--check`)**: Validates the structure, protocol preset, partner chains, mutation syntax, wild-type residue identity, and interface chain-break rules; counts unique `8.0 A` heavy-atom neighborhood shells; and recommends VRAM-bounded `PoseStack` batch sizes without invoking `tmol` scoring kernels.
 - **Phase-1 conformational ensemble protocols (`--protocol`, `generate_ensemble`)**: Supports `single_frame`, Protocol A (`openmm_md` / `A-gbn2` / `A-tip3p`), Protocol B (`tmol_backrub` / `B-35k` / `B-short` / `B-mala`), Protocol C (`tmol_fastrelax` / `C-pre` / `C-post`), and Protocol D (`openmm_md_fastrelax` / `D-gbn2` / `D-tip3p`), with atomic on-disk caching via `EnsembleCache` (`--cache-dir`).
 - **Phase-2 ensemble ddG scoring**: Runs an initial C-alpha-restrained `beta2016` settle minimization (or consumes a Phase-1 ensemble), packs WT + mutant rotamers deterministically per shell, runs shell-masked Cartesian L-BFGS minimization with SE(3)-invariant C-alpha pair restraints (and optional `fa_ljrep` ramping / perturbations), and computes both interface binding ddG (`ddg_raw`) and unbound monomer stability delta (`ddg_stability_raw`) with per-term decompositions.
+- **Per-protocol GAM calibration (`--gam`, `--gam-split`)**: Applies calibrated 1D natural cubic spline GAMs over `beta2016` per-term energy deltas to populate `ddg_gam` without altering `ddg_raw`.
+- **Stateless sharded benchmarking (`boundry benchmark`)**: Supports SKEMPI v2 / AB-Bind / ZEMu staging (`fetch-data`), deterministic complex-sharded evaluation with atomic checkpoints (`run`), and nested-CV GAM fitting with stratified leaderboards and per-split Pareto frontier summaries (`summarize`).
 
 ## Manual Topics
 
@@ -20,6 +22,7 @@ Run `boundry manual <topic>` for focused reference pages:
 - `overview` (default): Architecture, policies, and exit codes.
 - `cli`: Exact command syntax, mutation grammar, and flags.
 - `protocols`: Phase-1 ensemble protocols (A/B/C/D), presets, restraints, and `EnsembleCache`.
+- `benchmarks`: SKEMPI v2 / AB-Bind / ZEMu staging, stateless sharding, GAM fitting, and leaderboards.
 - `schemas`: JSON and CSV output schemas and structured error payloads.
 
 ## Stream Hygiene & Exit Codes
@@ -29,5 +32,5 @@ Run `boundry manual <topic>` for focused reference pages:
 - Exit codes:
   - `0`: Success.
   - `2`: CLI usage error or unknown manual topic.
-  - `3`: Input validation error (`ValidationError`, `ResidueNotFoundError`, `WildTypeMismatchError`, `InterfaceHetatmError`, `InterfaceChainBreakError`).
+  - `3`: Input validation or benchmark data error (`ValidationError`, `ResidueNotFoundError`, `WildTypeMismatchError`, `InterfaceHetatmError`, `InterfaceChainBreakError`, `BENCHMARK_DATA_MISSING`).
   - `4`: Runtime or compute device error (`RuntimeEnvironmentError`, missing `tmol` or unavailable CUDA device).

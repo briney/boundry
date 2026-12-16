@@ -1,4 +1,4 @@
-"""Agent-first Typer CLI for boundry (manual, runtime, and score)."""
+"""Agent-first Typer CLI for boundry (manual, runtime, score, and benchmark)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,25 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, Literal, NoReturn, cast
 
 import typer
 
+from boundry.benchmarks.runner import (
+    BenchmarkRunConfig,
+    BenchmarkShardPreflight,
+    BenchmarkShardSummary,
+    BenchmarkSummaryReport,
+    check_benchmark_shard,
+    run_benchmark_shard,
+    summarize_benchmark_runs,
+)
+from boundry.benchmarks.skempi import (
+    DEFAULT_SKEMPI_CSV_URL,
+    DEFAULT_SKEMPI_PDBS_URL,
+    fetch_benchmark_data,
+    resolve_benchmark_data_dir,
+)
 from boundry.core.errors import BoundryError, RuntimeEnvironmentError, ValidationError
 from boundry.core.runtime import RuntimeInfo, detect_runtime
 from boundry.core.types import (
@@ -27,6 +42,7 @@ from boundry.core.types import (
 )
 from boundry.ensembles.base import parse_protocol_config
 from boundry.manual import AVAILABLE_TOPICS, load_manual
+from boundry.scoring.gam import load_gam_from_path, normalize_gam_split
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.score import check_mutations, score_mutations
 
@@ -36,32 +52,39 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
 )
 
+benchmark_app = typer.Typer(
+    help="Head-to-head SKEMPI v2 / AB-Bind / ZEMu benchmark workflows.",
+    rich_markup_mode=None,
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+)
+app.add_typer(benchmark_app, name="benchmark")
 
-class _CliStderrHandler(logging.StreamHandler):
-    """StreamHandler that dynamically tracks active sys.stderr without caching closed streams."""
 
-    def __init__(self) -> None:
-        super().__init__(sys.stderr)
+class _DynamicStderrHandler(logging.Handler):
+    """Logging handler that resolves active sys.stderr dynamically inside emit()."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.stream = sys.stderr
-        super().emit(record)
-
-    def flush(self) -> None:
-        self.stream = sys.stderr
-        if self.stream is not None and not getattr(self.stream, "closed", False):
-            super().flush()
+        stream = sys.stderr
+        if stream is None or getattr(stream, "closed", False):
+            return
+        try:
+            msg = self.format(record)
+            stream.write(msg + "\n")
+            stream.flush()
+        except (OSError, ValueError, TypeError):
+            self.handleError(record)
 
 
 def _configure_logging() -> None:
-    """Route boundry library logs exclusively to the active stderr stream."""
+    """Route boundry library logs to active stderr while preserving root propagation."""
     boundry_logger = logging.getLogger("boundry")
-    if not any(isinstance(h, _CliStderrHandler) for h in boundry_logger.handlers):
+    if not any(isinstance(h, _DynamicStderrHandler) for h in boundry_logger.handlers):
         boundry_logger.handlers.clear()
-        handler = _CliStderrHandler()
+        handler = _DynamicStderrHandler()
         handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
         boundry_logger.addHandler(handler)
-    boundry_logger.propagate = False
+    boundry_logger.propagate = True
     boundry_logger.setLevel(logging.INFO)
 
 
@@ -80,6 +103,24 @@ def _emit_error(err: BoundryError, *, json_output: bool) -> NoReturn:
             sys.stderr.write(f"Hint: {err.hint}\n")
     sys.stderr.flush()
     raise typer.Exit(code=err.exit_code)
+
+
+def _handle_cli_exception(
+    exc: Exception,
+    *,
+    json_output: bool,
+    runtime_hint: str = "Use '--device cpu' or verify CUDA availability and device index.",
+) -> NoReturn:
+    if isinstance(exc, BoundryError):
+        _emit_error(exc, json_output=json_output)
+    if isinstance(exc, RuntimeError):
+        _emit_error(
+            RuntimeEnvironmentError(str(exc), hint=runtime_hint),
+            json_output=json_output,
+        )
+    if isinstance(exc, (ValueError, TypeError)):
+        _emit_error(ValidationError(str(exc)), json_output=json_output)
+    raise exc
 
 
 def _write_stdout(text: str) -> None:
@@ -295,12 +336,119 @@ def _format_results_human(results: Sequence[DdGResult]) -> str:
     lines: list[str] = []
     for res in results:
         mut_label = _format_mutation_set(res.mutation_set)
+        gam_str = "none" if res.ddg_gam is None else f"{res.ddg_gam:.4f}"
         lines.append(
             f"{mut_label}\tddg_raw={res.ddg_raw:.4f}\t"
+            f"ddg_gam={gam_str}\t"
             f"ddg_stability_raw={res.ddg_stability_raw:.4f}\t"
             f"ddg_std={res.ddg_std:.4f}\tn_frames={len(res.per_frame_ddg)}"
         )
     return "\n".join(lines)
+
+
+def _format_benchmark_preflight_human(report: BenchmarkShardPreflight) -> str:
+    lines = [
+        f"split: {report.split}",
+        f"total_complexes: {report.total_complexes}",
+        f"shard_complexes: {report.shard_complexes}",
+        f"shard_mutations: {report.shard_mutations}",
+        f"protocols: {', '.join(report.protocols)}",
+        f"num_frames_list: {', '.join(str(nf) for nf in report.num_frames_list)}",
+        f"shard_index: {report.shard_index}",
+        f"num_shards: {report.num_shards}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_benchmark_shard_human(summary: BenchmarkShardSummary) -> str:
+    lines = [
+        f"output_dir: {summary.output_dir}",
+        f"shard_index: {summary.shard_index}",
+        f"num_shards: {summary.num_shards}",
+        f"completed_checkpoints: {summary.completed_checkpoints}",
+        f"skipped_checkpoints: {summary.skipped_checkpoints}",
+        f"failed_complexes: {summary.failed_complexes}",
+        f"checkpoint_paths: {len(summary.checkpoint_paths)}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_benchmark_summary_human(report: BenchmarkSummaryReport) -> str:
+    lines = [
+        f"rows: {len(report.rows)}",
+        f"pareto_rows: {len(report.pareto_rows)}",
+        f"leaderboard_md_path: {report.leaderboard_md_path}",
+        f"leaderboard_csv_path: {report.leaderboard_csv_path}",
+        f"predictions_csv_path: {report.predictions_csv_path}",
+        f"summary_json_path: {report.summary_json_path}",
+        f"exported_gam_paths: {len(report.exported_gam_paths)}",
+    ]
+    return "\n".join(lines)
+
+
+def _split_comma_option(
+    raw_items: Sequence[str],
+    *,
+    flag_name: str,
+    hint: str,
+) -> list[str]:
+    parsed: list[str] = []
+    for raw_item in raw_items:
+        cleaned = raw_item.strip()
+        if not cleaned:
+            raise ValidationError(f"Empty {flag_name} specification.", hint=hint)
+        parts = [part.strip() for part in cleaned.split(",")]
+        if any(not part for part in parts):
+            raise ValidationError(
+                f"Malformed {flag_name} specification '{raw_item}': empty entry between commas.",
+                hint=f"Remove leading, trailing, or consecutive commas in {flag_name}.",
+            )
+        parsed.extend(parts)
+    return parsed
+
+
+def _parse_benchmark_protocols(raw_protocols: Sequence[str] | None) -> tuple[str, ...]:
+    if not raw_protocols:
+        return ("C-pre",)
+    return tuple(
+        _split_comma_option(
+            raw_protocols,
+            flag_name="--protocols",
+            hint="Provide protocol names such as 'C-pre' or 'C-pre,D-gbn2'.",
+        )
+    )
+
+
+def _parse_benchmark_num_frames(raw_frames: Sequence[str] | None) -> tuple[int, ...]:
+    if not raw_frames:
+        return (35,)
+    tokens = _split_comma_option(
+        raw_frames,
+        flag_name="--num-frames",
+        hint="Provide positive integers such as '35' or '5,15,35'.",
+    )
+    parsed: list[int] = []
+    for part in tokens:
+        try:
+            parsed.append(int(part))
+        except ValueError as exc:
+            raise ValidationError(
+                f"Invalid integer '{part}' in --num-frames.",
+                hint="Specify positive integers such as '35' or '5,15,35'.",
+            ) from exc
+    return tuple(parsed)
+
+
+def _validate_score_gam_preflight(gam: str, gam_split: str) -> None:
+    normalize_gam_split(gam_split)
+    cleaned = gam.strip()
+    if not cleaned:
+        raise ValidationError(
+            "gam specification cannot be empty.",
+            hint="Pass 'auto', 'none', or a path to a calibrated GAM JSON artifact.",
+        )
+    if cleaned.lower() not in {"auto", "none"}:
+        load_gam_from_path(Path(cleaned))
 
 
 def _write_output_file(
@@ -343,7 +491,9 @@ def _write_output_file(
 def manual(
     topic: Annotated[
         str,
-        typer.Argument(help="Manual topic to display (overview, cli, protocols, schemas)."),
+        typer.Argument(
+            help="Manual topic to display (overview, cli, protocols, benchmarks, schemas)."
+        ),
     ] = "overview",
 ) -> None:
     """Print packaged plain-Markdown documentation to stdout."""
@@ -490,6 +640,20 @@ def score(
             help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
         ),
     ] = None,
+    gam: Annotated[
+        str,
+        typer.Option(
+            "--gam",
+            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
+        ),
+    ] = "auto",
+    gam_split: Annotated[
+        str,
+        typer.Option(
+            "--gam-split",
+            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
+        ),
+    ] = "ab_bind",
     output: Annotated[
         Path | None,
         typer.Option(
@@ -561,6 +725,7 @@ def score(
         )
 
         if check:
+            _validate_score_gam_preflight(gam, gam_split)
             report = check_mutations(
                 complex_spec,
                 mutation_sets,
@@ -597,6 +762,8 @@ def score(
             hetatm_policy=hetatm_policy,
             allow_interface_breaks=allow_interface_breaks,
             device=device,
+            gam=gam,
+            gam_split=gam_split,
         )
         records = [res.to_dict() for res in results]
         if output is not None:
@@ -609,18 +776,348 @@ def score(
             _write_stdout(json.dumps(records, indent=2))
         else:
             _write_stdout(_format_results_human(results))
-    except BoundryError as exc:
-        _emit_error(exc, json_output=json_output)
-    except RuntimeError as exc:
-        _emit_error(
-            RuntimeEnvironmentError(
-                str(exc),
-                hint="Use '--device cpu' or verify CUDA availability and device index.",
-            ),
-            json_output=json_output,
+    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+        _handle_cli_exception(exc, json_output=json_output)
+
+
+@benchmark_app.command("fetch-data")
+def benchmark_fetch_data(
+    data_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--data-dir",
+            help="Target directory for staged benchmark CSVs and PDBs (or BOUNDRY_BENCHMARK_DATA).",
+        ),
+    ] = None,
+    skempi_csv_url: Annotated[
+        str,
+        typer.Option(
+            "--skempi-csv-url",
+            help="Override SKEMPI v2 CSV download URL.",
+        ),
+    ] = DEFAULT_SKEMPI_CSV_URL,
+    skempi_pdbs_url: Annotated[
+        str,
+        typer.Option(
+            "--skempi-pdbs-url",
+            help="Override SKEMPI v2 PDB archive (.tgz) URL.",
+        ),
+    ] = DEFAULT_SKEMPI_PDBS_URL,
+    zemu_csv_url: Annotated[
+        str | None,
+        typer.Option(
+            "--zemu-csv-url",
+            help="Optional ZEMu CSV URL to stage.",
+        ),
+    ] = None,
+    ab_bind_csv_url: Annotated[
+        str | None,
+        typer.Option(
+            "--ab-bind-csv-url",
+            help="Optional AB-Bind CSV URL to stage.",
+        ),
+    ] = None,
+    timeout_seconds: Annotated[
+        float,
+        typer.Option(
+            "--timeout-seconds",
+            help="HTTP download timeout in seconds.",
+        ),
+    ] = 120.0,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit strict JSON to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Download and stage SKEMPI v2 (and optional ZEMu / AB-Bind) benchmark assets."""
+    try:
+        if data_dir is None:
+            raw_env = os.environ.get("BOUNDRY_BENCHMARK_DATA", "").strip()
+            if not raw_env:
+                raise ValidationError(
+                    "Target benchmark data directory is not configured.",
+                    error_code="BENCHMARK_DATA_MISSING",
+                    hint=(
+                        "Pass --data-dir PATH explicitly or set the "
+                        "BOUNDRY_BENCHMARK_DATA environment variable."
+                    ),
+                )
+            target_dir = raw_env
+        else:
+            if not data_dir.strip():
+                raise ValidationError(
+                    "Target benchmark data_dir cannot be empty.",
+                    error_code="BENCHMARK_DATA_MISSING",
+                    hint="Provide a writable directory path for --data-dir.",
+                )
+            target_dir = data_dir
+
+        staged = fetch_benchmark_data(
+            target_dir,
+            skempi_csv_url=skempi_csv_url,
+            skempi_pdbs_url=skempi_pdbs_url,
+            zemu_csv_url=zemu_csv_url,
+            ab_bind_csv_url=ab_bind_csv_url,
+            timeout_seconds=timeout_seconds,
         )
-    except (ValueError, TypeError) as exc:
-        _emit_error(ValidationError(str(exc)), json_output=json_output)
+        payload = {key: str(path) for key, path in staged.items()}
+        if json_output:
+            _write_stdout(json.dumps(payload, indent=2))
+        else:
+            _write_stdout("\n".join(f"{k}: {v}" for k, v in payload.items()))
+    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint="Check network access and permissions for --data-dir.",
+        )
+
+
+@benchmark_app.command("run")
+def benchmark_run(
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help="Output directory for atomic per-complex benchmark checkpoints and error logs.",
+        ),
+    ],
+    data_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--data-dir",
+            help="Staged benchmark data directory (falls back to BOUNDRY_BENCHMARK_DATA).",
+        ),
+    ] = None,
+    split: Annotated[
+        str,
+        typer.Option(
+            "--split",
+            help="Benchmark split: ab_ag, ab_bind_homology, zemu, or skempi_all.",
+        ),
+    ] = "ab_ag",
+    protocols: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--protocols",
+            help="Protocol preset(s), comma-separated or repeated (default: C-pre).",
+        ),
+    ] = None,
+    num_frames: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--num-frames",
+            help="Ensemble frame count(s), comma-separated or repeated (default: 35).",
+        ),
+    ] = None,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-dir",
+            help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
+        ),
+    ] = None,
+    shard_index: Annotated[
+        int,
+        typer.Option(
+            "--shard-index",
+            help="Zero-based shard index in [0, num-shards).",
+        ),
+    ] = 0,
+    num_shards: Annotated[
+        int,
+        typer.Option(
+            "--num-shards",
+            help="Total number of complex-level shards (>= 1).",
+        ),
+    ] = 1,
+    per_site_shell: Annotated[
+        bool,
+        typer.Option(
+            "--per-site-shell",
+            help="Scope Protocol B (tmol_backrub) Phase-1 sampling per 8.0 A mutation shell.",
+        ),
+    ] = False,
+    hetatm_policy: Annotated[
+        HetatmPolicy,
+        typer.Option(
+            "--hetatm-policy",
+            case_sensitive=False,
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+        ),
+    ] = HetatmPolicy.WARN_AND_STRIP,
+    allow_interface_breaks: Annotated[
+        bool,
+        typer.Option(
+            "--allow-interface-breaks",
+            help="Allow polymer chain breaks within the 8.0 A mutation active shell.",
+        ),
+    ] = False,
+    on_complex_error: Annotated[
+        str,
+        typer.Option(
+            "--on-complex-error",
+            help="Complex failure policy: record (log to errors_shard_*.jsonl) or raise.",
+        ),
+    ] = "record",
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume/--no-resume",
+            help="Skip valid matching checkpoints already present in --output-dir.",
+        ),
+    ] = True,
+    max_min_iter: Annotated[
+        int,
+        typer.Option(
+            "--max-min-iter",
+            help="Maximum Phase-2 Cartesian L-BFGS iterations.",
+        ),
+    ] = 200,
+    seed: Annotated[
+        int,
+        typer.Option(
+            "--seed",
+            help="Random seed for Phase-1 sampling and Phase-2 scoring.",
+        ),
+    ] = 0,
+    device: Annotated[
+        str | None,
+        typer.Option(
+            "--device",
+            help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
+        ),
+    ] = None,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Run fast CPU shard preflight without invoking tmol scoring.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit strict JSON to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Run (or preflight with --check) one complex-sharded benchmark evaluation."""
+    try:
+        resolved_data_dir = resolve_benchmark_data_dir(data_dir)
+        parsed_protocols = _parse_benchmark_protocols(protocols)
+        parsed_frames = _parse_benchmark_num_frames(num_frames)
+        run_cfg = BenchmarkRunConfig(
+            data_dir=resolved_data_dir,
+            output_dir=output_dir,
+            split=cast(Any, split),
+            protocols=parsed_protocols,
+            num_frames_list=parsed_frames,
+            cache_dir=cache_dir,
+            shard_index=shard_index,
+            num_shards=num_shards,
+            per_site_shell=per_site_shell,
+            hetatm_policy=hetatm_policy,
+            allow_interface_breaks=allow_interface_breaks,
+            on_complex_error=cast(Literal["record", "raise"], on_complex_error),
+            resume=resume,
+            max_min_iter=max_min_iter,
+            seed=seed,
+            device=device,
+        )
+        if check:
+            preflight = check_benchmark_shard(run_cfg)
+            if json_output:
+                _write_stdout(json.dumps(preflight.to_dict(), indent=2))
+            else:
+                _write_stdout(_format_benchmark_preflight_human(preflight))
+            return
+
+        summary = run_benchmark_shard(run_cfg)
+        if json_output:
+            _write_stdout(json.dumps(summary.to_dict(), indent=2))
+        else:
+            _write_stdout(_format_benchmark_shard_human(summary))
+    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+        _handle_cli_exception(exc, json_output=json_output)
+
+
+@benchmark_app.command("summarize")
+def benchmark_summarize(
+    runs_dir: Annotated[
+        Path,
+        typer.Option(
+            "--runs-dir",
+            help="Directory containing sharded benchmark checkpoints.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help="Output directory for leaderboard.md, leaderboard.csv, predictions.csv, and summary.json.",
+        ),
+    ],
+    fit_gam: Annotated[
+        bool,
+        typer.Option(
+            "--fit-gam/--no-fit-gam",
+            help="Fit nested-CV beta2016 spline GAM heads alongside raw scoring.",
+        ),
+    ] = True,
+    export_gam_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--export-gam-dir",
+            help="Optional directory to export calibrated GAM JSON artifacts.",
+        ),
+    ] = None,
+    parent_gam_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--parent-gam-dir",
+            help="Optional directory of parent GAM artifacts (skempi_all.json) for hierarchical shrinkage.",
+        ),
+    ] = None,
+    min_complex_mutations: Annotated[
+        int,
+        typer.Option(
+            "--min-complex-mutations",
+            help="Minimum uncensored mutations per complex required for per-complex correlations.",
+        ),
+    ] = 3,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit strict JSON to stdout.",
+        ),
+    ] = False,
+) -> None:
+    """Aggregate sharded benchmark checkpoints, fit nested-CV GAMs, and write leaderboards."""
+    try:
+        report = summarize_benchmark_runs(
+            runs_dir,
+            output_dir,
+            fit_gam_models=fit_gam,
+            export_gam_dir=export_gam_dir,
+            parent_gam_dir=parent_gam_dir,
+            min_complex_mutations=min_complex_mutations,
+        )
+        if json_output:
+            _write_stdout(json.dumps(report.to_dict(), indent=2))
+        else:
+            _write_stdout(_format_benchmark_summary_human(report))
+    except (BoundryError, RuntimeError, ValueError, TypeError) as exc:
+        _handle_cli_exception(
+            exc,
+            json_output=json_output,
+            runtime_hint="Verify runs_dir and output_dir paths and permissions.",
+        )
 
 
 if __name__ == "__main__":
