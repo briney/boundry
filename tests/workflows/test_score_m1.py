@@ -158,6 +158,37 @@ def test_cuda_unavailable_raises_runtime_environment_error(
     assert exc_score.value.exit_code == 4
 
 
+def test_score_mutations_raises_runtime_error_when_cuda_requested_without_tmol_cuda(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from boundry.core.runtime import RuntimeInfo
+
+    monkeypatch.setattr(
+        score_module,
+        "detect_runtime",
+        lambda _dev=None: RuntimeInfo(
+            device=torch.device("cuda:0"),
+            device_name="Mock NVIDIA GPU",
+            vram_bytes=24 * 1024**3,
+            sm_arch="sm_89",
+            has_cuda=True,
+            has_tmol=True,
+            has_openmm=False,
+            has_tmol_cuda=False,
+        ),
+    )
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    with pytest.raises(RuntimeEnvironmentError) as exc_info:
+        boundry.score_mutations(spec, ["H:A3W"], device="cuda:0")
+    assert exc_info.value.exit_code == 4
+    assert "tmol[cu" in exc_info.value.hint
+
+
 def test_score_mutations_end_to_end_single_frame_cpu(mini_interface_pdb: Path):
     spec = ComplexSpec(
         structure_path=mini_interface_pdb,

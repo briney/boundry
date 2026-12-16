@@ -73,6 +73,7 @@ def test_detect_runtime_cuda_requested_when_unavailable_raises(monkeypatch):
 )
 def test_detect_runtime_cuda_mocked(monkeypatch, major, minor, expected_arch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -92,6 +93,73 @@ def test_detect_runtime_cuda_mocked(monkeypatch, major, minor, expected_arch):
     assert info.sm_arch == expected_arch
     assert info.has_cuda is True
     assert info.to_dict()["device"] == "cuda:0"
+
+
+def test_detect_runtime_reports_has_tmol_cuda_and_rejects_out_of_range_cuda_index(
+    monkeypatch,
+):
+    import tmol
+
+    cpu_info = detect_runtime("cpu")
+    cpu_dict = cpu_info.to_dict()
+    assert "has_tmol_cuda" in cpu_dict
+    assert isinstance(cpu_dict["has_tmol_cuda"], bool)
+    assert cpu_info.has_tmol_cuda == bool(tmol.has_cuda())
+
+    monkeypatch.setattr(tmol, "has_cuda", lambda: False)
+    assert detect_runtime("cpu").has_tmol_cuda is False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(
+            name="Mock NVIDIA GPU",
+            total_memory=24 * 1024**3,
+            major=8,
+            minor=9,
+        ),
+    )
+    monkeypatch.setattr(tmol, "has_cuda", lambda: True)
+    cuda_info = detect_runtime("cuda:0")
+    assert cuda_info.has_tmol_cuda is True
+    assert cuda_info.to_dict()["has_tmol_cuda"] is True
+
+    with pytest.raises(RuntimeError, match="out of range"):
+        detect_runtime("cuda:3")
+
+
+def test_detect_runtime_handles_tmol_extension_load_exception(monkeypatch):
+    import tmol
+    from tmol._cpp_lib import TmolExtensionIncompatibleError
+
+    def _raise_incompatible():
+        raise TmolExtensionIncompatibleError("tmol_ops_cu12 incompatible with CUDA 13")
+
+    monkeypatch.setattr(tmol, "has_cuda", _raise_incompatible)
+
+    cpu_info = detect_runtime("cpu")
+    assert cpu_info.has_tmol is True
+    assert cpu_info.has_tmol_cuda is False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(
+            name="Mock NVIDIA GPU",
+            total_memory=24 * 1024**3,
+            major=8,
+            minor=9,
+        ),
+    )
+    cuda_info = detect_runtime("cuda:0")
+    assert cuda_info.has_tmol is True
+    assert cuda_info.has_tmol_cuda is False
 
 
 def test_recommend_max_poses_clamps_and_validates():

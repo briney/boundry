@@ -19,6 +19,7 @@ import torch
 from biotite.structure.segments import get_segment_starts
 from tmol.database import ParameterDatabase
 from tmol.database.chemical import DEPROTONATED_STATE
+from tmol.database.scoring import ScoringDatabase
 from tmol.optimization._lbfgs_armijo import LBFGS_Armijo
 from tmol.optimization._minimizers import _run_min
 from tmol.pack._impose_rotamers import (
@@ -52,7 +53,7 @@ from boundry.core.prep import PreparedComplex, _residue_spans, validate_mutation
 from boundry.core.runtime import recommend_max_poses_per_batch
 from boundry.core.types import AA_1TO3, CovalentLink, DdGResult, MutationSet
 from boundry.scoring.restraints import CaPairRestraints
-from boundry.scoring.shell import group_mutations_by_shell
+from boundry.scoring.shell import ShellGroup, group_mutations_by_shell, resolve_shell
 
 _STANDARD_AA_NAME3S: frozenset[str] = frozenset(AA_1TO3.values())
 _DNA_NAME3S: frozenset[str] = frozenset({"DA", "DC", "DG", "DT"})
@@ -87,6 +88,7 @@ _INTRA_ONLY_SCORE_TYPES: frozenset[str] = frozenset(
 # mutating tmol attributes tracked by ScoreFunction.pre_work_initialization.
 # PackedBlockTypes is unhashable (@attr.s with eq=True), so key by id() + weakref.finalize.
 _PARAM_DB_BY_PBT_ID: dict[int, Any] = {}
+_PARAM_DB_BY_CHEMDB_ID: dict[int, Any] = {}
 _ORIG_BIOTITE_GET_RESIDUE_STARTS = (
     struc.get_residue_starts
     if "extra_categories" in inspect.signature(struc.get_residue_starts).parameters
@@ -99,6 +101,52 @@ def _register_param_db(pbt: Any, param_db: Any) -> None:
     if pbt_id not in _PARAM_DB_BY_PBT_ID:
         weakref.finalize(pbt, _PARAM_DB_BY_PBT_ID.pop, pbt_id, None)
     _PARAM_DB_BY_PBT_ID[pbt_id] = param_db
+
+    chem_db = getattr(pbt, "chem_db", None)
+    if chem_db is not None:
+        chem_db_id = id(chem_db)
+        if chem_db_id not in _PARAM_DB_BY_CHEMDB_ID:
+            weakref.finalize(chem_db, _PARAM_DB_BY_CHEMDB_ID.pop, chem_db_id, None)
+        # Store ScoringDatabase rather than ParameterDatabase when chem_db matches
+        # param_db.chemical so the global registry never creates a reference cycle.
+        if (
+            isinstance(param_db, ParameterDatabase)
+            and getattr(param_db, "chemical", None) is chem_db
+        ):
+            _PARAM_DB_BY_CHEMDB_ID[chem_db_id] = param_db.scoring
+        else:
+            _PARAM_DB_BY_CHEMDB_ID[chem_db_id] = param_db
+
+
+def _lookup_param_db(pbt: Any) -> Any | None:
+    param_db = _PARAM_DB_BY_PBT_ID.get(id(pbt))
+    if param_db is not None:
+        return param_db
+    chem_db = getattr(pbt, "chem_db", None)
+    if chem_db is None:
+        return None
+    entry = _PARAM_DB_BY_CHEMDB_ID.get(id(chem_db))
+    if entry is None:
+        return None
+    param_db = (
+        ParameterDatabase(scoring=entry, chemical=chem_db)
+        if isinstance(entry, ScoringDatabase)
+        else entry
+    )
+    pbt_id = id(pbt)
+    if pbt_id not in _PARAM_DB_BY_PBT_ID:
+        weakref.finalize(pbt, _PARAM_DB_BY_PBT_ID.pop, pbt_id, None)
+    _PARAM_DB_BY_PBT_ID[pbt_id] = param_db
+    return param_db
+
+
+def _score_function_for_pbt(pbt: Any, device: torch.device) -> Any:
+    param_db = _lookup_param_db(pbt)
+    return (
+        tmol.beta2016_score_function(param_db=param_db, device=device)
+        if param_db is not None
+        else tmol.beta2016_score_function(device=device)
+    )
 
 
 def _ensure_biotite_get_residue_starts_compat() -> None:
@@ -201,6 +249,8 @@ class Phase2Config:
     unbound_translation_angstrom: float = 10_000.0
     max_poses_per_batch: int | None = None
     seed: int = 0
+    fa_rep_ramp: tuple[float, ...] = (1.0,)
+    perturbation_sigma_angstrom: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -245,6 +295,43 @@ class Phase2Config:
         if isinstance(self.seed, bool) or not isinstance(self.seed, Integral):
             raise TypeError(f"seed must be an integer, got {type(self.seed).__name__}.")
         object.__setattr__(self, "seed", int(self.seed))
+
+        if isinstance(self.fa_rep_ramp, (str, bytes)) or not isinstance(
+            self.fa_rep_ramp, Sequence
+        ):
+            raise TypeError(
+                f"fa_rep_ramp must be a non-empty sequence of floats, got {type(self.fa_rep_ramp).__name__}."
+            )
+        ramp: list[float] = []
+        for idx, raw_val in enumerate(self.fa_rep_ramp):
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(raw_val)
+            ):
+                raise ValueError(
+                    f"fa_rep_ramp[{idx}] must be a finite number, got {raw_val!r}."
+                )
+            fval = float(raw_val)
+            if not (0.0 < fval <= 1.0):
+                raise ValueError(
+                    f"fa_rep_ramp[{idx}] must be in (0.0, 1.0], got {fval!r}."
+                )
+            ramp.append(fval)
+        if not ramp:
+            raise ValueError("fa_rep_ramp must be non-empty.")
+        if abs(ramp[-1] - 1.0) > 1e-6:
+            raise ValueError(
+                f"fa_rep_ramp final entry must be 1.0 (within 1e-6), got {ramp[-1]!r}."
+            )
+        object.__setattr__(self, "fa_rep_ramp", tuple(ramp))
+        object.__setattr__(
+            self,
+            "perturbation_sigma_angstrom",
+            _validate_non_negative_float(
+                self.perturbation_sigma_angstrom, "perturbation_sigma_angstrom"
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -697,6 +784,185 @@ class _RestrainedCartesianSfxnNetwork(torch.nn.Module):
         return attr.evolve(self.pose_stack, coords=coords)
 
 
+def _minimize_pose_stack_restrained(
+    *,
+    sfxn: Any,
+    pose_stack: Any,
+    coord_mask: torch.Tensor,
+    restraints: CaPairRestraints,
+    frame_indices: torch.Tensor,
+    ca_atom_indices_2d: torch.Tensor,
+    config: Phase2Config,
+) -> Any:
+    network = _RestrainedCartesianSfxnNetwork(
+        sfxn=sfxn,
+        pose_stack=pose_stack,
+        coord_mask=coord_mask,
+        restraints=restraints,
+        frame_indices=frame_indices,
+        ca_atom_indices=ca_atom_indices_2d,
+    )
+    return _run_min(
+        network,
+        optimizer_cls=LBFGS_Armijo,
+        optimizer_kwargs={
+            "max_iter": config.max_min_iter,
+            "atol": config.convergence_tol,
+        },
+        per_pose=True,
+    )
+
+
+def _resolve_batch_size(
+    *,
+    max_n_pose_atoms: int,
+    config: Phase2Config,
+    target_device: torch.device,
+) -> int:
+    if config.max_poses_per_batch is not None:
+        return config.max_poses_per_batch
+    vram_bytes: int | None = None
+    if target_device.type == "cuda":
+        vram_bytes = int(torch.cuda.get_device_properties(target_device).total_memory)
+    return recommend_max_poses_per_batch(
+        n_atoms=max(1, max_n_pose_atoms),
+        vram_bytes=vram_bytes,
+    )
+
+
+def evaluate_pose_stack_energies(
+    pose_stack: Any,
+    device: torch.device,
+    *,
+    sfxn: Any = None,
+    batch_size: int | None = None,
+) -> tuple[float, ...]:
+    """Evaluate unmasked full-weight beta2016 energies in float64 across pose chunks."""
+    target_device = _coerce_device(device)
+    if getattr(pose_stack, "device", None) != target_device:
+        raise ValueError(
+            f"pose_stack is on {getattr(pose_stack, 'device', None)}, expected {target_device}."
+        )
+    n_frames = int(pose_stack.n_poses)
+    if n_frames < 1:
+        raise ValueError("pose_stack must contain at least one pose (n_poses >= 1).")
+
+    chunk_size = (
+        _validate_int(batch_size, "batch_size", min_val=1)
+        if batch_size is not None
+        else _resolve_batch_size(
+            max_n_pose_atoms=int(pose_stack.max_n_pose_atoms),
+            config=Phase2Config(),
+            target_device=target_device,
+        )
+    )
+    eval_sfxn = (
+        sfxn
+        if sfxn is not None
+        else _score_function_for_pbt(pose_stack.packed_block_types, target_device)
+    )
+
+    def _score_sub_stack(sub_ps: Any) -> list[float]:
+        wpsm = eval_sfxn.render_whole_pose_scoring_module(sub_ps, cuda_graph=False)
+        if hasattr(wpsm, "_cpu_pair_shards"):
+            wpsm._cpu_pair_shards = 0
+        with torch.no_grad():
+            energies = wpsm(sub_ps.coords.detach().to(dtype=torch.float64)).detach()
+        return [float(val) for val in energies.tolist()]
+
+    if n_frames <= chunk_size:
+        return tuple(_score_sub_stack(pose_stack))
+
+    all_energies: list[float] = []
+    for start in range(0, n_frames, chunk_size):
+        stop = min(start + chunk_size, n_frames)
+        sub_ps = (
+            pose_stack.split(start)
+            if stop - start == 1
+            else PoseStackBuilder.from_poses(
+                [pose_stack.split(idx) for idx in range(start, stop)],
+                device=target_device,
+            )
+        )
+        all_energies.extend(_score_sub_stack(sub_ps))
+    return tuple(all_energies)
+
+
+def settle_pose_stack(
+    prepared: PreparedComplex,
+    coords: torch.Tensor,
+    config: Phase2Config,
+    device: torch.device,
+) -> Any:
+    """Build a PoseStack from [A, 3] or [N, A, 3] coords and run Ca-Ca-restrained minimization."""
+    if not isinstance(config, Phase2Config):
+        raise TypeError(f"config must be a Phase2Config, got {type(config).__name__}.")
+    target_device = _coerce_device(device)
+    init_ps = build_pose_stack_from_prepared(prepared, coords, target_device)
+    if config.max_min_iter <= 0:
+        return init_ps
+
+    pbt = init_ps.packed_block_types
+    sfxn = _score_function_for_pbt(pbt, target_device)
+    bt_meta = _build_block_type_metadata(pbt, target_device)
+    atom_block_idx, _ = _map_pose_atoms_to_blocks(init_ps, bt_meta)
+    coord_mask = atom_block_idx >= 0
+    if not bool(coord_mask.any().item()):
+        return init_ps
+
+    ca_block_indices, wt_ca_atom_indices = _extract_ca_anchors(init_ps, prepared, bt_meta)
+    all_blocks = frozenset(range(init_ps.max_n_blocks))
+    restraints = CaPairRestraints.from_reference_coords(
+        ref_coords=init_ps.coords,
+        ca_atom_indices=wt_ca_atom_indices,
+        ca_block_indices=ca_block_indices,
+        shell_indices=all_blocks,
+        max_distance=config.restraint_max_distance,
+        coord_dev=config.restraint_coord_dev,
+        weight=config.restraint_weight,
+    )
+    frame_tensor = torch.arange(init_ps.n_poses, dtype=torch.long, device=target_device)
+    batch_size = _resolve_batch_size(
+        max_n_pose_atoms=init_ps.max_n_pose_atoms,
+        config=config,
+        target_device=target_device,
+    )
+    if init_ps.n_poses <= batch_size:
+        ca_atom_indices_2d = _pose_ca_atom_indices(init_ps, ca_block_indices, bt_meta)
+        return _minimize_pose_stack_restrained(
+            sfxn=sfxn,
+            pose_stack=init_ps,
+            coord_mask=coord_mask,
+            restraints=restraints,
+            frame_indices=frame_tensor,
+            ca_atom_indices_2d=ca_atom_indices_2d,
+            config=config,
+        )
+
+    settled_chunks = []
+    for start in range(0, init_ps.n_poses, batch_size):
+        stop = min(start + batch_size, init_ps.n_poses)
+        sub_ps = PoseStackBuilder.from_poses(
+            [init_ps.split(idx) for idx in range(start, stop)],
+            device=target_device,
+        )
+        sub_atom_block_idx, _ = _map_pose_atoms_to_blocks(sub_ps, bt_meta)
+        sub_coord_mask = sub_atom_block_idx >= 0
+        sub_ca_atom_indices_2d = _pose_ca_atom_indices(sub_ps, ca_block_indices, bt_meta)
+        settled_chunks.append(
+            _minimize_pose_stack_restrained(
+                sfxn=sfxn,
+                pose_stack=sub_ps,
+                coord_mask=sub_coord_mask,
+                restraints=restraints,
+                frame_indices=frame_tensor[start:stop],
+                ca_atom_indices_2d=sub_ca_atom_indices_2d,
+                config=config,
+            )
+        )
+    return PoseStackBuilder.from_poses(settled_chunks, device=target_device)
+
+
 def _compute_exterior_drift(
     min_pose_stack: Any,
     wt_pose_stack: Any,
@@ -711,17 +977,23 @@ def _compute_exterior_drift(
     batch_size = min_pose_stack.n_poses
     local_a = torch.arange(max_ext_atoms_per_block, dtype=torch.long, device=device)
 
+    frame_valid_mask = (
+        valid_ext_atom_mask.unsqueeze(0).expand(batch_size, -1, -1)
+        if valid_ext_atom_mask.ndim == 2
+        else valid_ext_atom_mask[frame_indices_tensor]
+    )
     mut_offsets = min_pose_stack.block_coord_offset64[:, ext_block_indices]
-    mut_atom_ids = (mut_offsets.unsqueeze(-1) + local_a.view(1, 1, -1))[:, valid_ext_atom_mask]
-    batch_rows = torch.arange(batch_size, dtype=torch.long, device=device).unsqueeze(1)
-    mut_ext_coords = min_pose_stack.coords[batch_rows, mut_atom_ids]
-
+    mut_atom_ids_3d = mut_offsets.unsqueeze(-1) + local_a.view(1, 1, -1)
     wt_offsets = wt_pose_stack.block_coord_offset64[frame_indices_tensor][:, ext_block_indices]
-    wt_atom_ids = (wt_offsets.unsqueeze(-1) + local_a.view(1, 1, -1))[:, valid_ext_atom_mask]
-    wt_ext_coords = wt_pose_stack.coords[frame_indices_tensor.unsqueeze(1), wt_atom_ids]
+    wt_atom_ids_3d = wt_offsets.unsqueeze(-1) + local_a.view(1, 1, -1)
 
-    if mut_ext_coords.numel() == 0:
+    batch_idx, _, _ = torch.nonzero(frame_valid_mask, as_tuple=True)
+    if batch_idx.numel() == 0:
         return 0.0
+    mut_ext_coords = min_pose_stack.coords[batch_idx, mut_atom_ids_3d[frame_valid_mask]]
+    wt_ext_coords = wt_pose_stack.coords[
+        frame_indices_tensor[batch_idx], wt_atom_ids_3d[frame_valid_mask]
+    ]
     return float((mut_ext_coords - wt_ext_coords).abs().max().item())
 
 
@@ -772,6 +1044,40 @@ def _build_packer_task_for_chunk(
     return task
 
 
+def _perturb_shell_atoms(
+    pose_stack: Any,
+    bt_meta: _BlockTypeMetadata,
+    shell_block_mask: torch.Tensor,
+    frame_indices: Sequence[int],
+    *,
+    seed: int,
+    sigma_angstrom: float,
+) -> Any:
+    """Add deterministic per-frame Gaussian noise strictly to shell real atoms."""
+    device = pose_stack.device
+    atom_block_idx, _ = _map_pose_atoms_to_blocks(pose_stack, bt_meta)
+    shell_atom_mask = (atom_block_idx >= 0) & shell_block_mask[atom_block_idx.clamp_min(0)]
+    perturbed_coords = pose_stack.coords.clone()
+    for p_idx, frame_idx in enumerate(frame_indices):
+        shell_atoms_p = torch.nonzero(shell_atom_mask[p_idx], as_tuple=False).squeeze(-1)
+        if shell_atoms_p.numel() == 0:
+            continue
+        gen = torch.Generator(device=device).manual_seed(int(seed) + int(frame_idx))
+        noise = (
+            torch.randn(
+                (shell_atoms_p.numel(), 3),
+                generator=gen,
+                device=device,
+                dtype=perturbed_coords.dtype,
+            )
+            * sigma_angstrom
+        )
+        perturbed_coords[p_idx, shell_atoms_p] = (
+            perturbed_coords[p_idx, shell_atoms_p] + noise
+        )
+    return attr.evolve(pose_stack, coords=perturbed_coords)
+
+
 def _evaluate_branch_chunks(
     tasks: Sequence[tuple[int, MutationSet | None]],
     *,
@@ -796,6 +1102,8 @@ def _evaluate_branch_chunks(
     bound_chunks: list[torch.Tensor] = []
     unbound_chunks: list[torch.Tensor] = []
     max_drift = 0.0
+    fa_rep_start = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+    adjust_fa_rep = len(config.fa_rep_ramp) > 1 or config.fa_rep_ramp[0] != 1.0
 
     for start in range(0, len(tasks), batch_size):
         stop = min(start + batch_size, len(tasks))
@@ -807,49 +1115,82 @@ def _evaluate_branch_chunks(
             [wt_split_frames[f_idx] for f_idx in chunk_frame_indices],
             device=device,
         )
-        packer_task = _build_packer_task_for_chunk(
-            chunk_init_ps=chunk_init_ps,
-            sfxn=sfxn,
-            prepared=prepared,
-            shell_block_mask=shell_block_mask,
-            chunk_mut_sets=chunk_mut_sets,
-            has_nucleic_acids=has_nucleic_acids,
-        )
-        packed_ps = _pack_poses_deterministically(
-            chunk_init_ps,
-            sfxn,
-            packer_task,
-            base_seed=config.seed,
-            frame_indices=chunk_frame_indices,
-        )
-
-        atom_block_idx, _ = _map_pose_atoms_to_blocks(packed_ps, bt_meta)
-        real_atom_mask = atom_block_idx >= 0
-        safe_block_idx = atom_block_idx.clamp_min(0)
-        coord_mask = real_atom_mask & shell_block_mask[safe_block_idx]
+        if config.perturbation_sigma_angstrom > 0.0:
+            init_bt_meta = (
+                bt_meta
+                if chunk_init_ps.packed_block_types is ensemble_pose_stack.packed_block_types
+                else _build_block_type_metadata(chunk_init_ps.packed_block_types, device)
+            )
+            chunk_init_ps = _perturb_shell_atoms(
+                chunk_init_ps,
+                init_bt_meta,
+                shell_block_mask,
+                chunk_frame_indices,
+                seed=config.seed,
+                sigma_angstrom=config.perturbation_sigma_angstrom,
+            )
 
         frame_tensor = torch.tensor(chunk_frame_indices, dtype=torch.long, device=device)
-        if config.max_min_iter > 0 and bool(coord_mask.any().item()):
-            ca_atom_indices_2d = _pose_ca_atom_indices(packed_ps, ca_block_indices, bt_meta)
-            network = _RestrainedCartesianSfxnNetwork(
-                sfxn=sfxn,
-                pose_stack=packed_ps,
-                coord_mask=coord_mask,
-                restraints=restraints,
-                frame_indices=frame_tensor,
-                ca_atom_indices=ca_atom_indices_2d,
-            )
-            min_ps = _run_min(
-                network,
-                optimizer_cls=LBFGS_Armijo,
-                optimizer_kwargs={
-                    "max_iter": config.max_min_iter,
-                    "atol": config.convergence_tol,
-                },
-                per_pose=True,
-            )
-        else:
-            min_ps = packed_ps
+        current_ps = chunk_init_ps
+        real_atom_mask: torch.Tensor | None = None
+        safe_block_idx: torch.Tensor | None = None
+        try:
+            for stage_idx, frac in enumerate(config.fa_rep_ramp):
+                if adjust_fa_rep:
+                    sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start * frac)
+                stage_mut_sets: Sequence[MutationSet | None] = (
+                    chunk_mut_sets
+                    if stage_idx == 0
+                    else [None] * len(chunk_frame_indices)
+                )
+                stage_seed = config.seed + stage_idx * 10_007
+                packer_task = _build_packer_task_for_chunk(
+                    chunk_init_ps=current_ps,
+                    sfxn=sfxn,
+                    prepared=prepared,
+                    shell_block_mask=shell_block_mask,
+                    chunk_mut_sets=stage_mut_sets,
+                    has_nucleic_acids=has_nucleic_acids,
+                )
+                packed_ps = _pack_poses_deterministically(
+                    current_ps,
+                    sfxn,
+                    packer_task,
+                    base_seed=stage_seed,
+                    frame_indices=chunk_frame_indices,
+                )
+
+                pack_bt_meta = (
+                    bt_meta
+                    if packed_ps.packed_block_types is ensemble_pose_stack.packed_block_types
+                    else _build_block_type_metadata(packed_ps.packed_block_types, device)
+                )
+                atom_block_idx, _ = _map_pose_atoms_to_blocks(packed_ps, pack_bt_meta)
+                real_atom_mask = atom_block_idx >= 0
+                safe_block_idx = atom_block_idx.clamp_min(0)
+                coord_mask = real_atom_mask & shell_block_mask[safe_block_idx]
+
+                if config.max_min_iter > 0 and bool(coord_mask.any().item()):
+                    ca_atom_indices_2d = _pose_ca_atom_indices(
+                        packed_ps, ca_block_indices, pack_bt_meta
+                    )
+                    current_ps = _minimize_pose_stack_restrained(
+                        sfxn=sfxn,
+                        pose_stack=packed_ps,
+                        coord_mask=coord_mask,
+                        restraints=restraints,
+                        frame_indices=frame_tensor,
+                        ca_atom_indices_2d=ca_atom_indices_2d,
+                        config=config,
+                    )
+                else:
+                    current_ps = packed_ps
+        finally:
+            if adjust_fa_rep:
+                sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start)
+
+        min_ps = current_ps
+        assert real_atom_mask is not None and safe_block_idx is not None
 
         drift = _compute_exterior_drift(
             min_pose_stack=min_ps,
@@ -1025,13 +1366,27 @@ def _validate_inputs(
             f"match PreparedComplex block count ({len(prepared.numbering_map)})."
         )
     if ensemble_pose_stack.n_poses > 1:
-        first_bt = ensemble_pose_stack.block_type_ind64[0:1].expand_as(
-            ensemble_pose_stack.block_type_ind64
-        )
-        if not torch.equal(ensemble_pose_stack.block_type_ind64, first_bt):
-            raise ValueError(
-                "All frames in ensemble_pose_stack must share identical block_type_ind64 topology."
-            )
+        bt_ind = ensemble_pose_stack.block_type_ind64
+        first_bt = bt_ind[0:1].expand_as(bt_ind)
+        if not torch.equal(bt_ind, first_bt):
+            if not torch.equal(bt_ind >= 0, first_bt >= 0):
+                raise ValueError(
+                    "All frames in ensemble_pose_stack must share identical per-block chemical name3 topology."
+                )
+            pbt = ensemble_pose_stack.packed_block_types
+            active_bts = pbt.active_block_types
+            bt_ind_cpu = bt_ind.detach().to(device="cpu").tolist()
+            ref_name3 = [
+                None if idx < 0 else active_bts[idx].name3 for idx in bt_ind_cpu[0]
+            ]
+            for frame_row in bt_ind_cpu[1:]:
+                frame_name3 = [
+                    None if idx < 0 else active_bts[idx].name3 for idx in frame_row
+                ]
+                if frame_name3 != ref_name3:
+                    raise ValueError(
+                        "All frames in ensemble_pose_stack must share identical per-block chemical name3 topology."
+                    )
     if not prepared.paratope_block_indices or not prepared.antigen_block_indices:
         raise ValidationError(
             "PreparedComplex must contain non-empty paratope and antigen block sets.",
@@ -1058,34 +1413,120 @@ def _validate_inputs(
     supported_name3 = {bt.name3 for bt in pbt.active_block_types}
     n_allowed, allowed_bts, _ = PackerPalette().block_types_from_original(
         pbt,
-        ensemble_pose_stack.block_type_ind64[0:1],
+        ensemble_pose_stack.block_type_ind64,
     )
+    n_allowed_cpu = n_allowed.detach().to(device="cpu").tolist()
+    allowed_bts_cpu = allowed_bts.detach().to(device="cpu").tolist()
+    bt_ind_cpu = ensemble_pose_stack.block_type_ind64.detach().to(device="cpu").tolist()
+    active_bts = pbt.active_block_types
+    n_poses = ensemble_pose_stack.n_poses
+
+    checked_targets: set[tuple[int, str]] = set()
     for mut_set in mutation_sets:
         for mut in mut_set.mutations:
             b_idx = prepared.numbering_map.to_index(mut.residue_id)
             target_name3 = mut.mut_block.upper()
+            check_key = (b_idx, target_name3)
+            if check_key in checked_targets:
+                continue
+            checked_targets.add(check_key)
+
             rid_str = mut.residue_id.format()
             if target_name3 not in supported_name3:
                 raise ValidationError(
                     f"Unsupported mutant block '{target_name3}' at {rid_str}.",
                     hint="Specify a standard amino-acid or database-supported chemical block.",
                 )
-            n_choices = int(n_allowed[0, b_idx].item())
-            allowed_indices = allowed_bts[0, b_idx, :n_choices].tolist()
-            allowed_name3s = {
-                pbt.active_block_types[idx].name3 for idx in allowed_indices if idx >= 0
-            }
-            if target_name3 not in allowed_name3s:
-                orig_bt_idx = int(ensemble_pose_stack.block_type_ind64[0, b_idx].item())
-                orig_name = (
-                    pbt.active_block_types[orig_bt_idx].name
-                    if orig_bt_idx >= 0
-                    else prepared.block_types[b_idx]
+            for p_idx in range(n_poses):
+                n_choices = max(0, int(n_allowed_cpu[p_idx][b_idx]))
+                allowed_indices = allowed_bts_cpu[p_idx][b_idx][:n_choices]
+                allowed_name3s = {
+                    active_bts[idx].name3 for idx in allowed_indices if idx >= 0
+                }
+                if target_name3 not in allowed_name3s:
+                    orig_bt_idx = int(bt_ind_cpu[p_idx][b_idx])
+                    orig_name = (
+                        active_bts[orig_bt_idx].name
+                        if orig_bt_idx >= 0
+                        else prepared.block_types[b_idx]
+                    )
+                    raise ValidationError(
+                        f"Target mutant block '{target_name3}' is not packable at {rid_str} ({orig_name}).",
+                        hint=f"Allowed packable block types at {rid_str}: {sorted(allowed_name3s)}.",
+                    )
+
+
+def _resolve_shell_groups_for_ensemble(
+    *,
+    ensemble_pose_stack: Any,
+    prepared: PreparedComplex,
+    mutation_sets: Sequence[MutationSet],
+    atom_block_idx: torch.Tensor,
+    is_heavy: torch.Tensor,
+    shell_radius: float,
+) -> list[ShellGroup]:
+    """Group mutations by shared neighborhood shell across potentially tautomer-varying frames."""
+    n_frames = ensemble_pose_stack.n_poses
+    heavy_mask_0 = is_heavy[0]
+    heavy_block_idx_0 = atom_block_idx[0, heavy_mask_0]
+
+    heavy_coords: torch.Tensor | None = None
+    if n_frames == 1 or bool(
+        (is_heavy == heavy_mask_0.unsqueeze(0)).all().item()
+        and (atom_block_idx == atom_block_idx[0:1]).all().item()
+    ):
+        heavy_coords = ensemble_pose_stack.coords[:, heavy_mask_0, :]
+    else:
+        per_frame_heavy_coords: list[torch.Tensor] = []
+        for f_idx in range(n_frames):
+            f_mask = is_heavy[f_idx]
+            if not torch.equal(atom_block_idx[f_idx, f_mask], heavy_block_idx_0):
+                per_frame_heavy_coords = []
+                break
+            per_frame_heavy_coords.append(ensemble_pose_stack.coords[f_idx, f_mask, :])
+        if per_frame_heavy_coords:
+            heavy_coords = torch.stack(per_frame_heavy_coords, dim=0)
+
+    if heavy_coords is not None:
+        return group_mutations_by_shell(
+            mutation_sets=mutation_sets,
+            numbering_map=prepared.numbering_map,
+            heavy_coords=heavy_coords,
+            heavy_block_idx=heavy_block_idx_0,
+            radius_angstrom=shell_radius,
+        )
+
+    per_frame_data = [
+        (
+            ensemble_pose_stack.coords[f_idx, is_heavy[f_idx], :],
+            atom_block_idx[f_idx, is_heavy[f_idx]],
+        )
+        for f_idx in range(n_frames)
+    ]
+    shell_cache: dict[frozenset[int], frozenset[int]] = {}
+    grouped: dict[frozenset[int], list[MutationSet]] = {}
+    for mut_set in mutation_sets:
+        target_indices = tuple(
+            prepared.numbering_map.to_index(mut.residue_id) for mut in mut_set.mutations
+        )
+        target_key = frozenset(target_indices)
+        shell = shell_cache.get(target_key)
+        if shell is None:
+            union_blocks: set[int] = set()
+            for f_coords, f_block_idx in per_frame_data:
+                union_blocks |= resolve_shell(
+                    heavy_coords=f_coords,
+                    heavy_block_idx=f_block_idx,
+                    target_block_indices=target_indices,
+                    radius_angstrom=shell_radius,
                 )
-                raise ValidationError(
-                    f"Target mutant block '{target_name3}' is not packable at {rid_str} ({orig_name}).",
-                    hint=f"Allowed packable block types at {rid_str}: {sorted(allowed_name3s)}.",
-                )
+            shell = frozenset(union_blocks)
+            shell_cache[target_key] = shell
+        grouped.setdefault(shell, []).append(mut_set)
+    return [
+        ShellGroup(shell_indices=shell, mutation_sets=tuple(items))
+        for shell, items in grouped.items()
+    ]
 
 
 def score_phase2_ensemble(
@@ -1112,12 +1553,7 @@ def score_phase2_ensemble(
         return [], Phase2Stats(wt_shell_evaluations=0, max_abs_exterior_drift=0.0)
 
     pbt = ensemble_pose_stack.packed_block_types
-    param_db = _PARAM_DB_BY_PBT_ID.get(id(pbt))
-    sfxn = (
-        tmol.beta2016_score_function(param_db=param_db, device=target_device)
-        if param_db is not None
-        else tmol.beta2016_score_function(device=target_device)
-    )
+    sfxn = _score_function_for_pbt(pbt, target_device)
     score_type_names = [st.name for st in sfxn.all_score_types()]
     active_term_indices = [
         idx for idx, name in enumerate(score_type_names) if name != "constraint"
@@ -1126,37 +1562,41 @@ def score_phase2_ensemble(
         idx for idx in active_term_indices if score_type_names[idx] not in _INTRA_ONLY_SCORE_TYPES
     ]
 
-    vram_bytes: int | None = None
-    if target_device.type == "cuda":
-        vram_bytes = int(torch.cuda.get_device_properties(target_device).total_memory)
-    batch_size = (
-        config.max_poses_per_batch
-        if config.max_poses_per_batch is not None
-        else recommend_max_poses_per_batch(
-            n_atoms=max(1, ensemble_pose_stack.max_n_pose_atoms),
-            vram_bytes=vram_bytes,
-        )
+    batch_size = _resolve_batch_size(
+        max_n_pose_atoms=ensemble_pose_stack.max_n_pose_atoms,
+        config=config,
+        target_device=target_device,
     )
 
     n_frames = ensemble_pose_stack.n_poses
     n_blocks = ensemble_pose_stack.max_n_blocks
     bt_meta = _build_block_type_metadata(pbt, target_device)
     atom_block_idx, is_heavy = _map_pose_atoms_to_blocks(ensemble_pose_stack, bt_meta)
-    heavy_mask_0 = is_heavy[0]
-    heavy_coords = ensemble_pose_stack.coords[:, heavy_mask_0, :]
-    heavy_block_idx = atom_block_idx[0, heavy_mask_0]
-
-    shell_groups = group_mutations_by_shell(
+    shell_groups = _resolve_shell_groups_for_ensemble(
+        ensemble_pose_stack=ensemble_pose_stack,
+        prepared=prepared,
         mutation_sets=mutation_sets,
-        numbering_map=prepared.numbering_map,
-        heavy_coords=heavy_coords,
-        heavy_block_idx=heavy_block_idx,
-        radius_angstrom=config.shell_radius,
+        atom_block_idx=atom_block_idx,
+        is_heavy=is_heavy,
+        shell_radius=config.shell_radius,
     )
 
     ca_block_indices, wt_ca_atom_indices = _extract_ca_anchors(
         ensemble_pose_stack, prepared, bt_meta
     )
+    wt_ca_atom_indices_2d = _pose_ca_atom_indices(
+        ensemble_pose_stack, ca_block_indices, bt_meta
+    )
+    if bool((wt_ca_atom_indices_2d == wt_ca_atom_indices.unsqueeze(0)).all().item()):
+        restraint_ref_coords = ensemble_pose_stack.coords
+        restraint_ca_atom_indices = wt_ca_atom_indices
+    else:
+        batch_rows = torch.arange(n_frames, dtype=torch.long, device=target_device).unsqueeze(1)
+        restraint_ref_coords = ensemble_pose_stack.coords[batch_rows, wt_ca_atom_indices_2d]
+        restraint_ca_atom_indices = torch.arange(
+            ca_block_indices.numel(), dtype=torch.long, device=target_device
+        )
+
     antigen_block_mask = torch.zeros((n_blocks,), dtype=torch.bool, device=target_device)
     if prepared.antigen_block_indices:
         antigen_block_mask[sorted(prepared.antigen_block_indices)] = True
@@ -1184,17 +1624,19 @@ def score_phase2_ensemble(
         ext_blocks = ~shell_block_mask & (ensemble_pose_stack.block_type_ind64[0] >= 0)
         ext_block_indices = torch.nonzero(ext_blocks, as_tuple=False).squeeze(-1)
         if ext_block_indices.numel() > 0:
-            n_at_ext = ensemble_pose_stack.n_ats_per_block[0, ext_block_indices]
+            n_at_ext = ensemble_pose_stack.n_ats_per_block[:, ext_block_indices]
             max_ext_atoms_per_block = int(n_at_ext.max().item())
             local_a = torch.arange(max_ext_atoms_per_block, dtype=torch.long, device=target_device)
-            valid_ext_atom_mask = local_a.unsqueeze(0) < n_at_ext.unsqueeze(1)
+            valid_ext_atom_mask = local_a.view(1, 1, -1) < n_at_ext.unsqueeze(-1)
         else:
             max_ext_atoms_per_block = 0
-            valid_ext_atom_mask = torch.empty((0, 0), dtype=torch.bool, device=target_device)
+            valid_ext_atom_mask = torch.empty(
+                (n_frames, 0, 0), dtype=torch.bool, device=target_device
+            )
 
         restraints = CaPairRestraints.from_reference_coords(
-            ref_coords=ensemble_pose_stack.coords,
-            ca_atom_indices=wt_ca_atom_indices,
+            ref_coords=restraint_ref_coords,
+            ca_atom_indices=restraint_ca_atom_indices,
             ca_block_indices=ca_block_indices,
             shell_indices=shell_group.shell_indices,
             max_distance=config.restraint_max_distance,
