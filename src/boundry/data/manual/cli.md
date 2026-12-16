@@ -6,7 +6,7 @@ All commands support clean `stdout`/`stderr` separation and emit zero ANSI escap
 
 Print packaged Markdown documentation to `stdout`.
 
-- `topic` (optional, default `overview`): One of `overview`, `cli`, `protocols`, `benchmarks`, `schemas`.
+- `topic` (optional, default `overview`): One of `overview`, `cli`, `protocols`, `workflows`, `benchmarks`, `schemas`.
 - Unknown topics print the valid topic list to `stderr` and exit with code `2`.
 
 ## `boundry runtime`
@@ -89,6 +89,98 @@ boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW --chec
 boundry score complex.pdb --paratope H --antigen A --mutations mutations.txt --hetatm-policy warn_and_strip --output results.json --json
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW --protocol C-pre --num-frames 10 --cache-dir ./cache --seed 0 --gam none --json
 ```
+
+## `boundry optimize`
+
+Run Mode 2 multi-round beam-search affinity optimization (or CPU preflight with `--check`). See `boundry manual workflows` for `ProposalGenerator`, two-stage epistasis, liability/stability guardrails, and lossless lead materialization details.
+
+```text
+boundry optimize STRUCTURE \
+  --paratope CHAINS \
+  --antigen CHAINS \
+  [--positions RES_IDS] \
+  [--design-radius 6.0] \
+  [--allowed-aas AAS] \
+  [--rounds 3] \
+  [--beam-width 4] \
+  [--mutations-per-round 1] \
+  [--top-k-singles 15] \
+  [--max-stability-ddg 2.5] \
+  [--ucb-lambda 0.0] \
+  [--require-improvement|--no-require-improvement] \
+  [--reanchor-every N] \
+  [--lead-materialization parent_backbone_relax|medoid_frame] \
+  [--exclude-unpaired-cys|--allow-unpaired-cys] \
+  [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
+  [--exclude-pro-in-helix|--allow-pro-in-helix] \
+  [--protocol single_frame] \
+  [--num-frames N] \
+  [--max-min-iter 200] \
+  [--cache-dir DIR] \
+  [--output-dir DIR] \
+  [--gam auto|none|PATH] \
+  [--gam-split ab_bind] \
+  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--allow-interface-breaks] \
+  [--device DEVICE] \
+  [--seed 0] \
+  [--check] \
+  [--json]
+```
+
+### Key Flags
+
+- `--positions`: Explicit residue IDs (`<chain>:<resseq>[<icode>]`, comma-separated or repeated). Auto-selects paratope contacts within `--design-radius` (default `6.0 A`) if omitted.
+- `--allowed-aas`: Comma-separated or repeated canonical 1-letter or 3-letter amino acids (default: all 20 standard AAs).
+- `--rounds` / `--beam-width`: Number of rounds (default `3`) and leads kept per round (default `4`).
+- `--mutations-per-round` / `--top-k-singles`: `1` runs single-site saturation; `>= 2` runs Stage-1 single-site saturation followed by Stage-2 combinations of the top `--top-k-singles` (default `15`) stability-passing singles.
+- `--max-stability-ddg` / `--ucb-lambda`: Unbound monomer stability ceiling in REU (default `2.5`) and SEM penalty multiplier (default `0.0`).
+- `--require-improvement / --no-require-improvement`: Require incremental improvement over the parent lead (default `--require-improvement`, halting early if none improve).
+- `--reanchor-every`: Optional round interval to re-score winning cumulative mutations directly against Round-0 WT.
+- `--lead-materialization`: `parent_backbone_relax` (default) or `medoid_frame`.
+- Liability filters: `--exclude-unpaired-cys/--allow-unpaired-cys` (default exclude), `--exclude-n-glycan-motif/--allow-n-glycan-motif` (default exclude), `--exclude-pro-in-helix/--allow-pro-in-helix` (default allow).
+- `--output-dir`: Persists materialized lead PDBs, `round_history.parquet`, `round_history.csv`, and `summary.json` (when omitted, returned mutated leads report `structure_path: null`).
+- `--gam` / `--gam-split`: Defaults to `auto` / `ab_bind`; missing packaged GAM logs one `WARNING` to `stderr` and falls back to `ddg_raw`.
+
+## `boundry oracle-dataset`
+
+Stream one deterministic complex shard of Mode 3 Parquet/Arrow oracle data from a `.json`, `.jsonl`, or `.csv` manifest (or CPU preflight with `--check`).
+
+```text
+boundry oracle-dataset MANIFEST \
+  --output-dir DIR \
+  [--structures-dir DIR] \
+  [--protocol C-pre] \
+  [--num-frames N] \
+  [--max-min-iter 200] \
+  [--cache-dir DIR] \
+  [--shard-index 0] \
+  [--num-shards 1] \
+  [--allowed-aas AAS] \
+  [--exclude-unpaired-cys|--allow-unpaired-cys] \
+  [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
+  [--exclude-pro-in-helix|--allow-pro-in-helix] \
+  [--gam auto|none|PATH] \
+  [--gam-split ab_bind] \
+  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--allow-interface-breaks] \
+  [--on-complex-error record|raise] \
+  [--resume|--no-resume] \
+  [--device DEVICE] \
+  [--seed 0] \
+  [--check] \
+  [--json]
+```
+
+### Key Flags
+
+- `MANIFEST`: Path to `.json`, `.jsonl`, or `.csv` complex manifest.
+- `--output-dir`: Target directory for `parts/part_<complex_id>.parquet`, consolidated `shard_<i>_of_<N>.parquet`, `shard_<i>_summary.json`, and `errors_shard_<i>.jsonl`.
+- `--structures-dir`: Base directory for resolving relative `structure_path` entries (defaults to manifest parent directory).
+- `--shard-index` / `--num-shards`: Deterministic complex-level sharding (`0 <= shard_index < num_shards`).
+- `--allowed-aas` and liability flags (`--exclude-unpaired-cys/--allow-unpaired-cys`, `--exclude-n-glycan-motif/--allow-n-glycan-motif`, `--exclude-pro-in-helix/--allow-pro-in-helix`): Control saturation policies (`paratope_saturation`, `interface_saturation`); all three liability filters default to disabled (`--allow-*`) for unbiased oracle scans.
+- `--on-complex-error`: `record` (default, logs per-complex failures to `errors_shard_<i>.jsonl`) or `raise`.
+- `--resume / --no-resume`: Skip valid matching per-complex Parquet parts via footer metadata inspection (default `--resume`; conflicting `protocol_id` or `num_frames` raises exit `3`).
 
 ## `boundry benchmark`
 

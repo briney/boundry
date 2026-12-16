@@ -1,4 +1,4 @@
-# Boundry JSON & CSV Schemas
+# Boundry JSON, CSV, and Parquet/Arrow Schemas
 
 When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receives any warnings or structured error JSON.
 
@@ -80,6 +80,149 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 - `ddg_stability_raw`: Mean unbound monomer stability delta in REU (`E_unbound(mut) - E_unbound(wt)`).
 - `per_term_interface_deltas`: Per-term mean interface deltas excluding strictly intra-molecular/1-body terms and `constraint`.
 - `per_term_stability_deltas`: Per-term mean unbound stability deltas across all score types excluding `constraint`.
+
+## `OptimizePreflightReport` (`boundry optimize --check --json`)
+
+```json
+{
+  "structure_path": "complex.pdb",
+  "designable_positions": ["H:3"],
+  "first_round_single_candidates": 1,
+  "first_round_liability_filtered": 0,
+  "unique_shells": 1,
+  "rounds": 1,
+  "beam_width": 1,
+  "mutations_per_round": 1,
+  "recommended_max_poses_per_batch": 32,
+  "warnings": []
+}
+```
+
+## `OptimizeResult` (`boundry optimize --json` / `summary.json`)
+
+```json
+{
+  "best_lead": {
+    "lead_id": "round_1_lead_1",
+    "round_idx": 1,
+    "parent_lead_id": "round_0_wt",
+    "complex_spec": {
+      "structure_path": "opt_out/round_1/lead_1.pdb",
+      "paratope_chains": ["H"],
+      "antigen_chains": ["A"],
+      "crop_mode": "none",
+      "crop_radius_angstrom": null
+    },
+    "cumulative_mutations": {
+      "label": null,
+      "mutations": [
+        {
+          "residue_id": "H:3",
+          "chain": "H",
+          "resseq": 3,
+          "icode": "",
+          "wt_block": "ALA",
+          "mut_block": "TRP"
+        }
+      ]
+    },
+    "incremental_mutations": {
+      "label": null,
+      "mutations": [
+        {
+          "residue_id": "H:3",
+          "chain": "H",
+          "resseq": 3,
+          "icode": "",
+          "wt_block": "ALA",
+          "mut_block": "TRP"
+        }
+      ]
+    },
+    "cumulative_ddg": -1.42,
+    "incremental_ddg": -1.42,
+    "ranking_score": -1.42,
+    "ddg_raw": -1.42,
+    "ddg_gam": null,
+    "ddg_stability_raw": 0.35,
+    "ddg_std": 0.0,
+    "ddg_sem": 0.0,
+    "reanchored_ddg": null,
+    "structure_path": "opt_out/round_1/lead_1.pdb"
+  },
+  "final_beam": [],
+  "history": {
+    "rounds": [],
+    "records": []
+  },
+  "scoring_metric": "ddg_raw",
+  "halted_early": false,
+  "halt_reason": null,
+  "round_history_parquet_path": "opt_out/round_history.parquet",
+  "round_history_csv_path": "opt_out/round_history.csv",
+  "summary_json_path": "opt_out/summary.json"
+}
+```
+
+- `BeamLead.structure_path`: Path to the materialized PDB when `--output-dir` is set (or the Round-0 input structure when `round_idx == 0`), or `null` for unpersisted mutated leads when `--output-dir` is omitted.
+- `scoring_metric`: `"ddg_gam"` when a GAM model is active, else `"ddg_raw"`.
+- `round_history.parquet` / `round_history.csv` (`CandidateRecord` columns):
+  `round_idx`, `parent_lead_id`, `incremental_mutations`, `cumulative_mutations`, `ddg_raw`, `ddg_gam`, `ddg_stability_raw`, `ddg_std`, `ddg_sem`, `ddg_median`, `incremental_objective`, `cumulative_ddg`, `ranking_score`, `passed_stability`, `selected_for_beam`.
+
+## `OracleShardPreflight` (`boundry oracle-dataset --check --json`)
+
+```json
+{
+  "manifest_path": "manifest.json",
+  "total_complexes": 40,
+  "shard_complexes": 10,
+  "estimated_shard_mutations": 3800,
+  "protocol_id": "C-pre",
+  "num_frames": 10,
+  "shard_index": 0,
+  "num_shards": 4
+}
+```
+
+## `OracleShardSummary` (`boundry oracle-dataset --json` / `shard_<i>_summary.json`)
+
+```json
+{
+  "output_dir": "./oracle_out",
+  "shard_parquet_path": "./oracle_out/shard_0_of_4.parquet",
+  "shard_index": 0,
+  "num_shards": 4,
+  "completed_complexes": 10,
+  "skipped_complexes": 0,
+  "failed_complexes": 0,
+  "total_rows_written": 3800,
+  "part_paths": [
+    "./oracle_out/parts/part_complex_001.parquet"
+  ]
+}
+```
+
+## Mode 3 Oracle Parquet/Arrow Schema (`build_oracle_arrow_schema` / `ORACLE_COLUMN_NAMES`)
+
+Each `parts/part_<complex_id>.parquet` and consolidated `shard_<shard_index>_of_<num_shards>.parquet` file uses schema version `"1.0"` with 17 canonical Arrow columns:
+
+- `complex_id`: `string` (non-null)
+- `structure_path`: `string` (non-null)
+- `paratope_chains`: `list<string>` (non-null)
+- `antigen_chains`: `list<string>` (non-null)
+- `protocol_id`: `string` (non-null)
+- `num_frames`: `int32` (non-null)
+- `mutations`: `string` (non-null)
+- `mutation_list`: `list<string>` (non-null)
+- `num_mutations`: `int32` (non-null)
+- `ddg_raw`: `float64` (non-null)
+- `ddg_gam`: `float64` (nullable)
+- `ddg_stability_raw`: `float64` (non-null)
+- `ddg_std`: `float64` (non-null)
+- `ddg_sem`: `float64` (non-null)
+- `ddg_median`: `float64` (non-null)
+- `per_term_interface_deltas`: `map<string, float64>` (non-null; `tmol` `beta2016` names including `fa_ljatr`, `fa_ljrep`, `fa_elec`, `fa_sol`, `lk_ball`, `hbond`)
+- `per_term_stability_deltas`: `map<string, float64>` (non-null; `tmol` `beta2016` names including `fa_ljatr`, `fa_ljrep`, `dunbrack_rot`, `cart_lengths`)
 
 ## `BenchmarkShardPreflight` (`boundry benchmark run --check --json`)
 
