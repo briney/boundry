@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, replace
@@ -50,6 +51,13 @@ from boundry.ensembles.base import (
 from boundry.ensembles.openmm_md import OpenMMMdFastRelaxGenerator, OpenMMMdGenerator
 from boundry.ensembles.tmol_backrub import TmolBackrubGenerator
 from boundry.ensembles.tmol_fastrelax import TmolFastRelaxGenerator
+from boundry.scoring.gam import (
+    GamModel,
+    load_gam_artifact,
+    load_gam_from_path,
+    normalize_gam_protocol_id,
+    normalize_gam_split,
+)
 from boundry.scoring.phase2 import (
     Phase2Config,
     evaluate_pose_stack_energies,
@@ -58,6 +66,46 @@ from boundry.scoring.phase2 import (
     validate_phase2_mutation_targets,
 )
 from boundry.scoring.shell import group_mutations_by_shell
+
+_GAM_LOGGER = logging.getLogger("boundry.scoring.gam")
+
+
+def _resolve_gam_model(
+    gam: GamModel | Path | str | None,
+    *,
+    proto_cfg: ProtocolConfig,
+    gam_split: str,
+) -> tuple[GamModel | None, tuple[str, str] | None]:
+    """Validate and resolve GAM calibration input without emitting premature warnings."""
+    norm_split = normalize_gam_split(gam_split)
+
+    if gam is None:
+        return None, None
+    if isinstance(gam, GamModel):
+        return gam, None
+    if isinstance(gam, Path):
+        return load_gam_from_path(gam), None
+    if isinstance(gam, str):
+        cleaned = gam.strip()
+        if not cleaned:
+            raise ValidationError(
+                "gam specification cannot be empty.",
+                hint="Pass 'auto', 'none', or a path to a calibrated GAM JSON artifact.",
+            )
+        lowered = cleaned.lower()
+        if lowered == "none":
+            return None, None
+        if lowered == "auto":
+            protocol_id = normalize_gam_protocol_id(proto_cfg)
+            model = load_gam_artifact(protocol_id, norm_split)
+            if model is None:
+                return None, (protocol_id, norm_split)
+            return model, None
+        return load_gam_from_path(Path(cleaned)), None
+
+    raise TypeError(
+        f"gam must be a GamModel, Path, str, or None, got {type(gam).__name__}."
+    )
 
 
 def _detect_runtime_or_raise(device: str | torch.device | None) -> RuntimeInfo:
@@ -364,6 +412,8 @@ def score_mutations(
     hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT,
     allow_interface_breaks: bool = False,
     device: str | torch.device | None = None,
+    gam: GamModel | Path | str | None = "auto",
+    gam_split: str = "ab_bind",
 ) -> list[DdGResult]:
     """Prepare complex, generate or settle Phase-1 ensemble, and score via Phase 2."""
     config = Phase2Config() if phase2_config is None else phase2_config
@@ -372,6 +422,11 @@ def score_mutations(
             f"phase2_config must be a Phase2Config, got {type(config).__name__}."
         )
     proto_cfg = parse_protocol_config(protocol)
+    gam_model, missing_auto_gam = _resolve_gam_model(
+        gam,
+        proto_cfg=proto_cfg,
+        gam_split=gam_split,
+    )
 
     effective_device = (
         device
@@ -405,6 +460,15 @@ def score_mutations(
             )
             return results
         return []
+
+    if missing_auto_gam is not None:
+        proto_id, split_id = missing_auto_gam
+        _GAM_LOGGER.warning(
+            "No calibrated GAM artifact found for protocol '%s' and split '%s'; "
+            "leaving ddg_gam=None. Pass --gam none (gam='none') to suppress this warning.",
+            proto_id,
+            split_id,
+        )
 
     if ensemble_pose_stack is not None:
         pose_stack = ensemble_pose_stack
@@ -442,4 +506,6 @@ def score_mutations(
         device=runtime.device,
         allow_interface_breaks=allow_interface_breaks,
     )
+    if gam_model is not None:
+        results = gam_model.apply_to_results(results)
     return results
