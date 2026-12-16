@@ -959,3 +959,193 @@ def test_optimize_interface_medoid_frame_materialization(
     )
     assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("H", 3))] == "TYR"
 
+
+def test_optimize_interface_rejects_duplicate_target_residue_in_programmatic_proposal_before_scoring(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class DuplicateResidueProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[MutationSet]:
+            return [
+                MutationSet(
+                    mutations=(
+                        Mutation(ResidueId("H", 3), "ALA", "TYR"),
+                        Mutation(ResidueId("H", 3), "ALA", "TRP"),
+                    )
+                )
+            ]
+
+    def _forbid_phase1(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Phase 1 must not execute for duplicate-residue proposals.")
+
+    def _forbid_phase2(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Phase 2 scoring must not execute for duplicate-residue proposals.")
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _forbid_phase1)
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _forbid_phase2)
+
+    with pytest.raises(ValidationError, match="Duplicate target residue H:3"):
+        optimize_interface(
+            spec,
+            OptimizeConfig(
+                rounds=1,
+                beam_width=1,
+                protocol="single_frame",
+                gam="none",
+                device="cpu",
+            ),
+            proposal_generator=DuplicateResidueProposer(),
+        )
+
+
+def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure_paths(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    class MultiRoundProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[str]:
+            if lead.round_idx == 0:
+                return ["H:A3Y"]
+            if lead.round_idx == 1:
+                return ["H:S1T"]
+            return ["H:Y2F"]
+
+    # Subcase A: normal 2-round completion with output_dir=None.
+    monkeypatch.setattr(
+        optimize_module,
+        "score_phase2_ensemble",
+        lambda *args, **kwargs: (
+            [
+                _make_ddg_result(ms, ddg_raw=-1.0, ddg_stability_raw=0.2)
+                for ms in kwargs["mutation_sets"]
+            ],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        ),
+    )
+    res_complete = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=2,
+            beam_width=1,
+            output_dir=None,
+            protocol="single_frame",
+            phase2_config=Phase2Config(max_min_iter=5),
+            gam="none",
+            device="cpu",
+        ),
+        proposal_generator=MultiRoundProposer(),
+    )
+
+    assert res_complete.halted_early is False
+    assert res_complete.best_lead.round_idx == 2
+    assert res_complete.best_lead.structure_path is None
+    assert res_complete.to_dict()["best_lead"]["structure_path"] is None
+    for lead in res_complete.final_beam:
+        assert lead.structure_path is None
+        assert lead.structure_path != spec.structure_path
+    for summary in res_complete.history.rounds:
+        for lead in summary.selected_leads:
+            assert lead.structure_path is None
+            assert lead.to_dict()["structure_path"] is None
+
+    # Subcase B: early halt on round 2 (round >= 2) with output_dir=None must not leak
+    # a deleted TemporaryDirectory path on Round-1 leads retained as final_beam / best_lead.
+    def _mock_score_halt_round2(
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        *,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        block_h3 = prepared.block_types[prepared.numbering_map.to_index(ResidueId("H", 3))]
+        ddg = -1.2 if block_h3 == "ALA" else 0.5
+        return (
+            [_make_ddg_result(ms, ddg_raw=ddg, ddg_stability_raw=0.2) for ms in mutation_sets],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        )
+
+    monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score_halt_round2)
+
+    res_halt_r2 = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=3,
+            beam_width=1,
+            require_improvement=True,
+            output_dir=None,
+            protocol="single_frame",
+            phase2_config=Phase2Config(max_min_iter=5),
+            gam="none",
+            device="cpu",
+        ),
+        proposal_generator=MultiRoundProposer(),
+    )
+
+    assert res_halt_r2.halted_early is True
+    assert res_halt_r2.halt_reason == "no_improving_candidates"
+    assert res_halt_r2.best_lead.round_idx == 1
+    assert res_halt_r2.best_lead.structure_path is None
+    assert res_halt_r2.to_dict()["best_lead"]["structure_path"] is None
+    for lead in res_halt_r2.final_beam:
+        assert lead.structure_path is None
+    for summary in res_halt_r2.history.rounds:
+        for lead in summary.selected_leads:
+            assert lead.structure_path is None
+
+    # Subcase C: early halt on round 1 with output_dir=None preserves WT structure_path.
+    monkeypatch.setattr(
+        optimize_module,
+        "score_phase2_ensemble",
+        lambda *args, **kwargs: (
+            [
+                _make_ddg_result(ms, ddg_raw=0.5, ddg_stability_raw=0.2)
+                for ms in kwargs["mutation_sets"]
+            ],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        ),
+    )
+    res_halt_r1 = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=2,
+            beam_width=1,
+            require_improvement=True,
+            output_dir=None,
+            protocol="single_frame",
+            phase2_config=Phase2Config(max_min_iter=5),
+            gam="none",
+            device="cpu",
+        ),
+        proposal_generator=MultiRoundProposer(),
+    )
+    assert res_halt_r1.halted_early is True
+    assert res_halt_r1.best_lead.round_idx == 0
+    assert res_halt_r1.best_lead.structure_path == spec.structure_path
+
+

@@ -167,7 +167,13 @@ def _complex_spec_to_dict(spec: ComplexSpec) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class BeamLead:
-    """Single active or completed affinity-optimization lead along a beam trajectory."""
+    """Single active or completed affinity-optimization lead along a beam trajectory.
+
+    ``structure_path`` holds the Round-0 input structure path when ``round_idx == 0``
+    or the materialized mutant PDB path when ``OptimizeConfig.output_dir`` is set.
+    Set ``OptimizeConfig.output_dir`` to persist materialized mutant lead PDBs on disk;
+    when ``output_dir`` is ``None``, returned mutated leads report ``structure_path=None``.
+    """
 
     lead_id: str
     round_idx: int
@@ -184,7 +190,7 @@ class BeamLead:
     ddg_std: float
     ddg_sem: float
     reanchored_ddg: float | None
-    structure_path: Path
+    structure_path: Path | None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -210,7 +216,9 @@ class BeamLead:
             "reanchored_ddg": (
                 None if self.reanchored_ddg is None else float(self.reanchored_ddg)
             ),
-            "structure_path": str(self.structure_path),
+            "structure_path": (
+                None if self.structure_path is None else str(self.structure_path)
+            ),
         }
 
 
@@ -973,13 +981,39 @@ def _build_stage2_combinations(
     return accepted, n_proposed, n_liability_filtered
 
 
+def _validate_unique_target_residues(mut_set: MutationSet) -> None:
+    """Fail fast if a single MutationSet targets the same ResidueId more than once."""
+    seen: set[ResidueId] = set()
+    for mut in mut_set.mutations:
+        if mut.residue_id in seen:
+            raise ValidationError(
+                f"Duplicate target residue {mut.residue_id.format()} in proposed MutationSet.",
+                hint="Each residue may appear at most once in a single MutationSet.",
+            )
+        seen.add(mut.residue_id)
+
+
+def _clear_ephemeral_structure_path(lead: BeamLead) -> BeamLead:
+    """Clear non-persistent mutant structure paths once an ephemeral temp directory exits."""
+    if lead.round_idx == 0 or lead.structure_path is None:
+        return lead
+    return replace(lead, structure_path=None)
+
+
 def optimize_interface(
     complex_spec: ComplexSpec,
     config: OptimizeConfig | None = None,
     *,
     proposal_generator: ProposalGenerator | None = None,
 ) -> OptimizeResult:
-    """Run Mode 2 multi-round beam-search affinity optimization on an antibody-antigen complex."""
+    """Run Mode 2 multi-round beam-search affinity optimization on an antibody-antigen complex.
+
+    Set ``config.output_dir`` to persist materialized mutant lead PDBs (and
+    ``round_history.parquet`` / ``round_history.csv`` / ``summary.json``) on disk.
+    When ``config.output_dir`` is ``None``, intermediate multi-round PDBs are stored
+    only inside an ephemeral temporary directory and returned mutated leads have
+    ``structure_path=None`` (while the Round-0 WT lead retains ``complex_spec.structure_path``).
+    """
     if not isinstance(complex_spec, ComplexSpec):
         raise TypeError(
             f"complex_spec must be a ComplexSpec, got {type(complex_spec).__name__}."
@@ -1101,6 +1135,7 @@ def optimize_interface(
                     num_proposed += len(normalized)
 
                     for mut_set in normalized:
+                        _validate_unique_target_residues(mut_set)
                         validate_mutation_set(
                             lead_prepared,
                             mut_set,
@@ -1420,10 +1455,10 @@ def optimize_interface(
                         crop_mode="none",
                         crop_radius_angstrom=None,
                     )
-                    structure_path = pdb_path
+                    structure_path: Path | None = pdb_path
                 else:
                     lead_spec = complex_spec
-                    structure_path = complex_spec.structure_path
+                    structure_path = None
 
                 next_beam.append(
                     BeamLead(
@@ -1463,6 +1498,19 @@ def optimize_interface(
                 )
             )
             active_beam = next_beam
+
+    if persistent_out_dir is None:
+        active_beam = [_clear_ephemeral_structure_path(lead) for lead in active_beam]
+        round_summaries = [
+            replace(
+                summary,
+                selected_leads=tuple(
+                    _clear_ephemeral_structure_path(lead)
+                    for lead in summary.selected_leads
+                ),
+            )
+            for summary in round_summaries
+        ]
 
     final_beam = tuple(active_beam)
     best_lead = final_beam[0]
