@@ -221,7 +221,7 @@ Each `parts/part_<complex_id>.parquet` and consolidated `shard_<shard_index>_of_
 - `ddg_std`: `float64` (non-null)
 - `ddg_sem`: `float64` (non-null)
 - `ddg_median`: `float64` (non-null)
-- `per_term_interface_deltas`: `map<string, float64>` (non-null; `tmol` `beta2016` names including `fa_ljatr`, `fa_ljrep`, `fa_elec`, `fa_sol`, `lk_ball`, `hbond`)
+- `per_term_interface_deltas`: `map<string, float64>` (non-null; `tmol` `beta2016` names including `fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`)
 - `per_term_stability_deltas`: `map<string, float64>` (non-null; `tmol` `beta2016` names including `fa_ljatr`, `fa_ljrep`, `dunbrack_rot`, `cart_lengths`)
 
 ## `BenchmarkShardPreflight` (`boundry benchmark run --check --json`)

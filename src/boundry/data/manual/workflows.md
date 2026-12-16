@@ -9,7 +9,7 @@ Mode 1 scores an explicit list or file of single-site or multi-site `MutationSet
 - Runs fast CPU preflight validation via `--check` (`check_mutations`) before committing GPU time.
 - Generates or loads the complex's Phase-1 wild-type `PoseStack` ensemble once (optionally cached atomically under `--cache-dir` via `EnsembleCache`).
 - Partitions variants by their canonical `8.0 A` heavy-atom neighborhood shell (`group_mutations_by_shell`), executing the WT Phase-2 branch once per unique shell (a 19x WT compute reduction across full single-site saturation scans).
-- Returns `DdGResult` records containing `ddg_raw` (interface binding ddG), `ddg_gam` (optional calibrated GAM prediction), `ddg_stability_raw` (unbound monomer stability delta), ensemble uncertainty (`ddg_std`, `ddg_sem`, `ddg_median`), and per-term `beta2016` decompositions (`fa_ljatr`, `fa_ljrep`, `fa_elec`, `fa_sol`, `lk_ball`, `hbond`, `dunbrack_rot`, etc.).
+- Returns `DdGResult` records containing `ddg_raw` (interface binding ddG), `ddg_gam` (optional calibrated GAM prediction), `ddg_stability_raw` (unbound monomer stability delta), ensemble uncertainty (`ddg_std`, `ddg_sem`, `ddg_median`), and per-term `beta2016` decompositions (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, `dunbrack_rot`, etc.).
 
 ```bash
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW,H:Y100AF \
@@ -147,7 +147,7 @@ JSON manifests may be either a top-level list of records or `{"complexes": [...]
 | `ddg_std` | `float64` | No | Standard deviation of per-frame interface ddG across frames. |
 | `ddg_sem` | `float64` | No | Standard error of the mean interface ddG across frames. |
 | `ddg_median` | `float64` | No | Median per-frame interface ddG across frames. |
-| `per_term_interface_deltas` | `map<string, float64>` | No | Mean `beta2016` inter-partner term deltas (`fa_ljatr`, `fa_ljrep`, `fa_elec`, `fa_sol`, `lk_ball`, `hbond`, etc.). |
+| `per_term_interface_deltas` | `map<string, float64>` | No | Mean `beta2016` inter-partner term deltas (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, etc.). |
 | `per_term_stability_deltas` | `map<string, float64>` | No | Mean `beta2016` unbound monomer term deltas (`fa_ljatr`, `fa_ljrep`, `dunbrack_rot`, `cart_lengths`, etc.). |
 
 ### Mode 3 CLI & Python Examples

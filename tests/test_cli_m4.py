@@ -72,6 +72,7 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
     assert not BOX_DRAWING_RE.search(res.stdout)
     assert "#SBATCH" not in res.stdout
     assert "fa_atr" not in res.stdout
+    assert "fa_sol" not in res.stdout
 
     for token in (
         "boundry score",
@@ -80,6 +81,7 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
         "boundry oracle-dataset",
         "fa_ljatr",
         "fa_ljrep",
+        "fa_lk",
         "Parquet",
         "Arrow",
         *ORACLE_COLUMN_NAMES,
@@ -97,6 +99,7 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
                 "OracleShardPreflight",
                 "OracleShardSummary",
                 "per_term_interface_deltas",
+                "fa_lk",
             ),
         ),
     ):
@@ -107,6 +110,8 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
         assert not BOX_DRAWING_RE.search(topic_res.stdout)
         assert "#SBATCH" not in topic_res.stdout
         assert "fa_atr" not in topic_res.stdout
+        if topic == "schemas":
+            assert "fa_sol" not in topic_res.stdout
         for token in expected_tokens:
             assert token in topic_res.stdout, f"Missing {token!r} in `boundry manual {topic}`"
 
