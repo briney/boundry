@@ -563,14 +563,46 @@ def _checkpoint_filename(protocol_label: str, num_frames: int, complex_key: str)
     return f"{safe_protocol}__n{num_frames}__{safe_complex}.json"
 
 
-def _is_valid_checkpoint_file(path: Path) -> bool:
-    if not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
+def _should_skip_existing_checkpoint(
+    ckpt_path: Path,
+    *,
+    resume: bool,
+    split: str,
+    protocol_label: str,
+    num_frames: int,
+    complex_key: str,
+    per_site_shell: bool,
+    expected_entry_ids: Sequence[str],
+) -> bool:
+    if not ckpt_path.is_file() or ckpt_path.suffix != ".json" or ckpt_path.name.startswith("."):
         return False
     try:
-        _load_checkpoint_payload(path)
+        ckpt = _load_checkpoint_payload(ckpt_path)
     except ValidationError:
         return False
-    return True
+
+    if ckpt.split != split:
+        raise ValidationError(
+            f"Existing checkpoint '{ckpt_path}' belongs to split '{ckpt.split}', "
+            f"which conflicts with configured split '{split}'.",
+            hint=(
+                "Use a separate --output-dir per benchmark split so splits never mix "
+                "or overwrite checkpoints."
+            ),
+        )
+
+    if not resume:
+        return False
+
+    actual_ids = sorted(rec["entry_id"] for rec in ckpt.records)
+    expected_ids = sorted(expected_entry_ids)
+    return (
+        ckpt.protocol_label == protocol_label
+        and ckpt.num_frames == num_frames
+        and ckpt.complex_key == complex_key
+        and ckpt.per_site_shell == per_site_shell
+        and actual_ids == expected_ids
+    )
 
 
 def _append_shard_error(
@@ -807,13 +839,23 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
 
     for complex_key in shard_keys:
         complex_entries = grouped[complex_key]
+        expected_entry_ids = [entry.entry_id for entry in complex_entries]
         pending_tasks: list[tuple[ProtocolConfig, str, str, int, bool, Path]] = []
 
         for proto_cfg, protocol_id, protocol_label, num_frames, is_per_site in unique_protocols:
             ckpt_path = checkpoints_dir / _checkpoint_filename(
                 protocol_label, num_frames, complex_key
             )
-            if config.resume and _is_valid_checkpoint_file(ckpt_path):
+            if _should_skip_existing_checkpoint(
+                ckpt_path,
+                resume=config.resume,
+                split=config.split,
+                protocol_label=protocol_label,
+                num_frames=num_frames,
+                complex_key=complex_key,
+                per_site_shell=is_per_site,
+                expected_entry_ids=expected_entry_ids,
+            ):
                 skipped_checkpoints += 1
                 checkpoint_paths.append(ckpt_path)
             else:
@@ -1675,7 +1717,14 @@ def summarize_benchmark_runs(
                 }
             )
 
-    pareto_list = compute_pareto_frontier(raw_rows)
+    rows_by_split: dict[str, list[ProtocolLeaderboardRow]] = defaultdict(list)
+    for row in raw_rows:
+        rows_by_split[row.split].append(row)
+
+    pareto_list: list[ProtocolLeaderboardRow] = []
+    for split_name in sorted(rows_by_split):
+        pareto_list.extend(compute_pareto_frontier(rows_by_split[split_name]))
+
     pareto_keys = {
         (row.protocol_label, row.num_frames, row.scoring_head, row.split)
         for row in pareto_list

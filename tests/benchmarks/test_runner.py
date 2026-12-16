@@ -760,3 +760,223 @@ def test_benchmarks_reexports_and_runner_edge_cases(
     file_target.write_text("x", encoding="utf-8")
     with pytest.raises(ValidationError):
         summarize_benchmark_runs(cens_runs, file_target)
+
+
+def test_resume_validates_split_and_task_metadata(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1MNI.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            [
+                "1MNI_H_A",
+                "AH3W",
+                "AB/AG",
+                "",
+                "5.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+        ],
+    )
+
+    out_dir = tmp_path / "shared_out"
+    res_ab = run_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            split="ab_ag",
+            protocols=("single_frame",),
+            num_frames_list=(1,),
+            max_min_iter=5,
+            resume=True,
+            device="cpu",
+        )
+    )
+    assert res_ab.completed_checkpoints == 1
+    assert res_ab.skipped_checkpoints == 0
+
+    # Reusing the same output_dir for another split must raise ValidationError (both resume=True/False).
+    for resume_flag in (True, False):
+        with pytest.raises(ValidationError, match="separate --output-dir|conflicts with configured split"):
+            run_benchmark_shard(
+                BenchmarkRunConfig(
+                    data_dir=data_dir,
+                    output_dir=out_dir,
+                    split="skempi_all",
+                    protocols=("single_frame",),
+                    num_frames_list=(1,),
+                    max_min_iter=5,
+                    resume=resume_flag,
+                    device="cpu",
+                )
+            )
+
+    # Mismatched entry_ids (dataset updated with a 2nd mutation) must not silently resume.
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            [
+                "1MNI_H_A",
+                "AH3W",
+                "AB/AG",
+                "",
+                "5.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+            [
+                "1MNI_H_A",
+                "YH2F",
+                "AB/AG",
+                "",
+                "2.0e-8",
+                "1.0e-9",
+                "298",
+                "Antibody Fab",
+                "Target Antigen",
+            ],
+        ],
+    )
+    res_updated = run_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            split="ab_ag",
+            protocols=("single_frame",),
+            num_frames_list=(1,),
+            max_min_iter=5,
+            resume=True,
+            device="cpu",
+        )
+    )
+    assert res_updated.skipped_checkpoints == 0
+    assert res_updated.completed_checkpoints == 1
+    updated_payload = json.loads(res_updated.checkpoint_paths[0].read_text(encoding="utf-8"))
+    assert len(updated_payload["records"]) == 2
+
+    # Mismatched per_site_shell flag inside existing checkpoint must also invalidate resume.
+    updated_payload["per_site_shell"] = True
+    res_updated.checkpoint_paths[0].write_text(
+        json.dumps(updated_payload, indent=2) + "\n", encoding="utf-8"
+    )
+    res_stale = run_benchmark_shard(
+        BenchmarkRunConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            split="ab_ag",
+            protocols=("single_frame",),
+            num_frames_list=(1,),
+            max_min_iter=5,
+            resume=True,
+            device="cpu",
+        )
+    )
+    assert res_stale.skipped_checkpoints == 0
+    assert res_stale.completed_checkpoints == 1
+
+
+def test_summarize_benchmark_runs_computes_per_split_pareto_frontier(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "multi_split_runs"
+    ckpt_dir = runs_dir / "checkpoints"
+
+    # zemu: fast (1s P1) and clean (low noise -> high r)
+    # ab_ag: slower (60s P1) and noisier (lower r -> strictly dominated if compared globally against zemu)
+    for c_idx in range(4):
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="zemu",
+            protocol_label="C-pre",
+            protocol_id="C-pre",
+            num_frames=10,
+            complex_key=f"1Z{c_idx:02d}_H_A",
+            cluster_id=f"z_cluster_{c_idx}",
+            phase1_seconds=1.0,
+            phase2_seconds=0.05,
+            n_mutations=4,
+            seed=10 + c_idx,
+            noise_scale=0.02,
+        )
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="zemu",
+            protocol_label="D-gbn2",
+            protocol_id="D-gbn2",
+            num_frames=10,
+            complex_key=f"1Z{c_idx:02d}_H_A",
+            cluster_id=f"z_cluster_{c_idx}",
+            phase1_seconds=5.0,
+            phase2_seconds=0.1,
+            n_mutations=4,
+            seed=20 + c_idx,
+            noise_scale=0.01,
+        )
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="ab_ag",
+            protocol_label="C-pre",
+            protocol_id="C-pre",
+            num_frames=10,
+            complex_key=f"2A{c_idx:02d}_H_A",
+            cluster_id=f"a_cluster_{c_idx}",
+            phase1_seconds=60.0,
+            phase2_seconds=2.0,
+            n_mutations=4,
+            seed=30 + c_idx,
+            noise_scale=1.5,
+        )
+        _write_synthetic_checkpoint(
+            ckpt_dir,
+            split="ab_ag",
+            protocol_label="D-gbn2",
+            protocol_id="D-gbn2",
+            num_frames=10,
+            complex_key=f"2A{c_idx:02d}_H_A",
+            cluster_id=f"a_cluster_{c_idx}",
+            phase1_seconds=120.0,
+            phase2_seconds=3.0,
+            n_mutations=4,
+            seed=40 + c_idx,
+            noise_scale=0.5,
+        )
+
+    report = summarize_benchmark_runs(
+        runs_dir,
+        tmp_path / "multi_split_summary",
+        fit_gam_models=False,
+        min_complex_mutations=3,
+    )
+
+    ab_rows = [r for r in report.rows if r.split == "ab_ag"]
+    zemu_rows = [r for r in report.rows if r.split == "zemu"]
+    assert len(ab_rows) == 2
+    assert len(zemu_rows) == 2
+
+    # Confirm ab_ag would be strictly dominated by zemu under a global Pareto frontier.
+    assert max(r.overall.per_complex_mean_pearson_r or -1.0 for r in ab_rows) < min(
+        r.overall.per_complex_mean_pearson_r or -1.0 for r in zemu_rows
+    )
+    assert min(r.throughput.warm_100_seconds_per_mutation for r in ab_rows) > max(
+        r.throughput.warm_100_seconds_per_mutation for r in zemu_rows
+    )
+
+    # Yet both splits retain their own Pareto frontier rows.
+    ab_pareto = [r for r in ab_rows if r.on_pareto_frontier]
+    zemu_pareto = [r for r in zemu_rows if r.on_pareto_frontier]
+    assert len(ab_pareto) >= 1
+    assert len(zemu_pareto) >= 1
+    assert {r.split for r in report.pareto_rows} == {"ab_ag", "zemu"}
+    assert len(report.pareto_rows) == len(ab_pareto) + len(zemu_pareto)
