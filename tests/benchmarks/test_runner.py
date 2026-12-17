@@ -1241,3 +1241,85 @@ def test_checkpoint_loader_rejects_string_booleans_and_bare_string_chains(
     empty_chain_path.write_text(json.dumps(empty_chain_payload), encoding="utf-8")
     with pytest.raises(ValidationError, match="antigen_chains"):
         runner_mod._load_checkpoint_payload(empty_chain_path)
+
+
+def test_run_benchmark_shard_filters_invalid_entry_scores_valid_sibling_and_resumes(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "bench_data"
+    pdbs_dir = data_dir / "pdbs"
+    pdbs_dir.mkdir(parents=True)
+    (pdbs_dir / "1MNI.pdb").write_text(
+        mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    # AH3W is valid on mini_interface_pdb; WH999A targets a nonexistent residue.
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [
+            ["1MNI_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+            ["1MNI_H_A", "WH999A", "AB/AG", "", "2.0e-8", "1.0e-9", "298", "Fab", "Ag"],
+        ],
+    )
+
+    out_dir = tmp_path / "out_entry_filter"
+    cfg = BenchmarkRunConfig(
+        data_dir=data_dir,
+        output_dir=out_dir,
+        split="ab_ag",
+        protocols=("single_frame",),
+        num_frames_list=(1,),
+        max_min_iter=3,
+        device="cpu",
+        on_complex_error="record",
+        resume=True,
+    )
+    first = run_benchmark_shard(cfg)
+    assert first.completed_checkpoints == 1
+    assert first.skipped_checkpoints == 0
+    assert first.failed_complexes == 0
+
+    ckpt_payload = json.loads(first.checkpoint_paths[0].read_text(encoding="utf-8"))
+    assert len(ckpt_payload["records"]) == 1
+    assert "H:3:ALA->TRP" in ckpt_payload["records"][0]["mutations"]
+
+    errors_lines = (out_dir / "errors_shard_0.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(errors_lines) == 1
+    assert "H:999" in errors_lines[0]
+
+    # Second call with resume=True must recognize the filtered checkpoint and skip cleanly.
+    second = run_benchmark_shard(cfg)
+    assert second.completed_checkpoints == 0
+    assert second.skipped_checkpoints == 1
+    assert second.failed_complexes == 0
+
+
+def test_partition_entries_disambiguates_mixed_source_structure_paths(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+) -> None:
+    data_dir = tmp_path / "mixed_data"
+    sk_dir = data_dir / "pdbs" / "skempi_v2"
+    ab_dir = data_dir / "pdbs" / "ab_bind"
+    sk_dir.mkdir(parents=True)
+    ab_dir.mkdir(parents=True)
+    pdb_text = mini_interface_pdb.read_text(encoding="utf-8")
+    (sk_dir / "1MNI.pdb").write_text(pdb_text, encoding="utf-8")
+    (ab_dir / "1MNI.pdb").write_text(pdb_text, encoding="utf-8")
+
+    _write_skempi_csv(
+        data_dir / "skempi_v2.csv",
+        [["1MNI_H_A", "AH3W", "AB/AG", "", "5.0e-8", "1.0e-9", "298", "Fab", "Ag"]],
+    )
+    (data_dir / "ab_bind.csv").write_text(
+        '#PDB,"Partners(A/B)",Mutation,"ddG(kcal/mol)"\n1MNI,H/A,"H:A3G",0.5\n',
+        encoding="utf-8",
+    )
+
+    entries = load_benchmark_entries(data_dir, split="ab_ag")
+    grouped, sorted_keys, _ = runner_mod._partition_entries_by_complex(
+        entries, shard_index=0, num_shards=1
+    )
+    assert sorted_keys == ["1MNI_H_A__ab_bind", "1MNI_H_A__skempi_v2"]
+    assert grouped["1MNI_H_A__skempi_v2"][0].structure_path == sk_dir / "1MNI.pdb"
+    assert grouped["1MNI_H_A__ab_bind"][0].structure_path == ab_dir / "1MNI.pdb"

@@ -763,14 +763,35 @@ def _resolve_structure_path(
     data_dir: Path,
     pdb_id: str,
     file_index: Mapping[tuple[str, str], Path],
+    *,
+    source_dataset: SourceDataset | None = None,
 ) -> Path:
+    allowed_suffixes = (".pdb", ".cif", ".ent")
+    stem_lower = pdb_id.lower()
+
+    if source_dataset is not None:
+        for ds_root in (data_dir / "pdbs" / source_dataset, data_dir / source_dataset):
+            if not ds_root.is_dir():
+                continue
+            for stem in (pdb_id, pdb_id.upper(), pdb_id.lower()):
+                exact = ds_root / f"{stem}.pdb"
+                if exact.is_file():
+                    return exact
+            by_stem: dict[tuple[str, str], Path] = {}
+            for entry in sorted(ds_root.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in allowed_suffixes:
+                    by_stem.setdefault((entry.stem.lower(), entry.suffix.lower()), entry)
+            for suffix in allowed_suffixes:
+                matched = by_stem.get((stem_lower, suffix))
+                if matched is not None:
+                    return matched
+
     for parent in (data_dir / "pdbs", data_dir / "pdbs" / "PDBs", data_dir / "PDBs", data_dir):
         exact = parent / f"{pdb_id}.pdb"
         if exact.is_file():
             return exact
 
-    stem_lower = pdb_id.lower()
-    for suffix in (".pdb", ".cif", ".ent"):
+    for suffix in allowed_suffixes:
         matched = file_index.get((stem_lower, suffix))
         if matched is not None:
             return matched
@@ -875,7 +896,12 @@ def _aggregate_rows_to_entries(
                 rep.mutation_set,
             ),
             pdb_id=rep.pdb_id,
-            structure_path=_resolve_structure_path(data_dir, rep.pdb_id, file_index),
+            structure_path=_resolve_structure_path(
+                data_dir,
+                rep.pdb_id,
+                file_index,
+                source_dataset=rep.source_dataset,
+            ),
             paratope_chains=rep.paratope_chains,
             antigen_chains=rep.antigen_chains,
             mutation_set=rep.mutation_set,
