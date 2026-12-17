@@ -1174,3 +1174,128 @@ def test_evaluate_pose_stack_energies_chunked_matches_unchunked_and_dedup_valida
     assert len(res_dup) == 2
     assert all(np.isfinite(r.ddg_raw) for r in res_dup)
 
+
+def test_build_pose_stack_sanitizes_partial_nterm_and_his_protonation(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+):
+    base_lines = [
+        "ATOM      1  N   ALA H   1       0.000   0.000   0.000  1.00  0.00           N  ",
+        "ATOM      2  CA  ALA H   1       1.458   0.000   0.000  1.00  0.00           C  ",
+        "ATOM      3  C   ALA H   1       2.009   1.420   0.000  1.00  0.00           C  ",
+        "ATOM      4  O   ALA H   1       1.540   2.278  -0.748  1.00  0.00           O  ",
+        "ATOM      5  CB  ALA H   1       1.980  -0.754  -1.207  1.00  0.00           C  ",
+        # Neutral 2-H N-terminus (H1, H2 without H3) like Rosetta-protonated AB-Bind PDBs.
+        "ATOM      6  H1  ALA H   1      -0.334  -0.943   0.000  1.00  0.00           H  ",
+        "ATOM      7  H2  ALA H   1      -0.334   0.471   0.816  1.00  0.00           H  ",
+        "ATOM      8  N   HIS H   2       3.007   1.662   0.843  1.00  0.00           N  ",
+        "ATOM      9  CA  HIS H   2       3.624   2.980   0.942  1.00  0.00           C  ",
+        "ATOM     10  C   HIS H   2       5.143   2.875   0.976  1.00  0.00           C  ",
+        "ATOM     11  O   HIS H   2       5.702   2.041   1.688  1.00  0.00           O  ",
+        "ATOM     12  CB  HIS H   2       3.115   3.717   2.182  1.00  0.00           C  ",
+        "ATOM     13  CG  HIS H   2       2.115   2.926   2.996  1.00  0.00           C  ",
+        "ATOM     14  ND1 HIS H   2       1.743   1.653   2.589  1.00  0.00           N  ",
+        "ATOM     15  CD2 HIS H   2       1.570   3.473   4.148  1.00  0.00           C  ",
+        "ATOM     16  CE1 HIS H   2       0.829   0.930   3.332  1.00  0.00           C  ",
+        "ATOM     17  NE2 HIS H   2       0.657   2.751   4.891  1.00  0.00           N  ",
+        "ATOM     18  HA  HIS H   2       3.352   3.556   0.057  1.00  0.00           H  ",
+        "ATOM     19  HD1 HIS H   2       2.120   1.220   1.760  1.00  0.00           H  ",
+        "ATOM     20  HE2 HIS H   2       0.120   3.180   5.620  1.00  0.00           H  ",
+        "ATOM     21  N   ALA H   3       5.807   3.727   0.202  1.00  0.00           N  ",
+        "ATOM     22  CA  ALA H   3       7.264   3.732   0.142  1.00  0.00           C  ",
+        "ATOM     23  C   ALA H   3       7.813   5.151   0.211  1.00  0.00           C  ",
+        "ATOM     24  O   ALA H   3       7.313   6.054  -0.459  1.00  0.00           O  ",
+        "ATOM     25  CB  ALA H   3       7.745   3.040  -1.125  1.00  0.00           C  ",
+        "TER",
+        "ATOM     26  N   ALA A   1       6.000   0.000  -4.000  1.00  0.00           N  ",
+        "ATOM     27  CA  ALA A   1       7.458   0.000  -4.000  1.00  0.00           C  ",
+        "ATOM     28  C   ALA A   1       8.009   1.420  -4.000  1.00  0.00           C  ",
+        "ATOM     29  O   ALA A   1       7.540   2.278  -4.748  1.00  0.00           O  ",
+        "ATOM     30  CB  ALA A   1       7.980  -0.754  -5.207  1.00  0.00           C  ",
+        "ATOM     31  N   ALA A   2       9.007   1.662  -3.157  1.00  0.00           N  ",
+        "ATOM     32  CA  ALA A   2       9.624   2.980  -3.058  1.00  0.00           C  ",
+        "ATOM     33  C   ALA A   2      11.143   2.875  -3.024  1.00  0.00           C  ",
+        "ATOM     34  O   ALA A   2      11.702   2.041  -2.312  1.00  0.00           O  ",
+        "ATOM     35  CB  ALA A   2       9.115   3.717  -1.818  1.00  0.00           C  ",
+        "END",
+    ]
+    device = torch.device("cpu")
+
+    # Case 1: 2-H N-terminus + doubly protonated HIS (HD1 + HE2) -> canonical packable ALA:nterm & HIS.
+    both_pdb = tmp_path / "partial_nterm_and_hip.pdb"
+    both_pdb.write_text("\n".join(base_lines) + "\n")
+    prep_both = _prepare_mini_complex(both_pdb)
+    coords_both = torch.as_tensor(prep_both.atom_array.coord, dtype=torch.float32)
+    ps_both = build_pose_stack_from_prepared(prep_both, coords_both, device)
+    bt_names_both = [
+        ps_both.packed_block_types.active_block_types[int(i)].name
+        for i in ps_both.block_type_ind64[0].tolist()
+    ]
+    assert bt_names_both[0] == "ALA:nterm"
+    assert bt_names_both[1] == "HIS"
+
+    res_both, stats_both = score_phase2_ensemble(
+        prepared=prep_both,
+        ensemble_pose_stack=ps_both,
+        mutation_sets=[parse_mutation_set("H:A1D"), parse_mutation_set("H:H2A")],
+        config=Phase2Config(max_min_iter=5, seed=0),
+        device=device,
+    )
+    assert len(res_both) == 2
+    assert all(np.isfinite(r.ddg_raw) for r in res_both)
+    assert stats_both.max_abs_exterior_drift == 0.0
+
+    # Case 2: Unambiguous HD1-only HIS preserves HIS_D while still sanitizing N-term hydrogens.
+    hd1_only_pdb = tmp_path / "his_d_only.pdb"
+    hd1_lines = [line for line in base_lines if " HE2 HIS H   2" not in line]
+    hd1_only_pdb.write_text("\n".join(hd1_lines) + "\n")
+    prep_hd1 = _prepare_mini_complex(hd1_only_pdb)
+    coords_hd1 = torch.as_tensor(prep_hd1.atom_array.coord, dtype=torch.float32)
+    ps_hd1 = build_pose_stack_from_prepared(prep_hd1, coords_hd1, device)
+    bt_names_hd1 = [
+        ps_hd1.packed_block_types.active_block_types[int(i)].name
+        for i in ps_hd1.block_type_ind64[0].tolist()
+    ]
+    assert bt_names_hd1[0] == "ALA:nterm"
+    assert bt_names_hd1[1] == "HIS_D"
+
+    res_hd1, _ = score_phase2_ensemble(
+        prepared=prep_hd1,
+        ensemble_pose_stack=ps_hd1,
+        mutation_sets=[parse_mutation_set("H:H2A")],
+        config=Phase2Config(max_min_iter=5, seed=0),
+        device=device,
+    )
+    assert len(res_hd1) == 1
+    assert np.isfinite(res_hd1[0].ddg_raw)
+
+    # Case 3: Partial polar-H TYR (missing HH) and LYS (HZ1, HZ2 without HZ3) resolve to
+    # canonical packable TYR and LYS rather than non-packable TYR_DEP / LYS_DEP.
+    dep_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if " HH  TYR H   2" not in line and " HZ3 LYS H   6" not in line
+    ]
+    dep_pdb = tmp_path / "partial_polar_dep.pdb"
+    dep_pdb.write_text("\n".join(dep_lines) + "\n")
+    prep_dep = _prepare_mini_complex(dep_pdb)
+    coords_dep = torch.as_tensor(prep_dep.atom_array.coord, dtype=torch.float32)
+    ps_dep = build_pose_stack_from_prepared(prep_dep, coords_dep, device)
+    bt_names_dep = [
+        ps_dep.packed_block_types.active_block_types[int(i)].name
+        for i in ps_dep.block_type_ind64[0].tolist()
+    ]
+    assert bt_names_dep[1] == "TYR"
+    assert bt_names_dep[5] == "LYS"
+
+    res_dep, _ = score_phase2_ensemble(
+        prepared=prep_dep,
+        ensemble_pose_stack=ps_dep,
+        mutation_sets=[parse_mutation_set("H:Y2A"), parse_mutation_set("H:K6A")],
+        config=Phase2Config(max_min_iter=5, seed=0),
+        device=device,
+    )
+    assert len(res_dep) == 2
+    assert all(np.isfinite(r.ddg_raw) for r in res_dep)
+
+

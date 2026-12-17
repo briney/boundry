@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import os
+import random
 import tempfile
 from collections import deque
 from collections.abc import Sequence
@@ -19,7 +21,7 @@ from tmol.pose._pose_stack_builder import PoseStackBuilder
 
 from boundry.core.cache import EnsembleCache
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
-from boundry.core.prep import PreparedComplex, _residue_spans
+from boundry.core.prep import PreparedComplex, _heavy_atom_mask, _residue_spans
 from boundry.ensembles.base import (
     EnsembleResult,
     OpenMMMdConfig,
@@ -129,10 +131,26 @@ def _polymer_segment_lengths(prepared: PreparedComplex) -> list[int]:
 
 
 def _write_prepared_pdb_for_pdbfixer(prepared: PreparedComplex, pdb_path: Path) -> None:
-    """Write prepared structure via NumberingMap and insert TER at chain boundaries/breaks."""
-    prepared.numbering_map.write_pdb(prepared.atom_array, prepared.atom_array.coord, pdb_path)
+    """Write prepared structure via NumberingMap and insert TER at chain boundaries/breaks.
 
+    Polymer hydrogens are stripped so PDBFixer and OpenMM Modeller add canonical
+    protonation templates cleanly, while non-polymer HETATM blocks retain all atoms.
+    """
     n_blocks = len(prepared.numbering_map)
+    heavy = _heavy_atom_mask(prepared.atom_array)
+    spans_orig = _residue_spans(prepared.atom_array)
+    keep_mask = np.zeros(prepared.atom_array.array_length(), dtype=bool)
+    for b in range(n_blocks):
+        s, e = int(spans_orig[b]), int(spans_orig[b + 1])
+        if bool(prepared.is_polymer[b]):
+            keep_mask[s:e] = heavy[s:e]
+        else:
+            keep_mask[s:e] = True
+    export_array = (
+        prepared.atom_array if bool(np.all(keep_mask)) else prepared.atom_array[keep_mask]
+    )
+    prepared.numbering_map.write_pdb(export_array, export_array.coord, pdb_path)
+
     if n_blocks <= 1:
         return
 
@@ -156,7 +174,7 @@ def _write_prepared_pdb_for_pdbfixer(prepared: PreparedComplex, pdb_path: Path) 
     if not ter_after:
         return
 
-    spans = _residue_spans(prepared.atom_array)
+    spans = _residue_spans(export_array)
     block_atom_counts = [int(spans[b + 1] - spans[b]) for b in range(n_blocks)]
     raw_lines = pdb_path.read_text(encoding="utf-8").splitlines()
 
@@ -630,76 +648,117 @@ class OpenMMMdGenerator:
         # Never synthesize missing internal loops; rebuild only missing atoms on existing residues.
         fixer.missingResidues = {}
         fixer.findMissingAtoms()
-        fixer.addMissingAtoms()
 
         if self.config.solvent == "gbn2":
             forcefield = app.ForceField("amber14-all.xml", "implicit/gbn2.xml")
         else:
             forcefield = app.ForceField("amber14-all.xml", "amber14/tip3pfb.xml")
 
-        modeller = app.Modeller(fixer.topology, fixer.positions)
-        try:
-            modeller.addHydrogens(forcefield, pH=7.0)
-        except ValueError as exc:
-            raise ValidationError(
-                f"Failed to parameterize structure for OpenMM MD: {exc}",
-                hint="Ensure all preserved residues have valid AMBER14 force-field templates.",
-            ) from exc
-
-        n_blocks = len(prepared.numbering_map)
-        solute_residues_omm = list(modeller.topology.residues())
-        if len(solute_residues_omm) != n_blocks:
-            raise RuntimeError(
-                f"PDBFixer/Modeller residue count ({len(solute_residues_omm)}) does not match "
-                f"prepared.numbering_map ({n_blocks})."
-            )
-        for b_idx, res in enumerate(solute_residues_omm):
-            rid = prepared.numbering_map.to_residue_id(b_idx)
-            if (
-                int(res.id) != rid.resseq
-                or res.insertionCode.strip() != rid.icode
-                or (len(rid.chain) == 1 and res.chain.id.strip() != rid.chain)
-            ):
-                raise RuntimeError(
-                    f"OpenMM residue {b_idx} ({res.chain.id}:{res.id}{res.insertionCode.strip()}) "
-                    f"misaligned with prepared.numbering_map ({rid.format()})."
-                )
-        n_solute_atoms = modeller.topology.getNumAtoms()
-        solute_spec: list[tuple[str, list[tuple[int, str, str]]]] = [
+        # PDBFixer.addMissingAtoms, Modeller.addHydrogens, and Modeller._addIons draw from
+        # Python's stdlib RNG and OpenMM's default CPU platform; pin CPU deterministic forces
+        # and seed stdlib RNG from config.seed, restoring global defaults/state on exit.
+        cpu_plat: Any | None = next(
             (
-                res.name,
-                [
-                    (
-                        atom.index,
-                        atom.name,
-                        atom.element.symbol if atom.element is not None else "C",
+                openmm.Platform.getPlatform(i)
+                for i in range(openmm.Platform.getNumPlatforms())
+                if openmm.Platform.getPlatform(i).getName() == "CPU"
+            ),
+            None,
+        )
+
+        prev_cpu_props: dict[str, str] = {}
+        prev_py_rng = random.getstate()
+        random.seed(_openmm_nonzero_seed(self.config.seed, 4))
+        try:
+            if cpu_plat is not None:
+                prop_names = set(cpu_plat.getPropertyNames())
+                if "DeterministicForces" in prop_names:
+                    prev_cpu_props["DeterministicForces"] = str(
+                        cpu_plat.getPropertyDefaultValue("DeterministicForces")
                     )
-                    for atom in res.atoms()
-                ],
-            )
-            for res in solute_residues_omm
-        ]
+                    cpu_plat.setPropertyDefaultValue("DeterministicForces", "true")
+                env_threads = os.environ.get("OPENMM_CPU_THREADS", "").strip()
+                if env_threads and "Threads" in prop_names:
+                    prev_cpu_props["Threads"] = str(cpu_plat.getPropertyDefaultValue("Threads"))
+                    cpu_plat.setPropertyDefaultValue("Threads", env_threads)
+                fixer.platform = cpu_plat
 
-        paratope_atom_mask = np.zeros((n_solute_atoms,), dtype=bool)
-        for b_idx in prepared.paratope_block_indices:
-            for atom in solute_residues_omm[b_idx].atoms():
-                paratope_atom_mask[atom.index] = True
+            fixer.addMissingAtoms(seed=_openmm_nonzero_seed(self.config.seed, 3))
 
-        solute_components = _solute_connected_components(modeller.topology, n_solute_atoms)
-        paratope_components = [
-            comp for comp in solute_components if bool(np.any(paratope_atom_mask[comp]))
-        ]
-        non_paratope_components = [
-            comp for comp in solute_components if not bool(np.any(paratope_atom_mask[comp]))
-        ]
+            modeller = app.Modeller(fixer.topology, fixer.positions)
+            add_h_kwargs: dict[str, Any] = {"pH": 7.0}
+            if (
+                cpu_plat is not None
+                and "platform" in inspect.signature(modeller.addHydrogens).parameters
+            ):
+                add_h_kwargs["platform"] = cpu_plat
+            try:
+                modeller.addHydrogens(forcefield, **add_h_kwargs)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"Failed to parameterize structure for OpenMM MD: {exc}",
+                    hint="Ensure all preserved residues have valid AMBER14 force-field templates.",
+                ) from exc
 
-        if self.config.solvent == "tip3pfb":
-            modeller.addSolvent(
-                forcefield,
-                model="tip3p",
-                padding=(self.config.box_padding_angstrom * _ANGSTROM_TO_NM) * unit.nanometer,
-                ionicStrength=self.config.ionic_strength_molar * unit.molar,
-            )
+            n_blocks = len(prepared.numbering_map)
+            solute_residues_omm = list(modeller.topology.residues())
+            if len(solute_residues_omm) != n_blocks:
+                raise RuntimeError(
+                    f"PDBFixer/Modeller residue count ({len(solute_residues_omm)}) does not match "
+                    f"prepared.numbering_map ({n_blocks})."
+                )
+            for b_idx, res in enumerate(solute_residues_omm):
+                rid = prepared.numbering_map.to_residue_id(b_idx)
+                if (
+                    int(res.id) != rid.resseq
+                    or res.insertionCode.strip() != rid.icode
+                    or (len(rid.chain) == 1 and res.chain.id.strip() != rid.chain)
+                ):
+                    raise RuntimeError(
+                        f"OpenMM residue {b_idx} ({res.chain.id}:{res.id}{res.insertionCode.strip()}) "
+                        f"misaligned with prepared.numbering_map ({rid.format()})."
+                    )
+            n_solute_atoms = modeller.topology.getNumAtoms()
+            solute_spec: list[tuple[str, list[tuple[int, str, str]]]] = [
+                (
+                    res.name,
+                    [
+                        (
+                            atom.index,
+                            atom.name,
+                            atom.element.symbol if atom.element is not None else "C",
+                        )
+                        for atom in res.atoms()
+                    ],
+                )
+                for res in solute_residues_omm
+            ]
+
+            paratope_atom_mask = np.zeros((n_solute_atoms,), dtype=bool)
+            for b_idx in prepared.paratope_block_indices:
+                for atom in solute_residues_omm[b_idx].atoms():
+                    paratope_atom_mask[atom.index] = True
+
+            solute_components = _solute_connected_components(modeller.topology, n_solute_atoms)
+            paratope_components = [
+                comp for comp in solute_components if bool(np.any(paratope_atom_mask[comp]))
+            ]
+            non_paratope_components = [
+                comp for comp in solute_components if not bool(np.any(paratope_atom_mask[comp]))
+            ]
+
+            if self.config.solvent == "tip3pfb":
+                modeller.addSolvent(
+                    forcefield,
+                    model="tip3p",
+                    padding=(self.config.box_padding_angstrom * _ANGSTROM_TO_NM) * unit.nanometer,
+                    ionicStrength=self.config.ionic_strength_molar * unit.molar,
+                )
+        finally:
+            if cpu_plat is not None:
+                for prop_key, prop_val in prev_cpu_props.items():
+                    cpu_plat.setPropertyDefaultValue(prop_key, prop_val)
+            random.setstate(prev_py_rng)
 
         ref_positions_nm = np.asarray(
             modeller.positions.value_in_unit(unit.nanometer), dtype=np.float64

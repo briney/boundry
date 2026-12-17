@@ -49,7 +49,12 @@ from tmol.pack.rotamer.dunbrack._dunbrack_chi_sampler import (
 from tmol.pose._pose_stack_builder import PoseStackBuilder
 
 from boundry.core.errors import ValidationError
-from boundry.core.prep import PreparedComplex, _residue_spans, validate_mutation_set
+from boundry.core.prep import (
+    PreparedComplex,
+    _heavy_atom_mask,
+    _residue_spans,
+    validate_mutation_set,
+)
 from boundry.core.runtime import recommend_max_poses_per_batch
 from boundry.core.types import AA_1TO3, CovalentLink, DdGResult, MutationSet
 from boundry.scoring.restraints import CaPairRestraints
@@ -365,6 +370,65 @@ def _add_covalent_links_to_bond_list(
             )
 
 
+def _sanitize_polymer_protonation_mask(
+    prepared: PreparedComplex,
+    atom_array: struc.AtomArray,
+) -> np.ndarray:
+    """Strip only polymer hydrogens that trigger non-packable tmol protonation variants."""
+    heavy = _heavy_atom_mask(atom_array)
+    keep = np.ones(atom_array.array_length(), dtype=bool)
+    spans = _residue_spans(atom_array)
+    n_blocks = min(len(spans) - 1, len(prepared.is_polymer))
+    dslf_blocks = {
+        link.block_a for link in prepared.covalent_links if link.link_type == "disulfide"
+    } | {
+        link.block_b for link in prepared.covalent_links if link.link_type == "disulfide"
+    }
+    chains = [prepared.numbering_map.to_residue_id(b).chain for b in range(n_blocks)]
+
+    for b_idx in range(n_blocks):
+        if not bool(prepared.is_polymer[b_idx]):
+            continue
+        s, e = int(spans[b_idx]), int(spans[b_idx + 1])
+        if bool(np.all(heavy[s:e])):
+            continue
+        rname = str(atom_array.res_name[s]).strip().upper()
+        bnames = atom_array.atom_name[s:e]
+        names_set = set(bnames.tolist())
+
+        is_chain_nterm = (
+            b_idx == 0
+            or not bool(prepared.is_polymer[b_idx - 1])
+            or chains[b_idx] != chains[b_idx - 1]
+        )
+        has_nterm_h = bool(names_set & {"H1", "H2", "H3"})
+        if is_chain_nterm or has_nterm_h:
+            req_nterm = {"H2", "H3"} if rname in {"PRO", "DPR"} else {"H1", "H2", "H3"}
+            forbid_nterm = {"H", "H1"} if rname in {"PRO", "DPR"} else {"H"}
+            if not req_nterm.issubset(names_set) or bool(names_set & forbid_nterm):
+                keep[s:e] = heavy[s:e]
+                if rname in {"HIS", "DHI"} and (("HD1" in names_set) ^ ("HE2" in names_set)):
+                    tautomer_atom = "HD1" if "HD1" in names_set else "HE2"
+                    keep[s:e] |= bnames == tautomer_atom
+                continue
+
+        if rname in {"HIS", "DHI"}:
+            has_hd1 = "HD1" in names_set
+            has_he2 = "HE2" in names_set
+            if has_hd1 and has_he2:
+                keep[s:e] &= bnames != "HD1"
+            elif not has_hd1 and not has_he2:
+                keep[s:e] = heavy[s:e]
+        elif (
+            (rname in {"TYR", "DTY"} and "HH" not in names_set)
+            or (rname in {"LYS", "DLY"} and not {"HZ1", "HZ2", "HZ3"}.issubset(names_set))
+            or (rname in {"CYS", "DCY"} and b_idx not in dslf_blocks and "HG" not in names_set)
+        ):
+            keep[s:e] = heavy[s:e]
+
+    return keep
+
+
 def build_pose_stack_from_prepared(
     prepared: PreparedComplex,
     coords: torch.Tensor,
@@ -409,6 +473,10 @@ def build_pose_stack_from_prepared(
     needs_ligand_prep = not bool(np.all(prepared.is_polymer))
     base_array = prepared.atom_array.copy()
     _ensure_biotite_get_residue_starts_compat()
+    keep_mask = _sanitize_polymer_protonation_mask(prepared, base_array)
+    if not bool(np.all(keep_mask)):
+        base_array = base_array[keep_mask]
+        coords_np = coords_np[:, keep_mask, :]
     if needs_ligand_prep and base_array.bonds is None:
         base_array.bonds = struc.connect_via_residue_names(base_array, inter_residue=False)
         _add_covalent_links_to_bond_list(base_array, prepared.covalent_links)
