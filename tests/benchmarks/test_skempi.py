@@ -454,3 +454,34 @@ def test_nb_bridge_edges_null_token_kd_fallback_and_null_cluster_id(
             skempi_csv_url="https://example.test/skempi_v2.csv",
             skempi_pdbs_url="https://example.test/SKEMPI2_PDBs.tgz",
         )
+
+
+def test_source_dataset_structure_subdirs_disambiguate_shared_pdb_ids(tmp_path: Path):
+    sk_dir = tmp_path / "pdbs" / "skempi_v2"
+    ab_dir = tmp_path / "pdbs" / "ab_bind"
+    flat_dir = tmp_path / "pdbs"
+    sk_dir.mkdir(parents=True)
+    ab_dir.mkdir(parents=True)
+
+    (sk_dir / "1SHR.pdb").write_text(_MINIMAL_PDB_TEXT, encoding="utf-8")
+    (ab_dir / "1SHR.pdb").write_text(_MINIMAL_PDB_TEXT, encoding="utf-8")
+    (flat_dir / "1FLT.pdb").write_text(_MINIMAL_PDB_TEXT, encoding="utf-8")
+
+    skempi_rows = [
+        "#Pdb;Mutation(s)_cleaned;Hold_out_type;Hold_out_proteins;Affinity_mut (M);Affinity_wt (M);Temperature;Protein 1;Protein 2",
+        "1SHR_H_A;YH100AW;AB/AG;;1e-8;1e-9;298;Fab;Antigen",
+        "1FLT_H_A;YH100AF;AB/AG;;1e-8;1e-9;298;Fab;Antigen",
+    ]
+    (tmp_path / "skempi_v2.csv").write_text("\n".join(skempi_rows) + "\n", encoding="utf-8")
+
+    ab_bind_rows = [
+        '#PDB,"Partners(A/B)",Mutation,"ddG(kcal/mol)"',
+        '1SHR,H/A,"H:Y100AG",-0.50',
+    ]
+    (tmp_path / "ab_bind.csv").write_text("\n".join(ab_bind_rows) + "\n", encoding="utf-8")
+
+    entries = load_benchmark_entries(tmp_path, split="ab_ag")
+    by_src_pdb = {(e.source_dataset, e.pdb_id.upper()): e for e in entries}
+    assert by_src_pdb[("skempi_v2", "1SHR")].structure_path == sk_dir / "1SHR.pdb"
+    assert by_src_pdb[("ab_bind", "1SHR")].structure_path == ab_dir / "1SHR.pdb"
+    assert by_src_pdb[("skempi_v2", "1FLT")].structure_path == flat_dir / "1FLT.pdb"

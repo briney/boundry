@@ -255,10 +255,21 @@ def _partition_entries_by_complex(
     shard_index: int,
     num_shards: int,
 ) -> tuple[dict[str, list[BenchmarkEntry]], list[str], list[str]]:
-    grouped: dict[str, list[BenchmarkEntry]] = {}
+    raw_grouped: dict[str, list[BenchmarkEntry]] = {}
     for entry in entries:
         ckey = _complex_key_for_entry(entry)
-        grouped.setdefault(ckey, []).append(entry)
+        raw_grouped.setdefault(ckey, []).append(entry)
+
+    grouped: dict[str, list[BenchmarkEntry]] = {}
+    for ckey, group in raw_grouped.items():
+        distinct_paths = {e.structure_path for e in group}
+        if len(distinct_paths) <= 1:
+            grouped[ckey] = group
+        else:
+            for entry in group:
+                sub_key = f"{ckey}__{entry.source_dataset}"
+                grouped.setdefault(sub_key, []).append(entry)
+
     sorted_keys = sorted(grouped)
     shard_keys = [
         key for idx, key in enumerate(sorted_keys) if idx % num_shards == shard_index
@@ -911,15 +922,6 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
         )
         try:
             prepared = prepare_complex(complex_spec, hetatm_policy=config.hetatm_policy)
-            mutation_sets = [entry.mutation_set for entry in complex_entries]
-            for mut_set in mutation_sets:
-                validate_mutation_set(
-                    prepared,
-                    mut_set,
-                    allow_interface_breaks=config.allow_interface_breaks,
-                    break_radius_angstrom=base_p2_config.shell_radius,
-                )
-            validate_phase2_mutation_targets(prepared, mutation_sets)
         except RuntimeEnvironmentError:
             raise
         except Exception as exc:
@@ -938,11 +940,66 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
             )
             continue
 
+        valid_entries: list[BenchmarkEntry] = []
+        for entry in complex_entries:
+            try:
+                validate_mutation_set(
+                    prepared,
+                    entry.mutation_set,
+                    allow_interface_breaks=config.allow_interface_breaks,
+                    break_radius_angstrom=base_p2_config.shell_radius,
+                )
+                validate_phase2_mutation_targets(prepared, [entry.mutation_set])
+            except RuntimeEnvironmentError:
+                raise
+            except Exception as exc:
+                if not _is_per_complex_failure(exc) or config.on_complex_error == "raise":
+                    raise
+                _append_shard_error(
+                    errors_path,
+                    complex_key=complex_key,
+                    entries=[entry],
+                    split=config.split,
+                    shard_index=config.shard_index,
+                    protocol_label=None,
+                    num_frames=None,
+                    exc=exc,
+                )
+            else:
+                valid_entries.append(entry)
+
+        if not valid_entries:
+            failed_complex_keys.add(complex_key)
+            continue
+
+        if len(valid_entries) < len(complex_entries):
+            valid_entry_ids = [entry.entry_id for entry in valid_entries]
+            filtered_pending: list[tuple[ProtocolConfig, str, str, int, bool, Path]] = []
+            for task in pending_tasks:
+                _pc, _pid, p_label, nf, is_ps, ckpt_path = task
+                if _should_skip_existing_checkpoint(
+                    ckpt_path,
+                    resume=config.resume,
+                    split=config.split,
+                    protocol_label=p_label,
+                    num_frames=nf,
+                    complex_key=complex_key,
+                    per_site_shell=is_ps,
+                    expected_entry_ids=valid_entry_ids,
+                ):
+                    skipped_checkpoints += 1
+                    checkpoint_paths.append(ckpt_path)
+                else:
+                    filtered_pending.append(task)
+            pending_tasks = filtered_pending
+            if not pending_tasks:
+                continue
+
         for proto_cfg, protocol_id, protocol_label, num_frames, is_per_site, ckpt_path in pending_tasks:
             try:
                 results, p1_sec, p2_sec, cache_hit = _score_complex_task(
                     prepared=prepared,
-                    complex_entries=complex_entries,
+                    complex_entries=valid_entries,
                     proto_cfg=proto_cfg,
                     is_per_site=is_per_site,
                     base_p2_config=base_p2_config,
@@ -960,7 +1017,7 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
                     phase2_seconds=p2_sec,
                     cache_hit=cache_hit,
                     per_site_shell=is_per_site,
-                    entries=complex_entries,
+                    entries=valid_entries,
                     results=results,
                 )
                 _atomic_write_json(ckpt_path, payload)
@@ -975,7 +1032,7 @@ def run_benchmark_shard(config: BenchmarkRunConfig) -> BenchmarkShardSummary:
                 _append_shard_error(
                     errors_path,
                     complex_key=complex_key,
-                    entries=complex_entries,
+                    entries=valid_entries,
                     split=config.split,
                     shard_index=config.shard_index,
                     protocol_label=protocol_label,

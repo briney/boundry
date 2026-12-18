@@ -1018,3 +1018,47 @@ def test_openmm_md_xray_his_ensemble_cache_roundtrip_and_chain_alignment_guard(
         OpenMMMdGenerator(cfg).generate(prepared, device)
 
 
+def test_openmm_md_strips_partial_nterm_hydrogens_before_pdbfixer(tmp_path: Path):
+    _require_openmm()
+    # Drop H3 from both N-termini (SER H 1 and GLU A 1), mimicking Rosetta 2-H N-termini.
+    partial_lines = [
+        line
+        for line in (*_CHAIN_H_LINES, *_CHAIN_A_LINES, "END")
+        if " H3  SER H   1" not in line and " H3  GLU A   1" not in line
+    ]
+    pdb_path = tmp_path / "partial_nterm.pdb"
+    pdb_path.write_text("\n".join(partial_lines) + "\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        )
+    )
+
+    exported_pdb = tmp_path / "exported_for_pdbfixer.pdb"
+    _write_prepared_pdb_for_pdbfixer(prepared, exported_pdb)
+    exported_atoms = [
+        line for line in exported_pdb.read_text(encoding="utf-8").splitlines() if line.startswith("ATOM  ")
+    ]
+    assert exported_atoms
+    assert all(line[76:78].strip().upper() not in {"H", "D"} for line in exported_atoms)
+
+    device = torch.device("cpu")
+    res = OpenMMMdGenerator(
+        OpenMMMdConfig(
+            solvent="gbn2",
+            num_frames=1,
+            equilibration_steps=5,
+            production_steps=5,
+            settle_max_iter=5,
+            seed=0,
+        )
+    ).generate(prepared, device)
+    assert res.pose_stack.n_poses == 1
+    assert res.pose_stack.max_n_blocks == len(prepared.numbering_map)
+    assert all(np.isfinite(e) for e in res.frame_energies)
+
+
+
