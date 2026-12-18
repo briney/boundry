@@ -45,6 +45,39 @@ _GLYCOSIDIC_DONORS: dict[str, tuple[str, ...]] = {
 }
 _SUGAR_LINK_OXYGENS = ("O2", "O3", "O4", "O6")
 _AA_3TO1: dict[str, str] = {three: one for one, three in AA_1TO3.items()}
+_PROTEIN_MAINCHAIN_ATOMS: tuple[str, ...] = ("N", "CA", "C")
+_NA_MAINCHAIN_ATOMS: tuple[str, ...] = ("O5'", "C5'", "C4'", "C3'", "O3'")
+_D_AA_NAME3S: tuple[str, ...] = (
+    "DAL",
+    "DAR",
+    "DSG",
+    "DAS",
+    "DCY",
+    "DGN",
+    "DGL",
+    "DHI",
+    "DIL",
+    "DLE",
+    "DLY",
+    "MED",
+    "DPN",
+    "DPR",
+    "DSN",
+    "DTH",
+    "DTR",
+    "DTY",
+    "DVA",
+)
+_REQUIRED_MAINCHAIN_BY_RESNAME: dict[str, tuple[str, ...]] = {
+    **{
+        name3: _PROTEIN_MAINCHAIN_ATOMS
+        for name3 in (*AA_1TO3.values(), "AIB", *_D_AA_NAME3S)
+    },
+    **{
+        name3: _NA_MAINCHAIN_ATOMS
+        for name3 in ("DA", "DC", "DG", "DT", "A", "C", "G", "U")
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -268,6 +301,53 @@ def _strip_waters_and_map_mse(
         atom_array.element[se_mask] = "S"
 
     return atom_array
+
+
+def _strip_incomplete_polymer_blocks(
+    atom_array: struc.AtomArray,
+    warnings: list[str],
+) -> struc.AtomArray:
+    starts = _residue_spans(atom_array)
+    n_blocks = len(starts) - 1
+    keep_mask = np.ones(atom_array.array_length(), dtype=bool)
+    dropped_labels: list[str] = []
+
+    for b_idx in range(n_blocks):
+        s, e = int(starts[b_idx]), int(starts[b_idx + 1])
+        if bool(np.any(atom_array.hetero[s:e])):
+            continue
+        res_name = str(atom_array.res_name[s]).strip().upper()
+        required = _REQUIRED_MAINCHAIN_BY_RESNAME.get(res_name)
+        if required is None:
+            continue
+        finite_mask = np.isfinite(atom_array.coord[s:e]).all(axis=1)
+        present = set(atom_array.atom_name[s:e][finite_mask].tolist())
+        missing = [atom_name for atom_name in required if atom_name not in present]
+        if missing:
+            keep_mask[s:e] = False
+            chain = str(atom_array.chain_id[s]).strip()
+            resseq = int(atom_array.res_id[s])
+            icode = str(atom_array.ins_code[s]).strip()
+            dropped_labels.append(f"{chain}:{resseq}{icode} ({res_name}, missing {missing})")
+
+    if not dropped_labels:
+        return atom_array
+
+    _emit_warning(
+        warnings,
+        f"Stripped {len(dropped_labels)} polymer block(s) missing required mainchain atoms: "
+        f"{', '.join(dropped_labels)}.",
+    )
+    filtered = atom_array[keep_mask]
+    if filtered.array_length() == 0:
+        raise ValidationError(
+            "Structure contains no complete residues after stripping polymer blocks missing mainchain atoms.",
+            hint=(
+                "Provide resolved mainchain coordinates (N, CA, C for proteins; "
+                "O5', C5', C4', C3', O3' for nucleic acids), not a CA-only or P-only trace."
+            ),
+        )
+    return filtered
 
 
 def _apply_cropping(
@@ -572,11 +652,12 @@ def prepare_complex(
 
     raw_array = _load_structure(spec.structure_path)
     no_water_array = _strip_waters_and_map_mse(raw_array, warnings)
-    paratope_chains, antigen_chains = _validate_partner_chains(spec, no_water_array)
+    complete_array = _strip_incomplete_polymer_blocks(no_water_array, warnings)
+    paratope_chains, antigen_chains = _validate_partner_chains(spec, complete_array)
     paratope_set = set(paratope_chains)
     antigen_set = set(antigen_chains)
 
-    cropped = _apply_cropping(no_water_array, spec, paratope_set, antigen_set)
+    cropped = _apply_cropping(complete_array, spec, paratope_set, antigen_set)
     cleaned = _enforce_hetatm_policy(
         cropped,
         paratope_set=paratope_set,

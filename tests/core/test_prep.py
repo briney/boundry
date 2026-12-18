@@ -464,14 +464,18 @@ def test_prepare_complex_strict_strips_distal_hetatms_and_validates_inputs(tmp_p
 def test_prepare_complex_detects_ca_distance_break_and_sugar_branch_link(tmp_path: Path):
     # CA(1)-CA(2) = 5.0 A (> 4.5 A) even when C(1)-N(2) is 1.4 A (<= 1.8 A)
     lines = [
-        _pdb_line(1, "CA", "ALA", "H", 1, (0.0, 0.0, 0.0), element="C"),
-        _pdb_line(2, "C", "ALA", "H", 1, (1.8, 0.0, 0.0), element="C"),
-        _pdb_line(3, "N", "GLY", "H", 2, (3.2, 0.0, 0.0), element="N"),
-        _pdb_line(4, "CA", "GLY", "H", 2, (5.0, 0.0, 0.0), element="C"),
-        _pdb_line(5, "CA", "VAL", "A", 1, (0.0, 0.0, 4.0), element="C"),
-        _pdb_line(6, "C1", "NAG", "A", 301, (0.0, 1.5, 4.0), element="C", hetero=True),
-        _pdb_line(7, "O4", "NAG", "A", 301, (0.0, 2.9, 4.0), element="O", hetero=True),
-        _pdb_line(8, "C1", "NAG", "A", 302, (0.0, 4.3, 4.0), element="C", hetero=True),
+        _pdb_line(1, "N", "ALA", "H", 1, (-1.2, 0.0, 0.0), element="N"),
+        _pdb_line(2, "CA", "ALA", "H", 1, (0.0, 0.0, 0.0), element="C"),
+        _pdb_line(3, "C", "ALA", "H", 1, (1.8, 0.0, 0.0), element="C"),
+        _pdb_line(4, "N", "GLY", "H", 2, (3.2, 0.0, 0.0), element="N"),
+        _pdb_line(5, "CA", "GLY", "H", 2, (5.0, 0.0, 0.0), element="C"),
+        _pdb_line(6, "C", "GLY", "H", 2, (6.2, 0.0, 0.0), element="C"),
+        _pdb_line(7, "N", "VAL", "A", 1, (-1.2, 0.0, 4.0), element="N"),
+        _pdb_line(8, "CA", "VAL", "A", 1, (0.0, 0.0, 4.0), element="C"),
+        _pdb_line(9, "C", "VAL", "A", 1, (1.2, 0.0, 4.0), element="C"),
+        _pdb_line(10, "C1", "NAG", "A", 301, (0.0, 1.5, 4.0), element="C", hetero=True),
+        _pdb_line(11, "O4", "NAG", "A", 301, (0.0, 2.9, 4.0), element="O", hetero=True),
+        _pdb_line(12, "C1", "NAG", "A", 302, (0.0, 4.3, 4.0), element="C", hetero=True),
     ]
     pdb_path = tmp_path / "ca_break_glycan.pdb"
     pdb_path.write_text("".join(lines))
@@ -671,4 +675,64 @@ def test_core_residue_starts_immune_to_biotite_monkeypatch(
     )
     assert prepared.block_types == ("ALA", "GLY")
     assert any("water" in w.lower() for w in prepared.warnings)
+
+
+def test_prepare_complex_strips_incomplete_polymer_mainchain_stubs_and_rejects_ca_only(
+    tmp_path: Path,
+):
+    import torch
+
+    from boundry.scoring.phase2 import build_pose_stack_from_prepared
+
+    # Chain H: H:1 (ALA) -> H:2 (N-only internal stub, dropped -> chain break H:1->H:3) -> H:3 (GLY)
+    # Chain A: A:1 (VAL) -> A:2 (LEU N-only C-terminal stub like 1UUZ A:130, dropped)
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ALA", "H", 1, (0.0, 0.0, 0.0), extra_atoms=[("O", (1.2, 1.2, 0.0), "O")]
+    )
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "N", "SER", "H", 2, (2.6, 0.0, 0.0), element="N"))
+    serial += 1
+    res_lines, serial = _peptide_residue_lines(
+        serial, "GLY", "H", 3, (7.6, 0.0, 0.0), extra_atoms=[("O", (8.8, 1.2, 0.0), "O")]
+    )
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "VAL", "A", 1, (0.0, 0.0, 4.5), extra_atoms=[("O", (1.2, 1.2, 4.5), "O")]
+    )
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "N", "LEU", "A", 2, (2.6, 0.0, 4.5), element="N"))
+    serial += 1
+
+    stub_pdb = tmp_path / "incomplete_stubs.pdb"
+    stub_pdb.write_text("".join(lines) + "END\n")
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=stub_pdb, paratope_chains=("H",), antigen_chains=("A",))
+    )
+    assert prepared.block_types == ("ALA", "GLY", "VAL")
+    assert prepared.numbering_map.residue_ids == (
+        ResidueId("H", 1),
+        ResidueId("H", 3),
+        ResidueId("A", 1),
+    )
+    assert prepared.chain_break_after_indices == frozenset({0})
+    assert any("missing required mainchain atoms" in w for w in prepared.warnings)
+
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, torch.device("cpu"))
+    assert pose_stack.max_n_blocks == len(prepared.numbering_map)
+
+    # CA-only trace leaves zero complete residues and raises ValidationError cleanly.
+    ca_only_pdb = tmp_path / "ca_only.pdb"
+    ca_only_pdb.write_text(
+        _pdb_line(1, "CA", "ALA", "H", 1, (0.0, 0.0, 0.0), element="C")
+        + _pdb_line(2, "CA", "VAL", "A", 1, (0.0, 0.0, 4.5), element="C")
+        + "END\n"
+    )
+    with pytest.raises(ValidationError, match="no complete residues"):
+        prepare_complex(
+            ComplexSpec(structure_path=ca_only_pdb, paratope_chains=("H",), antigen_chains=("A",))
+        )
+
 
