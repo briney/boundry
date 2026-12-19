@@ -1,6 +1,6 @@
-# Boundry Benchmarks & GAM Calibration
+# Boundry Benchmarks
 
-Boundry includes a stateless, complex-sharded benchmark suite covering SKEMPI v2, AB-Bind, and ZEMu, alongside per-protocol `beta2016` natural cubic spline Generalized Additive Model (GAM) calibration.
+Boundry includes a stateless, complex-sharded benchmark suite covering SKEMPI v2, AB-Bind, and ZEMu, evaluating raw `tmol` `beta2016` REU predictions across protocols and ensemble sizes.
 
 ## Dataset Staging (`--data-dir` / `BOUNDRY_BENCHMARK_DATA`)
 
@@ -22,9 +22,9 @@ If neither `--data-dir` nor `BOUNDRY_BENCHMARK_DATA` points to a staged director
 | `ab_ag` | SKEMPI v2 (`AB/AG`) + AB-Bind crystal | Deduplicates `(PDB, canonical_mutation_set)`, removes `hm_` homology models, and orients paratope vs antigen chains automatically. |
 | `ab_bind_homology` | AB-Bind (`hm_*`) | Homology-modeled antibody-antigen complexes analyzed separately. |
 | `zemu` | ZEMu / `zemu.csv` | Curated subset with experimental `ddG` values. |
-| `skempi_all` | Full SKEMPI v2 | All quantifiable SKEMPI v2 complexes (used as parent training corpus for hierarchical GAM shrinkage). |
+| `skempi_all` | Full SKEMPI v2 | All quantifiable SKEMPI v2 complexes. |
 
-All splits perform temperature-aware replicate averaging (`ddg_exp = R * T * ln(Kd_mut / Kd_wt)`), exclude censored bounds (`>`, `<`) from continuous regression metrics while retaining unambiguous bounds for classification AUROC, and compute transitive `Hold_out_proteins` union-find `cluster_id` groups so homologous complexes never leak across CV folds.
+All splits perform temperature-aware replicate averaging (`ddg_exp = R * T * ln(Kd_mut / Kd_wt)`), exclude censored bounds (`>`, `<`) from continuous regression metrics while retaining unambiguous bounds for classification AUROC, and compute transitive `Hold_out_proteins` union-find `cluster_id` groups for cluster-aware analysis.
 
 ## Stateless Complex-Level Sharding (`--shard-index` / `--num-shards`)
 
@@ -37,7 +37,7 @@ boundry benchmark run \
   --output-dir ./runs_ab_ag \
   --split ab_ag \
   --protocols C-pre,D-gbn2 \
-  --num-frames 35 \
+  --num-frames 15 \
   --shard-index 0 \
   --num-shards 4 \
   --check \
@@ -50,7 +50,7 @@ for shard in 0 1 2 3; do
     --output-dir ./runs_ab_ag \
     --split ab_ag \
     --protocols C-pre,D-gbn2 \
-    --num-frames 35 \
+    --num-frames 15 \
     --cache-dir ./ensemble_cache \
     --shard-index "$shard" \
     --num-shards 4 \
@@ -65,44 +65,17 @@ done
 - **Complex error isolation**: Under the default `--on-complex-error record`, invalid complexes are logged to `<output-dir>/errors_shard_<shard_index>.jsonl` while remaining complexes finish.
 - **Per-site shell sampling (`--per-site-shell`)**: Groups mutations by their `8.0 A` heavy-atom neighborhood shell and passes each shell as `active_region` to Protocol B (`tmol_backrub`), tagging checkpoints as `<protocol>+per_site_shell`.
 
-## GAM Calibration & Hierarchical Shrinkage
+## Leaderboard & Diagnostic Outputs
 
-`boundry benchmark summarize` aggregates all shard checkpoints and (unless `--no-fit-gam` is passed) evaluates two calibrated heads alongside `raw`:
-
-- `gam_interface`: 1D clamped natural cubic spline GAM over `beta2016` `per_term_interface_deltas`.
-- `gam_interface_stability`: 1D spline GAM over both `per_term_interface_deltas` and `per_term_stability_deltas`.
-
-Calibration uses complex-clustered nested cross-validation (`group_kfold_indices` over `cluster_id`), outer out-of-fold predictions for unbiased leaderboard evaluation, quantile tail clamping, diagonal ridge regularization scaled by knot span, optional monotonicity constraints, and optional L2 shrinkage toward a `skempi_all` parent GAM (`--parent-gam-dir`).
+`boundry benchmark summarize` aggregates all shard checkpoints and writes four atomic artifacts to `--output-dir`:
 
 ```bash
-# 1. Summarize skempi_all and export parent GAM artifacts
-boundry benchmark summarize \
-  --runs-dir ./runs_skempi_all \
-  --output-dir ./summary_skempi_all \
-  --fit-gam \
-  --export-gam-dir ./gam_parent \
-  --json
-
-# 2. Summarize ab_ag with hierarchical shrinkage toward parent GAMs and export ab_bind artifacts
 boundry benchmark summarize \
   --runs-dir ./runs_ab_ag \
   --output-dir ./summary_ab_ag \
-  --fit-gam \
-  --parent-gam-dir ./gam_parent \
-  --export-gam-dir ./gam_ab_bind \
   --json
 ```
 
-### Applying GAM Calibration in `boundry score`
-
-- `--gam auto` (default): Resolves packaged GAM artifacts for `(normalize_gam_protocol_id(protocol), --gam-split)` (default `--gam-split ab_bind`). If none is packaged for that pair, logs a single `WARNING` to `stderr` and leaves `ddg_gam` as `null`.
-- `--gam /path/to/model.json`: Loads an explicit exported GAM artifact and populates `ddg_gam` without altering `ddg_raw`. Missing or malformed JSON fails fast with exit `3`.
-- `--gam none`: Disables GAM calibration silently (`ddg_gam: null`, zero warnings).
-
-## Leaderboard & Diagnostic Outputs
-
-`boundry benchmark summarize` writes four atomic artifacts to `--output-dir`:
-
-- `leaderboard.md` & `leaderboard.csv`: Per-protocol, per-frame, per-head (`raw`, `gam_interface`, `gam_interface_stability`) accuracy (`per_complex_mean_pearson_r`, `per_complex_mean_spearman_rho`, `global_pearson_r`, `global_spearman_rho`, `mae`, `rmse`, `stabilizing_auroc`, `precision_at_top_10pct`), GPU throughput (`cold_seconds_per_mutation`, `warm_100_seconds_per_mutation`, `warm_1000_seconds_per_mutation`), and per-split Pareto frontier flags (`on_pareto_frontier`), plus diagnostic stratifications (`overall`, `single_point`, `multi_point`, `small_to_large`, `affinity_improving`).
-- `predictions.csv`: Mutation-level raw, stability, uncertainty, and out-of-fold GAM predictions.
-- `summary.json`: Full machine-readable leaderboard, Pareto frontier, and exported GAM paths.
+- `leaderboard.md` & `leaderboard.csv`: Per-protocol, per-frame accuracy in raw `tmol` `beta2016` REU (`scoring_head == "raw"`): `per_complex_mean_pearson_r`, `per_complex_mean_spearman_rho`, `global_pearson_r`, `global_spearman_rho`, `mae`, `rmse`, `stabilizing_auroc`, `precision_at_top_10pct`, GPU throughput (`cold_seconds_per_mutation`, `warm_100_seconds_per_mutation`, `warm_1000_seconds_per_mutation`), and per-split Pareto frontier flags (`on_pareto_frontier`), plus diagnostic stratifications (`overall`, `single_point`, `multi_point`, `small_to_large`, `affinity_improving`).
+- `predictions.csv`: Mutation-level raw `ddg_raw`, `ddg_stability_raw`, `ddg_std`, `ddg_sem`, `ddg_median`, and experimental `ddg_exp`.
+- `summary.json`: Full machine-readable leaderboard and Pareto frontier summary.

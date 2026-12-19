@@ -1,54 +1,75 @@
-# Boundry Phase-1 Ensemble Protocols & Caching
+# Boundry Runtime Modes, Phase-1 Protocols & Caching
 
-Boundry supports a baseline single-frame mode and four conformational-ensemble Phase-1 protocols (A, B, C, and D) that generate wild-type `PoseStack` ensembles before batched Phase-2 `tmol` `beta2016` packing, restrained L-BFGS minimization, and ddG scoring.
+Boundry exposes three empirically calibrated runtime modes (`--mode fast | default | accurate`) built on top of four modular Phase-1 conformational ensemble protocols (A, B, C, and D) plus a `single_frame` baseline. All protocols feed the same batched Phase-2 `tmol` `beta2016` packing, restrained Cartesian L-BFGS minimization, and REU ddG scoring engine.
 
-## Protocol Presets (`--protocol`)
+## Runtime Modes (`--mode`)
+
+| Mode | Composition | Frames per Variant | Backend | Intended Use |
+| --- | --- | --- | --- | --- |
+| `fast` | `B-short(5) + C-pre(5)` | `10` | Pure `tmol` | High-throughput screening, large saturation scans, and fast oracle dataset labeling. |
+| `default` | `B-short(15) + C-pre(15)` | `30` | Pure `tmol` | Balanced everyday scoring and iterative affinity maturation (used when neither `--mode` nor `--protocol` is passed). |
+| `accurate` | Stage 1: `B-short(5) + C-pre(5)` (subsampled from 15-frame ensembles) -> Stage 2 top 25%: `B-short(15) + C-pre(15) + D-gbn2(15)` | `10` (Stage 1) / `45` (promoted Stage 2; `45` for all under `--no-funnel`) | `tmol` + OpenMM (`boundry[md]`) | Highest-accuracy antibody-antigen ranking via two-stage multi-physics funneling. |
+
+### Two-Stage Funnel Details (`--mode accurate`)
+
+- When `M > 8` and `funnel_fraction < 1.0` (default `0.25`):
+  1. Boundry generates (or loads from `--cache-dir`) `B-short(15)` and `C-pre(15)` once, then deterministically subsamples 5 equispaced frames (`0, 3, 7, 10, 14`) from each for Stage 1 (`10` frames total).
+  2. Stage 1 ranks all `M` candidates and promotes the top `max(8, ceil(funnel_fraction * M))` candidates to Stage 2.
+  3. Stage 2 reuses the already-generated 15-frame `B-short(15)` and `C-pre(15)` ensembles, generates (or loads from `--cache-dir`) the 15-frame `D-gbn2(15)` OpenMM MD ensemble, and averages all `45` per-frame interface/stability deltas (`combine_protocol_ddg_results`).
+- Unpromoted Stage-1 candidates keep their physical 10-frame REU scores (`len(per_frame_ddg) == 10`); promoted Stage-2 candidates report their physical 45-frame REU scores (`len(per_frame_ddg) == 45`). Pass `--no-funnel` (or `--funnel-fraction 1.0`) to skip Stage 1 and evaluate all candidates on all `45` frames.
+- If `openmm` or `pdbfixer` is not installed, `--mode accurate` fails fast with `RUNTIME_ENVIRONMENT_ERROR` (exit `4`) and recommends `pip install 'boundry[md]'` or `--mode default`.
+
+## Expert Single-Protocol Overrides (`--protocol`)
+
+Pass `--protocol <name>` (mutually exclusive with `--mode`, optionally paired with `--num-frames N`) to run a single Phase-1 protocol directly:
 
 | Preset / Name | Config Class | Backend | Summary |
 | --- | --- | --- | --- |
 | `single_frame` | `SingleFrameConfig` | `tmol` | Single C-alpha-restrained `beta2016` settle (`num_frames=1`, `settle_max_iter=200`). |
-| `openmm_md`, `A-gbn2` | `OpenMMMdConfig` | OpenMM + `tmol` | Restrained implicit-solvent (`gbn2`, `2.0 fs` timestep) MD + `tmol` settle (`num_frames=35`). |
-| `A-tip3p` | `OpenMMMdConfig` | OpenMM + `tmol` | Restrained explicit-solvent (`tip3pfb`, `0.15 M` salt, `4.0 fs` HMR timestep, minimum-image re-imaging) MD + `tmol` settle (`num_frames=35`). |
+| `openmm_md`, `A-gbn2` | `OpenMMMdConfig` | OpenMM + `tmol` | Restrained implicit-solvent (`gbn2`, `2.0 fs` timestep, `0.4 ns` equilibration + `2.0 ns` production = `200,000` / `1,000,000` steps) MD + `tmol` settle (`num_frames=35`). |
+| `A-tip3p` | `OpenMMMdConfig` | OpenMM + `tmol` | Restrained explicit-solvent (`tip3pfb`, `0.15 M` salt, `4.0 fs` HMR timestep, `0.4 ns` equilibration + `2.0 ns` production = `100,000` / `500,000` steps, minimum-image re-imaging) MD + `tmol` settle (`num_frames=35`). |
 | `tmol_backrub` | `TmolBackrubConfig` | `tmol` | Batched Backrub MC + side-chain chi sampling (`steps_per_active_residue=1500`, `num_frames=35`). |
 | `B-35k` | `TmolBackrubConfig` | `tmol` | Batched Backrub MC fixed at `35000` steps (`num_frames=35`). |
 | `B-short` | `TmolBackrubConfig` | `tmol` | Short batched Backrub MC (`10000` steps, `num_frames=35`). |
 | `B-mala` | `TmolBackrubConfig` | `tmol` | Cartesian MALA ablation (`1000` gradient-informed Langevin steps with C-alpha pair restraints). |
 | `tmol_fastrelax`, `C-pre` | `TmolFastRelaxConfig` | `tmol` | Perturbed (`0.25 A`), `fa_ljrep`-ramped `(0.02, 0.25, 0.55, 1.0)` `tmol` FastRelax on WT in Phase 1 (`mode="pre"`). |
 | `C-post` | `TmolFastRelaxConfig` | `tmol` | Replicates settled WT in Phase 1 and applies `fa_ljrep`-ramped perturbed FastRelax independently to WT and mutant branches per shell in Phase 2 (`mode="post"`). |
-| `openmm_md_fastrelax`, `D-gbn2` | `OpenMMMdFastRelaxConfig` | OpenMM + `tmol` | Hybrid A+C (`gbn2`): reuses Protocol A MD ensemble (and cache) with Phase-2 `fa_ljrep` ramping `(0.02, 0.25, 0.55, 1.0)`. |
-| `D-tip3p` | `OpenMMMdFastRelaxConfig` | OpenMM + `tmol` | Hybrid A+C (`tip3pfb`): reuses Protocol A explicit-solvent MD ensemble (and cache) with Phase-2 `fa_ljrep` ramping. |
+| `openmm_md_fastrelax`, `D-gbn2` | `OpenMMMdFastRelaxConfig` | OpenMM + `tmol` | Hybrid A+C (`gbn2`, `0.4 ns` eq + `2.0 ns` prod): reuses Protocol A MD ensemble (and cache) with Phase-2 `fa_ljrep` ramping `(0.02, 0.25, 0.55, 1.0)`. |
+| `D-tip3p` | `OpenMMMdFastRelaxConfig` | OpenMM + `tmol` | Hybrid A+C (`tip3pfb`, `0.4 ns` eq + `2.0 ns` prod): reuses Protocol A explicit-solvent MD ensemble (and cache) with Phase-2 `fa_ljrep` ramping. |
 
 ## Active Region & Restraints
 
 - **Interface active region (`12.0 A`)**: Heavy atoms across `--paratope` and `--antigen` within `12.0 A` define the flexible Phase-1 active region (or pass explicit `ResidueId` targets via `generate_ensemble(..., active_residues=...)`).
 - **Protocols A & D**: Active-region residues are unrestrained during OpenMM MD; exterior polymer backbone heavy atoms (`N`, `CA`, `C`, `O`) use flat-bottom harmonic restraints (`k = 5.0 kcal/mol/A^2`, `r0 = 0.5 A`); residues flanking internal chain breaks use tight harmonic restraints (`k = 10.0 kcal/mol/A^2`).
 - **Protocols B & C-pre**: Exterior residues outside the active region remain strictly frozen (`0.0 A` drift).
-- **Phase-2 `beta2016` score terms**: Interface and stability decompositions use exact `tmol` `beta2016` term names (`fa_ljatr`, `fa_ljrep`, `fa_elec`, `fa_sol`, `lk_ball`, `hbond`, `dunbrack_rot`, etc.). During FastRelax ramping, `tmol.ScoreType.fa_ljrep` is scaled across the ramp stages and restored cleanly.
+- **Phase-2 `beta2016` score terms**: Interface and stability decompositions use exact `tmol` `beta2016` term names (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, `dunbrack_rot`, `cart_lengths`, etc.). During FastRelax ramping, `tmol.ScoreType.fa_ljrep` is scaled across the ramp stages and restored cleanly.
 
 ## On-Disk `EnsembleCache` (`--cache-dir`)
 
 - Pass `--cache-dir <dir>` on the CLI (or `cache_dir=<dir>` to `score_mutations` / `generate_ensemble`) to enable content-addressed atomic disk caching (`<sha256>.tensors.npz` and `<sha256>.meta.json`).
 - Cache keys hash the prepared structure (coordinates, residue IDs, block types, atom names, covalent links, partner blocks, chain breaks), protocol `cache_config_dict()`, and active region indices.
 - **Tautomer safety**: Cached `PoseStack` serialization records per-frame active `PackedBlockTypes` names so frames with mixed `HIS` / `HIS_D` / `HIS_POS` protonation states round-trip without schema mismatch.
-- **Shared A/D cache**: `OpenMMMdFastRelaxConfig.cache_config_dict()` delegates to `OpenMMMdConfig.cache_config_dict()`, so running `D-gbn2` or `D-tip3p` after `A-gbn2` or `A-tip3p` with the same `--cache-dir`, `--num-frames`, and `--seed` hits the cached MD trajectory without re-running OpenMM.
+- **Shared A/D cache and mode reuse**: `OpenMMMdFastRelaxConfig.cache_config_dict()` delegates to `OpenMMMdConfig.cache_config_dict()`, so `D-gbn2` reuses `A-gbn2` trajectories automatically. Similarly, running `--mode accurate` after `--mode default` with the same `--cache-dir` hits both `B-short(15)` and `C-pre(15)` cache entries and only runs `D-gbn2(15)`.
 
 ## CLI & Python Examples
 
 ```bash
-# Score with Protocol C-pre and persist the WT ensemble in ./cache
+# Score with the default pure-tmol mode and persist WT ensembles in ./cache
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW \
-  --protocol C-pre --num-frames 10 --cache-dir ./cache --seed 0 --json
+  --mode default --cache-dir ./cache --seed 0 --json
 
-# Run Protocol A (gbn2), then reuse its cached MD ensemble in Protocol D
-boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW \
-  --protocol A-gbn2 --num-frames 10 --cache-dir ./cache --json
+# Upgrade to --mode accurate (reuses cached B-short(15) + C-pre(15), adds D-gbn2(15))
+boundry score complex.pdb --paratope H,L --antigen A --mutations mutations.txt \
+  --mode accurate --cache-dir ./cache --seed 0 --json
+
+# Expert single-protocol override
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AF \
-  --protocol D-gbn2 --num-frames 10 --cache-dir ./cache --json
+  --protocol C-pre --num-frames 10 --cache-dir ./cache --json
 ```
 
 ```python
 import boundry
 
-ens = boundry.generate_ensemble(spec, protocol="B-35k", cache_dir="./cache", device="cpu")
-results = boundry.score_mutations(spec, ["H:A3W"], protocol="C-post", cache_dir="./cache", device="cpu")
+ens = boundry.generate_ensemble(spec, protocol="B-short", cache_dir="./cache", device="cpu")
+results = boundry.score_mutations(spec, ["H:A3W"], mode="default", cache_dir="./cache", device="cpu")
 ```

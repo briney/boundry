@@ -1,4 +1,4 @@
-"""Agent-first Typer CLI for boundry (manual, runtime, score, optimize, oracle-dataset, and benchmark)."""
+"""Agent-first Typer CLI for boundry (manual, doctor, score, optimize, and benchmark)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn, cast
 
@@ -33,6 +34,7 @@ from boundry.benchmarks.skempi import (
     resolve_benchmark_data_dir,
 )
 from boundry.core.errors import BoundryError, RuntimeEnvironmentError, ValidationError
+from boundry.core.prep import prepare_complex
 from boundry.core.runtime import RuntimeInfo, detect_runtime
 from boundry.core.types import (
     ComplexSpec,
@@ -42,14 +44,15 @@ from boundry.core.types import (
     PreflightReport,
     parse_mutation_set,
 )
-from boundry.ensembles.base import parse_protocol_config
+from boundry.ensembles.base import ProtocolConfig, RuntimeMode, parse_protocol_config
 from boundry.manual import AVAILABLE_TOPICS, load_manual
-from boundry.scoring.gam import load_gam_from_path, normalize_gam_split
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.design import (
     STANDARD_AMINO_ACIDS_3,
     LeadMaterializationMode,
     LiabilityFilterConfig,
+    enumerate_single_site_mutations,
+    resolve_designable_positions,
 )
 from boundry.workflows.optimize import (
     OptimizeConfig,
@@ -59,13 +62,25 @@ from boundry.workflows.optimize import (
     optimize_interface,
 )
 from boundry.workflows.oracle import (
+    ORACLE_COLUMN_NAMES,
     OracleConfig,
     OracleShardPreflight,
     OracleShardSummary,
+    _atomic_write_parquet_table,
+    _require_pyarrow,
+    build_oracle_arrow_schema,
     check_oracle_shard,
+    detect_score_input_kind,
     run_oracle_shard,
+    write_single_complex_parquet,
 )
-from boundry.workflows.score import check_mutations, score_mutations
+from boundry.workflows.score import (
+    DEFAULT_FUNNEL_FRACTION,
+    ScoringPlan,
+    check_mutations,
+    resolve_scoring_mode,
+    score_mutations,
+)
 
 app = typer.Typer(
     rich_markup_mode=None,
@@ -286,7 +301,6 @@ def _results_to_csv(results: Sequence[DdGResult]) -> str:
         "mutations",
         "label",
         "ddg_raw",
-        "ddg_gam",
         "ddg_stability_raw",
         "ddg_std",
         "ddg_sem",
@@ -304,7 +318,6 @@ def _results_to_csv(results: Sequence[DdGResult]) -> str:
                 "mutations": _format_mutation_set(res.mutation_set),
                 "label": "" if res.mutation_set.label is None else res.mutation_set.label,
                 "ddg_raw": res.ddg_raw,
-                "ddg_gam": "" if res.ddg_gam is None else res.ddg_gam,
                 "ddg_stability_raw": res.ddg_stability_raw,
                 "ddg_std": res.ddg_std,
                 "ddg_sem": res.ddg_sem,
@@ -370,10 +383,8 @@ def _format_results_human(results: Sequence[DdGResult]) -> str:
     lines: list[str] = []
     for res in results:
         mut_label = _format_mutation_set(res.mutation_set)
-        gam_str = "none" if res.ddg_gam is None else f"{res.ddg_gam:.4f}"
         lines.append(
             f"{mut_label}\tddg_raw={res.ddg_raw:.4f}\t"
-            f"ddg_gam={gam_str}\t"
             f"ddg_stability_raw={res.ddg_stability_raw:.4f}\t"
             f"ddg_std={res.ddg_std:.4f}\tn_frames={len(res.per_frame_ddg)}"
         )
@@ -415,7 +426,6 @@ def _format_benchmark_summary_human(report: BenchmarkSummaryReport) -> str:
         f"leaderboard_csv_path: {report.leaderboard_csv_path}",
         f"predictions_csv_path: {report.predictions_csv_path}",
         f"summary_json_path: {report.summary_json_path}",
-        f"exported_gam_paths: {len(report.exported_gam_paths)}",
     ]
     return "\n".join(lines)
 
@@ -565,16 +575,113 @@ def _parse_benchmark_num_frames(raw_frames: Sequence[str] | None) -> tuple[int, 
     return tuple(parsed)
 
 
-def _validate_score_gam_preflight(gam: str, gam_split: str) -> None:
-    normalize_gam_split(gam_split)
-    cleaned = gam.strip()
-    if not cleaned:
+_MANIFEST_SINGLE_FILE_SUFFIXES: frozenset[str] = frozenset({".parquet", ".pq", ".csv", ".json"})
+_STRUCTURE_OUTPUT_SUFFIXES: frozenset[str] = frozenset({".json", ".csv", ".parquet", ".pq"})
+_VALID_SINGLE_SCAN_POLICIES: frozenset[str] = frozenset(
+    {"paratope_saturation", "interface_saturation"}
+)
+
+
+def _resolve_cli_scoring_options(
+    *,
+    mode: str | None,
+    protocol: str | None,
+    num_frames: int | None,
+    funnel_fraction: float | None,
+    no_funnel: bool,
+    seed: int | None,
+) -> tuple[RuntimeMode | None, ProtocolConfig | None, float, ScoringPlan]:
+    if mode is not None and protocol is not None:
         raise ValidationError(
-            "gam specification cannot be empty.",
-            hint="Pass 'auto', 'none', or a path to a calibrated GAM JSON artifact.",
+            "Cannot specify both --mode and --protocol.",
+            hint=(
+                "Use --mode fast|default|accurate for empirically calibrated presets, "
+                "or pass --protocol <name> alone for a single Phase-1 protocol."
+            ),
         )
-    if cleaned.lower() not in {"auto", "none"}:
-        load_gam_from_path(Path(cleaned))
+    if funnel_fraction is not None and no_funnel:
+        raise ValidationError(
+            "Cannot specify both --funnel-fraction and --no-funnel.",
+            hint="Use --no-funnel (equivalent to --funnel-fraction 1.0) or pass --funnel-fraction alone.",
+        )
+
+    funnel_flag_set = no_funnel or funnel_fraction is not None
+    if funnel_flag_set and (
+        protocol is not None or mode is None or mode.strip().lower() != "accurate"
+    ):
+        raise ValidationError(
+            "--funnel-fraction and --no-funnel only apply to '--mode accurate'.",
+            hint="Pass '--mode accurate' together with '--funnel-fraction' or '--no-funnel'.",
+        )
+
+    if protocol is not None:
+        protocol_cfg = parse_protocol_config(
+            protocol,
+            num_frames=num_frames,
+            seed=seed,
+        )
+        plan = resolve_scoring_mode(
+            mode=None,
+            protocol=protocol_cfg,
+            funnel_fraction=DEFAULT_FUNNEL_FRACTION,
+            seed=seed,
+        )
+        return None, protocol_cfg, DEFAULT_FUNNEL_FRACTION, plan
+
+    eff_funnel = (
+        1.0
+        if no_funnel
+        else (DEFAULT_FUNNEL_FRACTION if funnel_fraction is None else funnel_fraction)
+    )
+    plan = resolve_scoring_mode(
+        mode=mode,
+        protocol=None,
+        num_frames=num_frames,
+        funnel_fraction=eff_funnel,
+        seed=seed,
+    )
+    resolved_funnel = eff_funnel if plan.mode == "accurate" else DEFAULT_FUNNEL_FRACTION
+    return plan.mode, None, resolved_funnel, plan
+
+
+def _read_oracle_parquet_rows(parquet_path: Path | None, *, pq: Any) -> list[dict[str, Any]]:
+    if parquet_path is None or not parquet_path.is_file():
+        return []
+    table = pq.read_table(parquet_path)
+    raw_rows = table.to_pylist()
+    normalized: list[dict[str, Any]] = []
+    for row in raw_rows:
+        item = dict(row)
+        for map_col in ("per_term_interface_deltas", "per_term_stability_deltas"):
+            raw_map = item.get(map_col)
+            if isinstance(raw_map, dict):
+                item[map_col] = {str(k): float(v) for k, v in raw_map.items()}
+            elif raw_map is not None:
+                item[map_col] = {str(k): float(v) for k, v in raw_map}
+            else:
+                item[map_col] = {}
+        normalized.append(item)
+    return normalized
+
+
+def _oracle_rows_to_csv(rows: Sequence[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(ORACLE_COLUMN_NAMES))
+    writer.writeheader()
+    json_cols = {
+        "paratope_chains",
+        "antigen_chains",
+        "mutation_list",
+        "per_term_interface_deltas",
+        "per_term_stability_deltas",
+    }
+    for row in rows:
+        out_row: dict[str, Any] = {}
+        for col in ORACLE_COLUMN_NAMES:
+            val = row[col]
+            out_row[col] = _dump_json(val, indent=None) if col in json_cols else val
+        writer.writerow(out_row)
+    return buf.getvalue()
 
 
 def _write_output_file(
@@ -634,7 +741,7 @@ def manual(
 
 
 @app.command()
-def runtime(
+def doctor(
     device: Annotated[
         str | None,
         typer.Option(
@@ -680,49 +787,151 @@ def runtime(
 
 @app.command()
 def score(
-    structure: Annotated[
+    input_path: Annotated[
         Path,
-        typer.Argument(help="Path to input PDB or mmCIF structure."),
+        typer.Argument(
+            metavar="INPUT",
+            help=(
+                "Path to a PDB/mmCIF structure or a multi-complex manifest "
+                "(.json, .jsonl, .csv, .tsv, or .parquet)."
+            ),
+        ),
     ],
     paratope: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--paratope",
-            help="Comma-separated paratope chain IDs (e.g. 'H,L').",
+            help="Comma-separated paratope chain IDs for single-structure input (e.g. 'H,L').",
         ),
-    ],
+    ] = None,
     antigen: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--antigen",
-            help="Comma-separated antigen chain IDs (e.g. 'A').",
+            help="Comma-separated antigen chain IDs for single-structure input (e.g. 'A').",
         ),
-    ],
+    ] = None,
     mutations: Annotated[
-        list[str],
+        list[str] | None,
         typer.Option(
             "--mutations",
-            help="Inline mutation spec(s) or path to a newline-delimited mutation file.",
+            help="Inline mutation spec(s) or path to a newline-delimited mutation file (single-structure input).",
         ),
-    ],
+    ] = None,
+    scan: Annotated[
+        str | None,
+        typer.Option(
+            "--scan",
+            help=(
+                "Single-structure saturation scan policy: paratope_saturation or interface_saturation "
+                "(mutually exclusive with --mutations)."
+            ),
+        ),
+    ] = None,
+    positions: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--positions",
+            help=(
+                "Explicit residue IDs for single-structure --scan (e.g. 'H:100A,H:101'), "
+                "comma-separated or repeated."
+            ),
+        ),
+    ] = None,
+    design_radius: Annotated[
+        float,
+        typer.Option(
+            "--design-radius",
+            help="Heavy-atom interface cutoff in Angstroms for single-structure --scan.",
+        ),
+    ] = 6.0,
+    mode: Annotated[
+        str | None,
+        typer.Option(
+            "--mode",
+            help=(
+                "Empirically calibrated runtime mode: fast, default, or accurate "
+                "(defaults to 'default' when --protocol is omitted)."
+            ),
+        ),
+    ] = None,
+    funnel_fraction: Annotated[
+        float | None,
+        typer.Option(
+            "--funnel-fraction",
+            help="Stage-1 promotion fraction in (0.0, 1.0] for '--mode accurate' (default: 0.25).",
+        ),
+    ] = None,
+    no_funnel: Annotated[
+        bool,
+        typer.Option(
+            "--no-funnel",
+            help="Disable Stage-1 funneling under '--mode accurate' (score all candidates on all 45 frames).",
+        ),
+    ] = False,
     protocol: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--protocol",
             help=(
-                "Phase-1 ensemble protocol or preset "
+                "Expert single-protocol override "
                 "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
-                "C-pre, C-post, D-gbn2, D-tip3p)."
+                "C-pre, C-post, D-gbn2, D-tip3p). Mutually exclusive with --mode."
             ),
         ),
-    ] = "single_frame",
+    ] = None,
     num_frames: Annotated[
         int | None,
         typer.Option(
             "--num-frames",
-            help="Override number of Phase-1 ensemble frames.",
+            help="Override number of Phase-1 ensemble frames (requires --protocol).",
         ),
     ] = None,
+    max_min_iter: Annotated[
+        int,
+        typer.Option(
+            "--max-min-iter",
+            help="Maximum Phase-2 Cartesian L-BFGS iterations.",
+        ),
+    ] = 200,
+    max_poses_per_batch: Annotated[
+        int | None,
+        typer.Option(
+            "--max-poses-per-batch",
+            help="Override maximum PoseStack poses per batch.",
+        ),
+    ] = None,
+    allowed_aas: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-aas",
+            help=(
+                "Allowed canonical amino acids for saturation scans (1- or 3-letter), "
+                "comma-separated or repeated (default: all 20 standard amino acids)."
+            ),
+        ),
+    ] = None,
+    exclude_unpaired_cys: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-unpaired-cys/--allow-unpaired-cys",
+            help="Exclude saturation mutations introducing unpaired cysteines (default: allow).",
+        ),
+    ] = False,
+    exclude_n_glycan_motif: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-n-glycan-motif/--allow-n-glycan-motif",
+            help="Exclude saturation mutations creating emergent N-X-[S/T] (X != P) sequons (default: allow).",
+        ),
+    ] = False,
+    exclude_pro_in_helix: Annotated[
+        bool,
+        typer.Option(
+            "--exclude-pro-in-helix/--allow-pro-in-helix",
+            help="Exclude proline substitutions inside alpha-helical backbone regions (default: allow).",
+        ),
+    ] = False,
     cache_dir: Annotated[
         Path | None,
         typer.Option(
@@ -730,13 +939,41 @@ def score(
             help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
         ),
     ] = None,
-    seed: Annotated[
-        int | None,
+    structures_dir: Annotated[
+        Path | None,
         typer.Option(
-            "--seed",
-            help="Override random seed for Phase-1 sampling and Phase-2 scoring.",
+            "--structures-dir",
+            help="Optional base directory for resolving relative structure_path entries in a manifest.",
         ),
     ] = None,
+    shard_index: Annotated[
+        int,
+        typer.Option(
+            "--shard-index",
+            help="Zero-based shard index in [0, num-shards) for manifest scoring.",
+        ),
+    ] = 0,
+    num_shards: Annotated[
+        int,
+        typer.Option(
+            "--num-shards",
+            help="Total number of complex-level shards (>= 1) for manifest scoring.",
+        ),
+    ] = 1,
+    on_complex_error: Annotated[
+        str,
+        typer.Option(
+            "--on-complex-error",
+            help="Manifest complex failure policy: record (log to errors_shard_*.jsonl) or raise.",
+        ),
+    ] = "record",
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume/--no-resume",
+            help="Skip valid matching per-complex Parquet part files already present in manifest output dir.",
+        ),
+    ] = True,
     hetatm_policy: Annotated[
         HetatmPolicy,
         typer.Option(
@@ -752,13 +989,6 @@ def score(
             help="Allow polymer chain breaks within the mutation active shell.",
         ),
     ] = False,
-    max_poses_per_batch: Annotated[
-        int | None,
-        typer.Option(
-            "--max-poses-per-batch",
-            help="Override maximum PoseStack poses per batch.",
-        ),
-    ] = None,
     device: Annotated[
         str | None,
         typer.Option(
@@ -766,25 +996,21 @@ def score(
             help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
         ),
     ] = None,
-    gam: Annotated[
-        str,
+    seed: Annotated[
+        int | None,
         typer.Option(
-            "--gam",
-            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
+            "--seed",
+            help="Override random seed for Phase-1 sampling and Phase-2 scoring.",
         ),
-    ] = "auto",
-    gam_split: Annotated[
-        str,
-        typer.Option(
-            "--gam-split",
-            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
-        ),
-    ] = "ab_bind",
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option(
             "--output",
-            help="Optional output path (.json or .csv) written atomically.",
+            help=(
+                "Output file (.json, .csv, .parquet/.pq) or output directory "
+                "(for sharded/resumable manifest runs)."
+            ),
         ),
     ] = None,
     check: Annotated[
@@ -802,106 +1028,411 @@ def score(
         ),
     ] = False,
 ) -> None:
-    """Validate mutations (--check) or compute Phase-2 interface and stability ddG."""
+    """Validate (--check) or score interface and stability ddG (in REU) for a structure or manifest."""
     try:
-        if output is not None:
-            try:
-                is_dir = output.is_dir()
-            except OSError as exc:
-                raise ValidationError(
-                    f"Invalid output path '{output}': {exc}",
-                    hint="Specify a writable file path ending in '.json' or '.csv'.",
-                ) from exc
-            if is_dir:
-                raise ValidationError(
-                    f"Output path '{output}' is an existing directory.",
-                    hint="Specify a writable file path ending in '.json' or '.csv', not a directory.",
-                )
-            if output.suffix.lower() not in {".json", ".csv"}:
-                raise ValidationError(
-                    f"Unsupported output format '{output.suffix}' for '{output}'.",
-                    hint="Specify an output path ending in '.json' or '.csv'.",
-                )
+        _validate_dir_option(cache_dir, flag_name="--cache-dir")
+        _validate_dir_option(structures_dir, flag_name="--structures-dir")
 
-        if cache_dir is not None:
-            try:
-                if cache_dir.exists() and not cache_dir.is_dir():
-                    raise ValidationError(
-                        f"Cache path '{cache_dir}' exists and is not a directory.",
-                        hint="Specify a directory path for --cache-dir.",
-                    )
-            except OSError as exc:
-                raise ValidationError(
-                    f"Invalid --cache-dir path '{cache_dir}': {exc}",
-                    hint="Specify a writable directory path for --cache-dir.",
-                ) from exc
-
-        protocol_config = parse_protocol_config(
-            protocol,
+        resolved_mode, resolved_protocol, resolved_funnel, plan = _resolve_cli_scoring_options(
+            mode=mode,
+            protocol=protocol,
             num_frames=num_frames,
+            funnel_fraction=funnel_fraction,
+            no_funnel=no_funnel,
             seed=seed,
         )
-        paratope_chains = _parse_chain_list(paratope, "--paratope")
-        antigen_chains = _parse_chain_list(antigen, "--antigen")
-        mutation_sets = _parse_mutations_inputs(mutations)
-        complex_spec = ComplexSpec(
-            structure_path=structure,
-            paratope_chains=paratope_chains,
-            antigen_chains=antigen_chains,
+
+        input_kind = detect_score_input_kind(input_path)
+
+        parsed_allowed_aas = (
+            tuple(
+                _split_comma_option(
+                    allowed_aas,
+                    flag_name="--allowed-aas",
+                    hint=(
+                        "Provide canonical 1- or 3-letter amino-acid codes "
+                        "such as 'A,W' or 'ALA,TRP'."
+                    ),
+                )
+            )
+            if allowed_aas is not None
+            else STANDARD_AMINO_ACIDS_3
+        )
+        liability_filter = (
+            LiabilityFilterConfig(
+                exclude_unpaired_cys=exclude_unpaired_cys,
+                exclude_n_glycan_motif=exclude_n_glycan_motif,
+                exclude_pro_in_helix=exclude_pro_in_helix,
+            )
+            if (exclude_unpaired_cys or exclude_n_glycan_motif or exclude_pro_in_helix)
+            else None
         )
 
-        if check:
-            _validate_score_gam_preflight(gam, gam_split)
-            report = check_mutations(
+        if input_kind == "structure":
+            if structures_dir is not None:
+                raise ValidationError(
+                    "--structures-dir only applies to manifest inputs, not single structures.",
+                    hint="Remove --structures-dir or pass a manifest file as INPUT.",
+                )
+            if shard_index != 0 or num_shards != 1:
+                raise ValidationError(
+                    "--shard-index and --num-shards only apply to manifest inputs, not single structures.",
+                    hint="Remove sharding flags or pass a manifest file as INPUT.",
+                )
+            if on_complex_error != "record":
+                raise ValidationError(
+                    "--on-complex-error only applies to manifest inputs, not single structures.",
+                    hint="Remove --on-complex-error or pass a manifest file as INPUT.",
+                )
+
+            if output is not None:
+                try:
+                    is_dir = output.is_dir()
+                except OSError as exc:
+                    raise ValidationError(
+                        f"Invalid output path '{output}': {exc}",
+                        hint="Specify a writable file path ending in '.json', '.csv', or '.parquet'.",
+                    ) from exc
+                if is_dir:
+                    raise ValidationError(
+                        f"Output path '{output}' is an existing directory.",
+                        hint=(
+                            "For single-structure scoring, specify a writable file path "
+                            "ending in '.json', '.csv', or '.parquet'."
+                        ),
+                    )
+                suffix = output.suffix.lower()
+                if suffix not in _STRUCTURE_OUTPUT_SUFFIXES:
+                    raise ValidationError(
+                        f"Unsupported output format '{output.suffix}' for '{output}'.",
+                        hint="Specify an output path ending in '.json', '.csv', or '.parquet'.",
+                    )
+                if check and suffix in {".parquet", ".pq"}:
+                    raise ValidationError(
+                        "Parquet output is not supported with '--check'.",
+                        hint="Use '.json' or '.csv' for '--check' output, or omit '--check'.",
+                    )
+
+            if paratope is None:
+                raise ValidationError(
+                    "Single-structure scoring requires --paratope.",
+                    hint="Provide comma-separated paratope chain IDs, e.g. '--paratope H,L'.",
+                )
+            if antigen is None:
+                raise ValidationError(
+                    "Single-structure scoring requires --antigen.",
+                    hint="Provide comma-separated antigen chain IDs, e.g. '--antigen A'.",
+                )
+
+            has_mutations = mutations is not None and len(mutations) > 0
+            has_scan = scan is not None
+            if has_mutations and has_scan:
+                raise ValidationError(
+                    "Cannot specify both --mutations and --scan.",
+                    hint="Use --mutations for explicit mutations or --scan for saturation scanning.",
+                )
+            if not has_mutations and not has_scan:
+                raise ValidationError(
+                    "Single-structure scoring requires either --mutations or --scan.",
+                    hint="Pass --mutations (e.g. 'H:Y100AW') or --scan paratope_saturation.",
+                )
+            if positions is not None and not has_scan:
+                raise ValidationError(
+                    "--positions requires --scan on single-structure inputs.",
+                    hint="Pass --scan paratope_saturation or --scan interface_saturation with --positions.",
+                )
+
+            paratope_chains = _parse_chain_list(paratope, "--paratope")
+            antigen_chains = _parse_chain_list(antigen, "--antigen")
+            complex_spec = ComplexSpec(
+                structure_path=input_path,
+                paratope_chains=paratope_chains,
+                antigen_chains=antigen_chains,
+            )
+
+            if has_mutations:
+                assert mutations is not None
+                mutation_sets = _parse_mutations_inputs(mutations)
+            else:
+                assert scan is not None
+                cleaned_scan = scan.strip()
+                if cleaned_scan not in _VALID_SINGLE_SCAN_POLICIES:
+                    raise ValidationError(
+                        f"Unsupported --scan policy '{scan}'.",
+                        hint="Choose 'paratope_saturation' or 'interface_saturation'.",
+                    )
+                parsed_positions = (
+                    tuple(
+                        _split_comma_option(
+                            positions,
+                            flag_name="--positions",
+                            hint="Provide residue IDs such as 'H:3' or 'H:100A,L:91'.",
+                        )
+                    )
+                    if positions is not None
+                    else None
+                )
+                prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+                partner: Literal["paratope", "interface"] = (
+                    "paratope" if cleaned_scan == "paratope_saturation" else "interface"
+                )
+                resolved_positions = resolve_designable_positions(
+                    prepared,
+                    explicit_positions=parsed_positions,
+                    partner=partner,
+                    design_radius_angstrom=design_radius,
+                    shell_radius_angstrom=Phase2Config().shell_radius,
+                    allow_interface_breaks=allow_interface_breaks,
+                )
+                mutation_sets, _n_filtered = enumerate_single_site_mutations(
+                    prepared,
+                    resolved_positions,
+                    allowed_amino_acids=parsed_allowed_aas,
+                    liability_config=liability_filter,
+                )
+
+            if check:
+                report = check_mutations(
+                    complex_spec,
+                    mutation_sets,
+                    mode=resolved_mode,
+                    protocol=resolved_protocol,
+                    funnel_fraction=resolved_funnel,
+                    hetatm_policy=hetatm_policy,
+                    allow_interface_breaks=allow_interface_breaks,
+                    device=device,
+                )
+                report_dict = report.to_dict()
+                if output is not None:
+                    _write_output_file(
+                        output,
+                        json_payload=report_dict,
+                        csv_text=_preflight_to_csv(report),
+                    )
+                if json_output:
+                    _write_stdout(_dump_json(report_dict))
+                else:
+                    _write_stdout(_format_preflight_human(report))
+                return
+
+            p2_kwargs: dict[str, Any] = {"max_min_iter": max_min_iter}
+            if max_poses_per_batch is not None:
+                p2_kwargs["max_poses_per_batch"] = max_poses_per_batch
+            if seed is not None:
+                p2_kwargs["seed"] = seed
+            config = Phase2Config(**p2_kwargs)
+
+            if output is not None and output.suffix.lower() in {".parquet", ".pq"}:
+                _require_pyarrow()
+
+            results = score_mutations(
                 complex_spec,
                 mutation_sets,
-                protocol=protocol_config,
+                mode=resolved_mode,
+                protocol=resolved_protocol,
+                funnel_fraction=resolved_funnel,
+                cache_dir=cache_dir,
+                phase2_config=config,
                 hetatm_policy=hetatm_policy,
                 allow_interface_breaks=allow_interface_breaks,
                 device=device,
+                seed=seed,
             )
-            report_dict = report.to_dict()
+            records = [res.to_dict() for res in results]
             if output is not None:
-                _write_output_file(
-                    output,
-                    json_payload=report_dict,
-                    csv_text=_preflight_to_csv(report),
-                )
+                if output.suffix.lower() in {".parquet", ".pq"}:
+                    write_single_complex_parquet(
+                        complex_id=input_path.stem,
+                        complex_spec=complex_spec,
+                        results=results,
+                        output_path=output,
+                        protocol_id=plan.protocol_id,
+                        total_frames=plan.total_frames,
+                    )
+                else:
+                    _write_output_file(
+                        output,
+                        json_payload=records,
+                        csv_text=_results_to_csv(results),
+                    )
             if json_output:
-                _write_stdout(_dump_json(report_dict))
+                _write_stdout(_dump_json(records))
             else:
-                _write_stdout(_format_preflight_human(report))
+                _write_stdout(_format_results_human(results))
             return
 
-        p2_kwargs: dict[str, Any] = {}
-        if max_poses_per_batch is not None:
-            p2_kwargs["max_poses_per_batch"] = max_poses_per_batch
-        if seed is not None:
-            p2_kwargs["seed"] = seed
-        config = Phase2Config(**p2_kwargs)
-        results = score_mutations(
-            complex_spec,
-            mutation_sets,
-            protocol=protocol_config,
-            cache_dir=cache_dir,
-            phase2_config=config,
-            hetatm_policy=hetatm_policy,
-            allow_interface_breaks=allow_interface_breaks,
-            device=device,
-            gam=gam,
-            gam_split=gam_split,
-        )
-        records = [res.to_dict() for res in results]
-        if output is not None:
-            _write_output_file(
-                output,
-                json_payload=records,
-                csv_text=_results_to_csv(results),
+        # Manifest scoring branch
+        if any(
+            opt is not None
+            for opt in (paratope, antigen, mutations, scan, positions)
+        ):
+            raise ValidationError(
+                "Flags --paratope, --antigen, --mutations, --scan, and --positions only apply to single-structure inputs.",
+                hint="Define chains, mutations, scan_policy, and designable_positions inside the manifest file.",
             )
-        if json_output:
-            _write_stdout(_dump_json(records))
+
+        is_single_file_output = False
+        if output is not None:
+            try:
+                out_is_dir = output.is_dir()
+            except OSError as exc:
+                raise ValidationError(
+                    f"Invalid --output path '{output}': {exc}",
+                    hint="Specify a writable directory or file path for --output.",
+                ) from exc
+            if not out_is_dir and output.suffix.lower() in _MANIFEST_SINGLE_FILE_SUFFIXES:
+                is_single_file_output = True
+                if num_shards != 1:
+                    raise ValidationError(
+                        f"Single-file output '{output}' requires --num-shards 1 (got {num_shards}).",
+                        hint="Pass a directory path for --output when running multi-shard manifest jobs.",
+                    )
+            else:
+                _validate_dir_option(output, flag_name="--output")
+
+        eff_seed = 0 if seed is None else seed
+        manifest_p2_kwargs: dict[str, Any] = {
+            "max_min_iter": max_min_iter,
+            "seed": eff_seed,
+        }
+        if max_poses_per_batch is not None:
+            manifest_p2_kwargs["max_poses_per_batch"] = max_poses_per_batch
+        manifest_phase2 = Phase2Config(**manifest_p2_kwargs)
+
+        if check:
+            preflight_dir = (
+                output.parent
+                if (output is not None and is_single_file_output)
+                else (output if output is not None else Path("."))
+            )
+            oracle_cfg = OracleConfig(
+                manifest_path=input_path,
+                output_dir=preflight_dir,
+                structures_dir=structures_dir,
+                mode=resolved_mode,
+                protocol=resolved_protocol,
+                funnel_fraction=resolved_funnel,
+                phase2_config=manifest_phase2,
+                cache_dir=cache_dir,
+                shard_index=shard_index,
+                num_shards=num_shards,
+                allowed_amino_acids=parsed_allowed_aas,
+                liability_filter=liability_filter,
+                hetatm_policy=hetatm_policy,
+                allow_interface_breaks=allow_interface_breaks,
+                on_complex_error=cast(Literal["record", "raise"], on_complex_error),
+                resume=resume,
+                device=device,
+                seed=eff_seed,
+            )
+            preflight = check_oracle_shard(oracle_cfg)
+            if json_output:
+                _write_stdout(_dump_json(preflight.to_dict()))
+            else:
+                _write_stdout(_format_oracle_preflight_human(preflight))
+            return
+
+        if output is None:
+            raise ValidationError(
+                "Manifest scoring requires --output.",
+                hint=(
+                    "Pass --output PATH (a directory for sharded/resumable runs, "
+                    "or a .parquet/.csv/.json file when --num-shards 1)."
+                ),
+            )
+
+        if is_single_file_output:
+            pa, pq = _require_pyarrow()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                dir=str(output.parent),
+                prefix=".boundry_score_",
+            ) as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                oracle_cfg = OracleConfig(
+                    manifest_path=input_path,
+                    output_dir=tmp_dir,
+                    structures_dir=structures_dir,
+                    mode=resolved_mode,
+                    protocol=resolved_protocol,
+                    funnel_fraction=resolved_funnel,
+                    phase2_config=manifest_phase2,
+                    cache_dir=cache_dir,
+                    shard_index=shard_index,
+                    num_shards=num_shards,
+                    allowed_amino_acids=parsed_allowed_aas,
+                    liability_filter=liability_filter,
+                    hetatm_policy=hetatm_policy,
+                    allow_interface_breaks=allow_interface_breaks,
+                    on_complex_error=cast(Literal["record", "raise"], on_complex_error),
+                    resume=False,
+                    device=device,
+                    seed=eff_seed,
+                )
+                summary = run_oracle_shard(oracle_cfg)
+                suffix = output.suffix.lower()
+                if suffix in {".parquet", ".pq"}:
+                    if (
+                        summary.shard_parquet_path is not None
+                        and summary.shard_parquet_path.is_file()
+                    ):
+                        os.replace(summary.shard_parquet_path, output)
+                    else:
+                        empty_schema = build_oracle_arrow_schema()
+                        empty_cols = {
+                            field.name: pa.array([], type=field.type)
+                            for field in empty_schema
+                        }
+                        _atomic_write_parquet_table(
+                            pa.table(empty_cols, schema=empty_schema),
+                            output,
+                            pq=pq,
+                        )
+                    summary = replace(
+                        summary,
+                        output_dir=output.parent,
+                        shard_parquet_path=output,
+                        part_paths=(),
+                    )
+                else:
+                    rows = _read_oracle_parquet_rows(summary.shard_parquet_path, pq=pq)
+                    if suffix == ".json":
+                        _atomic_write_text(output, _dump_json(rows) + "\n")
+                    else:
+                        _atomic_write_text(output, _oracle_rows_to_csv(rows))
+                    summary = replace(
+                        summary,
+                        output_dir=output.parent,
+                        shard_parquet_path=None,
+                        part_paths=(),
+                    )
         else:
-            _write_stdout(_format_results_human(results))
+            oracle_cfg = OracleConfig(
+                manifest_path=input_path,
+                output_dir=output,
+                structures_dir=structures_dir,
+                mode=resolved_mode,
+                protocol=resolved_protocol,
+                funnel_fraction=resolved_funnel,
+                phase2_config=manifest_phase2,
+                cache_dir=cache_dir,
+                shard_index=shard_index,
+                num_shards=num_shards,
+                allowed_amino_acids=parsed_allowed_aas,
+                liability_filter=liability_filter,
+                hetatm_policy=hetatm_policy,
+                allow_interface_breaks=allow_interface_breaks,
+                on_complex_error=cast(Literal["record", "raise"], on_complex_error),
+                resume=resume,
+                device=device,
+                seed=eff_seed,
+            )
+            summary = run_oracle_shard(oracle_cfg)
+
+        if json_output:
+            _write_stdout(_dump_json(summary.to_dict()))
+        else:
+            _write_stdout(_format_oracle_summary_human(summary))
     except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
         _handle_cli_exception(
             exc,
@@ -1046,22 +1577,46 @@ def optimize(
             help="Exclude proline substitutions inside alpha-helical backbone regions.",
         ),
     ] = False,
+    mode: Annotated[
+        str | None,
+        typer.Option(
+            "--mode",
+            help=(
+                "Empirically calibrated runtime mode: fast, default, or accurate "
+                "(defaults to 'default' when --protocol is omitted)."
+            ),
+        ),
+    ] = None,
+    funnel_fraction: Annotated[
+        float | None,
+        typer.Option(
+            "--funnel-fraction",
+            help="Stage-1 promotion fraction in (0.0, 1.0] for '--mode accurate' (default: 0.25).",
+        ),
+    ] = None,
+    no_funnel: Annotated[
+        bool,
+        typer.Option(
+            "--no-funnel",
+            help="Disable Stage-1 funneling under '--mode accurate' (score all candidates on all 45 frames).",
+        ),
+    ] = False,
     protocol: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--protocol",
             help=(
-                "Phase-1 ensemble protocol or preset "
+                "Expert single-protocol override "
                 "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
-                "C-pre, C-post, D-gbn2, D-tip3p)."
+                "C-pre, C-post, D-gbn2, D-tip3p). Mutually exclusive with --mode."
             ),
         ),
-    ] = "single_frame",
+    ] = None,
     num_frames: Annotated[
         int | None,
         typer.Option(
             "--num-frames",
-            help="Override number of Phase-1 ensemble frames.",
+            help="Override number of Phase-1 ensemble frames (requires --protocol).",
         ),
     ] = None,
     max_min_iter: Annotated[
@@ -1088,20 +1643,6 @@ def optimize(
             ),
         ),
     ] = None,
-    gam: Annotated[
-        str,
-        typer.Option(
-            "--gam",
-            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
-        ),
-    ] = "auto",
-    gam_split: Annotated[
-        str,
-        typer.Option(
-            "--gam-split",
-            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
-        ),
-    ] = "ab_bind",
     hetatm_policy: Annotated[
         HetatmPolicy,
         typer.Option(
@@ -1177,9 +1718,12 @@ def optimize(
             if allowed_aas is not None
             else STANDARD_AMINO_ACIDS_3
         )
-        protocol_config = parse_protocol_config(
-            protocol,
+        resolved_mode, resolved_protocol, resolved_funnel, _plan = _resolve_cli_scoring_options(
+            mode=mode,
+            protocol=protocol,
             num_frames=num_frames,
+            funnel_fraction=funnel_fraction,
+            no_funnel=no_funnel,
             seed=seed,
         )
         phase2_config = Phase2Config(max_min_iter=max_min_iter, seed=seed)
@@ -1207,12 +1751,12 @@ def optimize(
             reanchor_every_n_rounds=reanchor_every,
             lead_materialization=cast(LeadMaterializationMode, lead_materialization),
             liability_filter=liability_filter,
-            protocol=protocol_config,
+            mode=resolved_mode,
+            protocol=resolved_protocol,
+            funnel_fraction=resolved_funnel,
             phase2_config=phase2_config,
             cache_dir=cache_dir,
             output_dir=output_dir,
-            gam=gam,
-            gam_split=gam_split,
             hetatm_policy=hetatm_policy,
             allow_interface_breaks=allow_interface_breaks,
             device=device,
@@ -1220,7 +1764,6 @@ def optimize(
         )
 
         if check:
-            _validate_score_gam_preflight(gam, gam_split)
             report = check_optimize(complex_spec, opt_cfg)
             if json_output:
                 _write_stdout(_dump_json(report.to_dict()))
@@ -1239,258 +1782,6 @@ def optimize(
             json_output=json_output,
             runtime_hint=(
                 "Use '--device cpu' or verify CUDA availability, file permissions, and disk space."
-            ),
-        )
-
-
-@app.command("oracle-dataset")
-def oracle_dataset(
-    manifest: Annotated[
-        Path,
-        typer.Argument(help="Path to oracle complex manifest (.json, .jsonl, or .csv)."),
-    ],
-    output_dir: Annotated[
-        Path,
-        typer.Option(
-            "--output-dir",
-            help=(
-                "Output directory for per-complex Parquet parts, consolidated shard Parquet, "
-                "shard summary JSON, and error logs."
-            ),
-        ),
-    ],
-    structures_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--structures-dir",
-            help="Optional base directory for resolving relative structure_path entries.",
-        ),
-    ] = None,
-    protocol: Annotated[
-        str,
-        typer.Option(
-            "--protocol",
-            help=(
-                "Phase-1 ensemble protocol or preset "
-                "(single_frame, A-gbn2, A-tip3p, B-35k, B-short, B-mala, "
-                "C-pre, C-post, D-gbn2, D-tip3p)."
-            ),
-        ),
-    ] = "C-pre",
-    num_frames: Annotated[
-        int | None,
-        typer.Option(
-            "--num-frames",
-            help="Override number of Phase-1 ensemble frames.",
-        ),
-    ] = None,
-    max_min_iter: Annotated[
-        int,
-        typer.Option(
-            "--max-min-iter",
-            help="Maximum Phase-2 Cartesian L-BFGS iterations.",
-        ),
-    ] = 200,
-    cache_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--cache-dir",
-            help="Optional directory for caching Phase-1 WT PoseStack ensembles.",
-        ),
-    ] = None,
-    shard_index: Annotated[
-        int,
-        typer.Option(
-            "--shard-index",
-            help="Zero-based shard index in [0, num-shards).",
-        ),
-    ] = 0,
-    num_shards: Annotated[
-        int,
-        typer.Option(
-            "--num-shards",
-            help="Total number of complex-level shards (>= 1).",
-        ),
-    ] = 1,
-    allowed_aas: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--allowed-aas",
-            help=(
-                "Allowed canonical amino acids for saturation scan policies (1- or 3-letter), "
-                "comma-separated or repeated (default: all 20 standard amino acids)."
-            ),
-        ),
-    ] = None,
-    exclude_unpaired_cys: Annotated[
-        bool,
-        typer.Option(
-            "--exclude-unpaired-cys/--allow-unpaired-cys",
-            help="Exclude saturation mutations introducing unpaired cysteines (default: allow).",
-        ),
-    ] = False,
-    exclude_n_glycan_motif: Annotated[
-        bool,
-        typer.Option(
-            "--exclude-n-glycan-motif/--allow-n-glycan-motif",
-            help="Exclude saturation mutations creating emergent N-X-[S/T] (X != P) sequons (default: allow).",
-        ),
-    ] = False,
-    exclude_pro_in_helix: Annotated[
-        bool,
-        typer.Option(
-            "--exclude-pro-in-helix/--allow-pro-in-helix",
-            help="Exclude proline substitutions inside alpha-helical backbone regions (default: allow).",
-        ),
-    ] = False,
-    gam: Annotated[
-        str,
-        typer.Option(
-            "--gam",
-            help="GAM calibration mode ('auto', 'none', or path to a calibrated GAM JSON artifact).",
-        ),
-    ] = "auto",
-    gam_split: Annotated[
-        str,
-        typer.Option(
-            "--gam-split",
-            help="Benchmark split for packaged GAM lookup (e.g., 'ab_bind', 'skempi_all', 'zemu').",
-        ),
-    ] = "ab_bind",
-    hetatm_policy: Annotated[
-        HetatmPolicy,
-        typer.Option(
-            "--hetatm-policy",
-            case_sensitive=False,
-            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
-        ),
-    ] = HetatmPolicy.STRICT,
-    allow_interface_breaks: Annotated[
-        bool,
-        typer.Option(
-            "--allow-interface-breaks",
-            help="Allow polymer chain breaks within the active shell.",
-        ),
-    ] = False,
-    on_complex_error: Annotated[
-        str,
-        typer.Option(
-            "--on-complex-error",
-            help="Complex failure policy: record (log to errors_shard_*.jsonl) or raise.",
-        ),
-    ] = "record",
-    resume: Annotated[
-        bool,
-        typer.Option(
-            "--resume/--no-resume",
-            help="Skip valid matching per-complex Parquet part files already present in --output-dir/parts/.",
-        ),
-    ] = True,
-    device: Annotated[
-        str | None,
-        typer.Option(
-            "--device",
-            help="Compute device ('cpu', 'cuda', 'cuda:<index>', or auto-detect if omitted).",
-        ),
-    ] = None,
-    seed: Annotated[
-        int,
-        typer.Option(
-            "--seed",
-            help="Random seed for Phase-1 sampling and Phase-2 scoring.",
-        ),
-    ] = 0,
-    check: Annotated[
-        bool,
-        typer.Option(
-            "--check",
-            help="Run fast CPU shard preflight without invoking tmol scoring.",
-        ),
-    ] = False,
-    json_output: Annotated[
-        bool,
-        typer.Option(
-            "--json",
-            help="Emit strict JSON to stdout.",
-        ),
-    ] = False,
-) -> None:
-    """Stream one complex-sharded Mode 3 Parquet/Arrow oracle dataset (or --check preflight)."""
-    try:
-        _validate_dir_option(output_dir, flag_name="--output-dir")
-        _validate_dir_option(cache_dir, flag_name="--cache-dir")
-        _validate_dir_option(structures_dir, flag_name="--structures-dir")
-        parsed_allowed_aas = (
-            tuple(
-                _split_comma_option(
-                    allowed_aas,
-                    flag_name="--allowed-aas",
-                    hint=(
-                        "Provide canonical 1- or 3-letter amino-acid codes "
-                        "such as 'A,W' or 'ALA,TRP'."
-                    ),
-                )
-            )
-            if allowed_aas is not None
-            else STANDARD_AMINO_ACIDS_3
-        )
-        liability_filter = (
-            LiabilityFilterConfig(
-                exclude_unpaired_cys=exclude_unpaired_cys,
-                exclude_n_glycan_motif=exclude_n_glycan_motif,
-                exclude_pro_in_helix=exclude_pro_in_helix,
-            )
-            if (exclude_unpaired_cys or exclude_n_glycan_motif or exclude_pro_in_helix)
-            else None
-        )
-        protocol_config = parse_protocol_config(
-            protocol,
-            num_frames=num_frames,
-            seed=seed,
-        )
-        phase2_config = Phase2Config(max_min_iter=max_min_iter, seed=seed)
-        oracle_cfg = OracleConfig(
-            manifest_path=manifest,
-            output_dir=output_dir,
-            structures_dir=structures_dir,
-            protocol=protocol_config,
-            phase2_config=phase2_config,
-            cache_dir=cache_dir,
-            shard_index=shard_index,
-            num_shards=num_shards,
-            allowed_amino_acids=parsed_allowed_aas,
-            liability_filter=liability_filter,
-            gam=gam,
-            gam_split=gam_split,
-            hetatm_policy=hetatm_policy,
-            allow_interface_breaks=allow_interface_breaks,
-            on_complex_error=cast(Literal["record", "raise"], on_complex_error),
-            resume=resume,
-            device=device,
-            seed=seed,
-        )
-
-        if check:
-            _validate_score_gam_preflight(gam, gam_split)
-            preflight = check_oracle_shard(oracle_cfg)
-            if json_output:
-                _write_stdout(_dump_json(preflight.to_dict()))
-            else:
-                _write_stdout(_format_oracle_preflight_human(preflight))
-            return
-
-        summary = run_oracle_shard(oracle_cfg)
-        if json_output:
-            _write_stdout(_dump_json(summary.to_dict()))
-        else:
-            _write_stdout(_format_oracle_summary_human(summary))
-    except (BoundryError, RuntimeError, OSError, ValueError, TypeError) as exc:
-        _handle_cli_exception(
-            exc,
-            json_output=json_output,
-            runtime_hint=(
-                "Verify --device (or use '--device cpu') and permissions for "
-                "--output-dir / --cache-dir."
             ),
         )
 
@@ -1791,27 +2082,6 @@ def benchmark_summarize(
             help="Output directory for leaderboard.md, leaderboard.csv, predictions.csv, and summary.json.",
         ),
     ],
-    fit_gam: Annotated[
-        bool,
-        typer.Option(
-            "--fit-gam/--no-fit-gam",
-            help="Fit nested-CV beta2016 spline GAM heads alongside raw scoring.",
-        ),
-    ] = True,
-    export_gam_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--export-gam-dir",
-            help="Optional directory to export calibrated GAM JSON artifacts.",
-        ),
-    ] = None,
-    parent_gam_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--parent-gam-dir",
-            help="Optional directory of parent GAM artifacts (skempi_all.json) for hierarchical shrinkage.",
-        ),
-    ] = None,
     min_complex_mutations: Annotated[
         int,
         typer.Option(
@@ -1827,14 +2097,11 @@ def benchmark_summarize(
         ),
     ] = False,
 ) -> None:
-    """Aggregate sharded benchmark checkpoints, fit nested-CV GAMs, and write leaderboards."""
+    """Aggregate sharded benchmark checkpoints and write leaderboards."""
     try:
         report = summarize_benchmark_runs(
             runs_dir,
             output_dir,
-            fit_gam_models=fit_gam,
-            export_gam_dir=export_gam_dir,
-            parent_gam_dir=parent_gam_dir,
             min_complex_mutations=min_complex_mutations,
         )
         if json_output:

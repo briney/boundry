@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import builtins
 import csv
-import hashlib
 import json
-import logging
 import math
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +17,6 @@ import boundry.workflows.oracle as oracle_module
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.types import ComplexSpec, ResidueId, parse_mutation_set
 from boundry.ensembles.base import SingleFrameConfig
-from boundry.scoring.gam import GamModel, SplineFeatureModel
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.design import LiabilityFilterConfig
 from boundry.workflows.oracle import (
@@ -35,38 +31,6 @@ from boundry.workflows.oracle import (
     load_oracle_manifest,
     run_oracle_shard,
 )
-
-
-def _make_demo_gam(protocol_id: str = "single_frame") -> GamModel:
-    return GamModel(
-        schema_version="1.0",
-        protocol_id=protocol_id,
-        split="ab_bind",
-        feature_set="interface_plus_stability",
-        intercept=-0.25,
-        features=(
-            SplineFeatureModel(
-                name="fa_ljatr",
-                source="interface",
-                knots=(-5.0, 5.0),
-                clamp_min=-5.0,
-                clamp_max=5.0,
-                basis_means=(0.0,),
-                coef=(0.5,),
-                monotone_increasing=False,
-            ),
-            SplineFeatureModel(
-                name="dunbrack_rot",
-                source="stability",
-                knots=(-5.0, 5.0),
-                clamp_min=-5.0,
-                clamp_max=5.0,
-                basis_means=(0.0,),
-                coef=(0.2,),
-                monotone_increasing=False,
-            ),
-        ),
-    )
 
 
 def test_load_oracle_manifest_supports_json_jsonl_csv_and_rejects_duplicate_ids(
@@ -325,7 +289,6 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
         shard_index=0,
         num_shards=2,
         allowed_amino_acids=("ALA", "TRP"),
-        gam="none",
         device="cpu",
     )
     cfg_shard1 = OracleConfig(
@@ -336,7 +299,6 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
         shard_index=1,
         num_shards=2,
         allowed_amino_acids=("ALA", "TRP"),
-        gam="none",
         device="cpu",
     )
 
@@ -387,8 +349,8 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
     assert (out_dir_raw / "shard_1_summary.json").is_file()
 
     expected_schema = build_oracle_arrow_schema()
+    assert len(ORACLE_COLUMN_NAMES) == 16
     assert tuple(expected_schema.names) == ORACLE_COLUMN_NAMES
-    assert expected_schema.field("ddg_gam").nullable is True
     assert expected_schema.field("ddg_raw").nullable is False
     assert expected_schema.field("num_frames").type == pa.int32()
     assert expected_schema.field("num_mutations").type == pa.int32()
@@ -411,13 +373,11 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
         assert part_meta[b"boundry_oracle_schema_version"].decode("utf-8") == ORACLE_SCHEMA_VERSION
         assert part_meta[b"protocol_id"].decode("utf-8") == "single_frame"
         assert part_meta[b"num_frames"].decode("utf-8") == "1"
-        assert part_meta[b"gam_sha256"].decode("utf-8") == "none"
         assert b"complex_id" in part_meta
         assert len(part_meta[b"expected_mutations_sha256"].decode("utf-8")) == 64
 
         shard_table = pq.read_table(summary.shard_parquet_path)
         assert shard_table.schema.equals(expected_schema, check_metadata=False)
-        assert (shard_table.schema.metadata or {})[b"gam_sha256"].decode("utf-8") == "none"
         assert shard_table.num_rows == summary.total_rows_written
         combined_rows.extend(shard_table.to_pylist())
 
@@ -438,7 +398,6 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
         for col in ("ddg_raw", "ddg_stability_raw", "ddg_std", "ddg_sem", "ddg_median"):
             assert isinstance(row[col], float)
             assert math.isfinite(row[col])
-        assert row["ddg_gam"] is None
         iface_map = dict(row["per_term_interface_deltas"])
         stab_map = dict(row["per_term_stability_deltas"])
         assert len(iface_map) > 0
@@ -448,34 +407,6 @@ def test_run_oracle_shard_streams_parquet_across_two_disjoint_shards_with_exact_
 
     explicit_rows = [r for r in combined_rows if r["complex_id"] == "complex_01_explicit"]
     assert sorted(r["num_mutations"] for r in explicit_rows) == [1, 2]
-
-    # Verify ddg_gam is populated when a GamModel is passed.
-    demo_gam = _make_demo_gam(protocol_id="single_frame")
-    out_dir_gam = tmp_path / "oracle_out_gam"
-    summary0_gam = run_oracle_shard(
-        OracleConfig(
-            manifest_path=manifest_path,
-            output_dir=out_dir_gam,
-            protocol="single_frame",
-            phase2_config=p2_cfg,
-            shard_index=0,
-            num_shards=2,
-            allowed_amino_acids=("ALA", "TRP"),
-            gam=demo_gam,
-            device="cpu",
-        )
-    )
-    assert summary0_gam.shard_parquet_path is not None
-    gam_table = pq.read_table(summary0_gam.shard_parquet_path)
-    assert gam_table.schema.equals(expected_schema, check_metadata=False)
-    for row in gam_table.to_pylist():
-        expected_gam = demo_gam.predict_one(
-            dict(row["per_term_interface_deltas"]),
-            dict(row["per_term_stability_deltas"]),
-        )
-        assert row["ddg_gam"] is not None
-        assert math.isfinite(row["ddg_gam"])
-        assert row["ddg_gam"] == pytest.approx(expected_gam)
 
 
 def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_mismatch(
@@ -514,7 +445,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
         phase2_config=Phase2Config(max_min_iter=5),
         shard_index=0,
         num_shards=1,
-        gam="none",
         resume=True,
         device="cpu",
     )
@@ -551,7 +481,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
                 phase2_config=Phase2Config(max_min_iter=5),
                 shard_index=0,
                 num_shards=1,
-                gam="none",
                 resume=True,
                 on_complex_error="record",
                 device="cpu",
@@ -568,7 +497,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
                 phase2_config=Phase2Config(max_min_iter=5),
                 shard_index=0,
                 num_shards=1,
-                gam="none",
                 resume=True,
                 on_complex_error="record",
                 device="cpu",
@@ -602,7 +530,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
             allowed_amino_acids=("TRP",),
-            gam="none",
             resume=True,
             device="cpu",
         )
@@ -617,7 +544,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
             allowed_amino_acids=("TRP",),
-            gam="none",
             resume=True,
             device="cpu",
         )
@@ -633,7 +559,6 @@ def test_run_oracle_shard_ignores_tmp_resumes_idempotently_and_rejects_protocol_
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
             allowed_amino_acids=("GLY", "TRP"),
-            gam="none",
             resume=True,
             device="cpu",
         )
@@ -682,7 +607,6 @@ def test_run_oracle_shard_records_per_complex_errors_without_aborting_healthy_co
             phase2_config=Phase2Config(max_min_iter=5),
             shard_index=0,
             num_shards=1,
-            gam="none",
             on_complex_error="record",
             device="cpu",
         )
@@ -726,18 +650,14 @@ def test_run_oracle_shard_records_per_complex_errors_without_aborting_healthy_co
                 phase2_config=Phase2Config(max_min_iter=5),
                 shard_index=0,
                 num_shards=1,
-                gam="none",
                 on_complex_error="raise",
                 device="cpu",
             )
         )
 
 
-def test_oracle_lazy_pyarrow_import_and_gam_auto_warning_once(
-    mini_interface_pdb: Path,
-    tmp_path: Path,
+def test_oracle_lazy_pyarrow_import(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Fresh interpreter import of boundry.workflows.oracle must not eagerly import pyarrow,
     # while build_oracle_arrow_schema raises RuntimeEnvironmentError with pip install hint.
@@ -751,7 +671,7 @@ def test_oracle_lazy_pyarrow_import_and_gam_auto_warning_once(
         "builtins.__import__ = block\n"
         "import boundry.workflows.oracle as o\n"
         "assert 'pyarrow' not in sys.modules\n"
-        "assert len(o.ORACLE_COLUMN_NAMES) == 17\n"
+        "assert len(o.ORACLE_COLUMN_NAMES) == 16\n"
         "from boundry.core.errors import RuntimeEnvironmentError\n"
         "try:\n"
         "    o.build_oracle_arrow_schema()\n"
@@ -768,7 +688,7 @@ def test_oracle_lazy_pyarrow_import_and_gam_auto_warning_once(
     )
     assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
-    # Also verify run_oracle_shard fails fast with RuntimeEnvironmentError when pyarrow is absent.
+    # Also verify build_oracle_arrow_schema fails fast with RuntimeEnvironmentError when pyarrow is absent.
     real_import = builtins.__import__
 
     def _block_pyarrow(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -792,63 +712,6 @@ def test_oracle_lazy_pyarrow_import_and_gam_auto_warning_once(
     monkeypatch.setattr(builtins, "__import__", real_import)
     for key, mod in saved_modules.items():
         sys.modules[key] = mod
-
-    manifest_path = tmp_path / "two_complexes.json"
-    manifest_path.write_text(
-        json.dumps(
-            [
-                {
-                    "complex_id": "c1",
-                    "structure_path": str(mini_interface_pdb),
-                    "paratope_chains": ["H"],
-                    "antigen_chains": ["A"],
-                    "scan_policy": "explicit",
-                    "mutations": ["H:A3W"],
-                },
-                {
-                    "complex_id": "c2",
-                    "structure_path": str(mini_interface_pdb),
-                    "paratope_chains": ["H"],
-                    "antigen_chains": ["A"],
-                    "scan_policy": "explicit",
-                    "mutations": ["H:D4A"],
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    caplog.clear()
-    with (
-        caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"),
-        warnings.catch_warnings(record=True) as py_warnings,
-    ):
-        warnings.simplefilter("always")
-        summary = run_oracle_shard(
-            OracleConfig(
-                manifest_path=manifest_path,
-                output_dir=tmp_path / "gam_warn_out",
-                protocol="single_frame",
-                phase2_config=Phase2Config(max_min_iter=5),
-                shard_index=0,
-                num_shards=1,
-                gam="auto",
-                device="cpu",
-            )
-        )
-
-    assert summary.completed_complexes == 2
-    gam_warnings = [
-        rec
-        for rec in caplog.records
-        if rec.name == "boundry.scoring.gam" and rec.levelno == logging.WARNING
-    ]
-    assert len(gam_warnings) == 1
-    assert "single_frame" in gam_warnings[0].getMessage()
-    boundry_py_warnings = [
-        w for w in py_warnings if "boundry" in str(getattr(w, "filename", ""))
-    ]
-    assert boundry_py_warnings == []
 
 
 def test_run_oracle_shard_interface_saturation_and_empty_shard(
@@ -883,7 +746,6 @@ def test_run_oracle_shard_interface_saturation_and_empty_shard(
             num_shards=2,
             allowed_amino_acids=("ALA", "CYS"),
             liability_filter=LiabilityFilterConfig(exclude_unpaired_cys=True),
-            gam="none",
             device="cpu",
         )
     )
@@ -906,7 +768,6 @@ def test_run_oracle_shard_interface_saturation_and_empty_shard(
             shard_index=1,
             num_shards=2,
             allowed_amino_acids=("ALA", "CYS"),
-            gam="none",
             device="cpu",
         )
     )
@@ -919,16 +780,16 @@ def test_run_oracle_shard_interface_saturation_and_empty_shard(
     assert (out_dir / "shard_1_summary.json").is_file()
 
 
-def test_run_oracle_shard_rejects_gam_mismatch_on_resume_and_unlinks_stale_shard(
+def test_run_oracle_shard_unlinks_stale_consolidated_shard_when_no_parts_written(
     mini_interface_pdb: Path,
     tmp_path: Path,
 ) -> None:
-    manifest_path = tmp_path / "gam_resume.json"
+    manifest_path = tmp_path / "initial_manifest.json"
     manifest_path.write_text(
         json.dumps(
             [
                 {
-                    "complex_id": "c_gam",
+                    "complex_id": "c_ok",
                     "structure_path": str(mini_interface_pdb),
                     "paratope_chains": ["H"],
                     "antigen_chains": ["A"],
@@ -940,11 +801,10 @@ def test_run_oracle_shard_rejects_gam_mismatch_on_resume_and_unlinks_stale_shard
         encoding="utf-8",
     )
 
-    out_dir = tmp_path / "gam_resume_out"
+    out_dir = tmp_path / "stale_shard_out"
     p2_cfg = Phase2Config(max_min_iter=5)
 
-    # 1. Initial run with gam="none" writes ddg_gam=null and gam_sha256="none".
-    run_none = run_oracle_shard(
+    initial = run_oracle_shard(
         OracleConfig(
             manifest_path=manifest_path,
             output_dir=out_dir,
@@ -952,108 +812,13 @@ def test_run_oracle_shard_rejects_gam_mismatch_on_resume_and_unlinks_stale_shard
             phase2_config=p2_cfg,
             shard_index=0,
             num_shards=1,
-            gam="none",
             resume=True,
             device="cpu",
         )
     )
-    assert run_none.completed_complexes == 1
-    assert run_none.shard_parquet_path is not None
-    assert (pq.read_schema(run_none.part_paths[0]).metadata or {})[b"gam_sha256"] == b"none"
-    assert (pq.read_schema(run_none.shard_parquet_path).metadata or {})[b"gam_sha256"] == b"none"
-    assert pq.read_table(run_none.shard_parquet_path).to_pylist()[0]["ddg_gam"] is None
+    assert initial.completed_complexes == 1
+    assert initial.shard_parquet_path is not None
 
-    # 2. Resuming into the same output_dir after switching to a calibrated GamModel must raise
-    # ValidationError rather than silently reusing stale ddg_gam=null parts.
-    demo_gam = _make_demo_gam(protocol_id="single_frame")
-    with pytest.raises(ValidationError, match="gam_sha256"):
-        run_oracle_shard(
-            OracleConfig(
-                manifest_path=manifest_path,
-                output_dir=out_dir,
-                protocol="single_frame",
-                phase2_config=p2_cfg,
-                shard_index=0,
-                num_shards=1,
-                gam=demo_gam,
-                resume=True,
-                on_complex_error="record",
-                device="cpu",
-            )
-        )
-
-    # 3. A fresh directory with demo_gam embeds canonical SHA-256 and rejects both a modified
-    # GamModel and gam="none" on resume.
-    gam_dir = tmp_path / "gam_model_out"
-    expected_gam_sha = hashlib.sha256(
-        json.dumps(
-            demo_gam.to_dict(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    ).hexdigest()
-    run_gam = run_oracle_shard(
-        OracleConfig(
-            manifest_path=manifest_path,
-            output_dir=gam_dir,
-            protocol="single_frame",
-            phase2_config=p2_cfg,
-            shard_index=0,
-            num_shards=1,
-            gam=demo_gam,
-            resume=True,
-            device="cpu",
-        )
-    )
-    assert run_gam.shard_parquet_path is not None
-    assert (
-        pq.read_schema(run_gam.part_paths[0]).metadata or {}
-    )[b"gam_sha256"].decode("utf-8") == expected_gam_sha
-    assert (
-        pq.read_schema(run_gam.shard_parquet_path).metadata or {}
-    )[b"gam_sha256"].decode("utf-8") == expected_gam_sha
-
-    modified_gam = GamModel(
-        schema_version=demo_gam.schema_version,
-        protocol_id=demo_gam.protocol_id,
-        split=demo_gam.split,
-        feature_set=demo_gam.feature_set,
-        intercept=demo_gam.intercept + 1.0,
-        features=demo_gam.features,
-    )
-    with pytest.raises(ValidationError, match="gam_sha256"):
-        run_oracle_shard(
-            OracleConfig(
-                manifest_path=manifest_path,
-                output_dir=gam_dir,
-                protocol="single_frame",
-                phase2_config=p2_cfg,
-                shard_index=0,
-                num_shards=1,
-                gam=modified_gam,
-                resume=True,
-                device="cpu",
-            )
-        )
-
-    with pytest.raises(ValidationError, match="gam_sha256"):
-        run_oracle_shard(
-            OracleConfig(
-                manifest_path=manifest_path,
-                output_dir=gam_dir,
-                protocol="single_frame",
-                phase2_config=p2_cfg,
-                shard_index=0,
-                num_shards=1,
-                gam="none",
-                resume=True,
-                device="cpu",
-            )
-        )
-
-    # 4. When a subsequent shard run produces no part_paths (e.g., complex now fails or is absent),
-    # any stale consolidated shard_<idx>_of_<n>.parquet must be unlinked.
     broken_manifest = tmp_path / "broken_manifest.json"
     broken_manifest.write_text(
         json.dumps(
@@ -1080,7 +845,6 @@ def test_run_oracle_shard_rejects_gam_mismatch_on_resume_and_unlinks_stale_shard
             phase2_config=p2_cfg,
             shard_index=0,
             num_shards=1,
-            gam="none",
             on_complex_error="record",
             device="cpu",
         )

@@ -20,12 +20,13 @@ from boundry.ensembles.base import (
     OpenMMMdConfig,
     OpenMMMdFastRelaxConfig,
     ProtocolName,
+    RuntimeMode,
     SingleFrameConfig,
     TmolBackrubConfig,
     TmolFastRelaxConfig,
+    canonical_protocol_id,
     parse_protocol_config,
 )
-from boundry.scoring.gam import GamFitConfig, GamModel, load_gam_artifact
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.design import LiabilityFilterConfig
 from boundry.workflows.optimize import (
@@ -48,6 +49,7 @@ from boundry.workflows.oracle import (
     OracleShardSummary,
     build_oracle_arrow_schema,
     check_oracle_shard,
+    detect_score_input_kind,
     load_oracle_manifest,
     run_oracle_shard,
 )
@@ -64,8 +66,6 @@ __all__ = [
     "DdGResult",
     "EnsembleCache",
     "EnsembleResult",
-    "GamFitConfig",
-    "GamModel",
     "HetatmPolicy",
     "LiabilityFilterConfig",
     "Mutation",
@@ -86,16 +86,18 @@ __all__ = [
     "ResidueId",
     "RoundHistory",
     "RoundSummary",
+    "RuntimeMode",
     "SingleFrameConfig",
     "TmolBackrubConfig",
     "TmolFastRelaxConfig",
     "__version__",
     "build_oracle_arrow_schema",
+    "canonical_protocol_id",
     "check_mutations",
     "check_optimize",
     "check_oracle_shard",
+    "detect_score_input_kind",
     "generate_ensemble",
-    "load_gam_artifact",
     "load_oracle_manifest",
     "optimize_interface",
     "parse_protocol_config",

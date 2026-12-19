@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import logging
 import math
 import os
 import tempfile
@@ -34,8 +33,7 @@ from boundry.core.types import (
     ResidueId,
     parse_mutation_set,
 )
-from boundry.ensembles.base import ProtocolConfig, parse_protocol_config
-from boundry.scoring.gam import GamModel, normalize_gam_protocol_id, normalize_gam_split
+from boundry.ensembles.base import ProtocolConfig, RuntimeMode, parse_protocol_config
 from boundry.scoring.phase2 import (
     Phase2Config,
     score_phase2_ensemble,
@@ -50,17 +48,21 @@ from boundry.workflows.design import (
     resolve_designable_positions,
 )
 from boundry.workflows.score import (
+    DEFAULT_FUNNEL_FRACTION,
+    DEFAULT_MIN_PROMOTED,
+    PreparedScoringPlan,
+    ScoringPlan,
     _detect_runtime_or_raise,
     _generate_from_prepared,
-    _merge_phase2_config,
+    _require_openmm_runtime,
     _require_tmol_runtime,
-    _resolve_gam_model,
+    resolve_scoring_mode,
 )
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-ORACLE_SCHEMA_VERSION = "1.0"
+ORACLE_SCHEMA_VERSION = "2.0"
 
 OracleScanPolicy = Literal["explicit", "paratope_saturation", "interface_saturation"]
 
@@ -75,7 +77,6 @@ ORACLE_COLUMN_NAMES: tuple[str, ...] = (
     "mutation_list",
     "num_mutations",
     "ddg_raw",
-    "ddg_gam",
     "ddg_stability_raw",
     "ddg_std",
     "ddg_sem",
@@ -84,7 +85,31 @@ ORACLE_COLUMN_NAMES: tuple[str, ...] = (
     "per_term_stability_deltas",
 )
 
-_GAM_LOGGER = logging.getLogger("boundry.scoring.gam")
+_STRUCTURE_SUFFIXES: frozenset[str] = frozenset(
+    (".pdb", ".ent", ".cif", ".mmcif", ".pdbx", ".bcif")
+)
+_MANIFEST_TEXT_SUFFIXES: frozenset[str] = frozenset(
+    (".json", ".jsonl", ".ndjson", ".csv", ".tsv")
+)
+_MANIFEST_PARQUET_SUFFIXES: frozenset[str] = frozenset((".parquet", ".pq"))
+_PDB_RECORD_PREFIXES: tuple[str, ...] = (
+    "ATOM  ",
+    "HETATM",
+    "HEADER",
+    "TITLE ",
+    "COMPND",
+    "REMARK",
+    "CRYST1",
+    "MODEL ",
+    "SEQRES",
+    "DBREF ",
+)
+_MMCIF_LINE_PREFIXES: tuple[str, ...] = (
+    "data_",
+    "loop_",
+    "_atom_site.",
+    "_entry.id",
+)
 _VALID_SCAN_POLICIES: frozenset[str] = frozenset(
     ("explicit", "paratope_saturation", "interface_saturation")
 )
@@ -126,7 +151,6 @@ def build_oracle_arrow_schema() -> pa.Schema:
             pa.field("mutation_list", pa.list_(pa.string()), nullable=False),
             pa.field("num_mutations", pa.int32(), nullable=False),
             pa.field("ddg_raw", pa.float64(), nullable=False),
-            pa.field("ddg_gam", pa.float64(), nullable=True),
             pa.field("ddg_stability_raw", pa.float64(), nullable=False),
             pa.field("ddg_std", pa.float64(), nullable=False),
             pa.field("ddg_sem", pa.float64(), nullable=False),
@@ -284,21 +308,79 @@ def _compute_mutations_sha256(mutation_sets: Sequence[MutationSet]) -> str:
     return hasher.hexdigest()
 
 
-def _compute_gam_sha256(gam_model: GamModel | None) -> str:
-    """Return canonical SHA-256 hex digest for a GAM artifact, or 'none' when disabled."""
-    if gam_model is None:
-        return "none"
-    payload = json.dumps(
-        gam_model.to_dict(),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _part_filename(complex_id: str) -> str:
     return f"part_{_sanitize_filename_token(complex_id)}.parquet"
+
+
+def detect_score_input_kind(path: Path | str) -> Literal["structure", "manifest"]:
+    """Sniff whether an input file is a structure (PDB/mmCIF) or a multi-complex manifest."""
+    resolved = _validate_non_empty_path(path, name="input")
+    if not resolved.exists():
+        raise ValidationError(
+            f"Input file not found: '{resolved}'.",
+            hint=(
+                "Provide an existing structure (.pdb, .cif, .mmcif, .bcif) or "
+                "manifest (.json, .jsonl, .csv, .tsv, .parquet) file."
+            ),
+        )
+    if resolved.is_dir():
+        raise ValidationError(
+            f"Input path '{resolved}' is a directory, not a file.",
+            hint=(
+                "Provide a structure file (.pdb, .cif, .mmcif, .bcif) or "
+                "a complex manifest file (.json, .jsonl, .csv, .tsv, .parquet)."
+            ),
+        )
+
+    try:
+        with resolved.open("rb") as handle:
+            head_bytes = handle.read(4096)
+    except OSError as exc:
+        raise ValidationError(
+            f"Failed to read input file '{resolved}': {exc}",
+            hint="Verify file permissions and path.",
+        ) from exc
+
+    suffix = resolved.suffix.lower()
+    if head_bytes.startswith(b"PAR1") or suffix in _MANIFEST_PARQUET_SUFFIXES:
+        return "manifest"
+    if suffix in _STRUCTURE_SUFFIXES:
+        return "structure"
+    if suffix in _MANIFEST_TEXT_SUFFIXES:
+        return "manifest"
+
+    head_text = head_bytes.decode("utf-8-sig", errors="ignore")
+    stripped = head_text.lstrip()
+    if stripped.startswith(("{", "[")) and any(
+        token in head_text for token in ('"structure_path"', '"complex_id"', '"complexes"')
+    ):
+        return "manifest"
+
+    non_empty_lines = [line for line in head_text.splitlines() if line.strip()]
+    for line in non_empty_lines:
+        if line.startswith(_PDB_RECORD_PREFIXES):
+            return "structure"
+        sline = line.lstrip()
+        if sline.startswith(_MMCIF_LINE_PREFIXES):
+            return "structure"
+
+    if non_empty_lines:
+        header_line = non_empty_lines[0]
+        delimiter = "\t" if "\t" in header_line and "," not in header_line else ","
+        header_cols = {
+            tok.strip().strip('"').strip("'")
+            for tok in header_line.split(delimiter)
+        }
+        if {"complex_id", "structure_path"}.issubset(header_cols):
+            return "manifest"
+
+    raise ValidationError(
+        f"Could not determine whether '{resolved}' is a structure file or a manifest file.",
+        hint=(
+            "Pass a PDB/mmCIF structure (.pdb, .cif, .mmcif, .bcif) or a complex manifest "
+            "(.json, .jsonl, .csv, .tsv, .parquet) containing 'complex_id' and 'structure_path'."
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -403,20 +485,20 @@ class OracleComplexEntry:
 
 @dataclass(frozen=True)
 class OracleConfig:
-    """Configuration for a stateless, complex-sharded Mode 3 oracle dataset run."""
+    """Configuration for a stateless, complex-sharded manifest scoring run."""
 
     manifest_path: Path | str
     output_dir: Path | str
     structures_dir: Path | str | None = None
-    protocol: ProtocolConfig | str = "C-pre"
+    mode: RuntimeMode | None = None
+    protocol: ProtocolConfig | str | None = None
+    funnel_fraction: float = DEFAULT_FUNNEL_FRACTION
     phase2_config: Phase2Config | None = None
     cache_dir: Path | str | None = None
     shard_index: int = 0
     num_shards: int = 1
     allowed_amino_acids: tuple[str, ...] = STANDARD_AMINO_ACIDS_3
     liability_filter: LiabilityFilterConfig | None = None
-    gam: GamModel | Path | str | None = "auto"
-    gam_split: str = "ab_bind"
     hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT
     allow_interface_breaks: bool = False
     on_complex_error: Literal["record", "raise"] = "record"
@@ -440,7 +522,6 @@ class OracleConfig:
             "structures_dir",
             _validate_optional_path(self.structures_dir, name="structures_dir"),
         )
-        parse_protocol_config(self.protocol)
         if self.phase2_config is not None and not isinstance(self.phase2_config, Phase2Config):
             raise TypeError(
                 f"phase2_config must be a Phase2Config or None, got {type(self.phase2_config).__name__}."
@@ -473,16 +554,6 @@ class OracleConfig:
                 "liability_filter must be a LiabilityFilterConfig or None, "
                 f"got {type(self.liability_filter).__name__}."
             )
-        if self.gam is not None and not isinstance(self.gam, (GamModel, Path, str)):
-            raise TypeError(
-                f"gam must be a GamModel, Path, str, or None, got {type(self.gam).__name__}."
-            )
-        if isinstance(self.gam, str) and not self.gam.strip():
-            raise ValidationError(
-                "gam specification cannot be empty.",
-                hint="Pass 'auto', 'none', or a path to a calibrated GAM JSON artifact.",
-            )
-        object.__setattr__(self, "gam_split", normalize_gam_split(self.gam_split))
         object.__setattr__(self, "hetatm_policy", _coerce_hetatm_policy(self.hetatm_policy))
         if not isinstance(self.allow_interface_breaks, bool):
             raise TypeError(
@@ -506,6 +577,14 @@ class OracleConfig:
                 hint="Specify an integer RNG seed.",
             )
         object.__setattr__(self, "seed", int(self.seed))
+        plan = resolve_scoring_mode(
+            mode=self.mode,
+            protocol=self.protocol,
+            funnel_fraction=self.funnel_fraction,
+        )
+        if self.mode is not None:
+            object.__setattr__(self, "mode", plan.mode)
+        object.__setattr__(self, "funnel_fraction", float(self.funnel_fraction))
 
 
 @dataclass(frozen=True)
@@ -863,17 +942,64 @@ def _parse_manifest_record(
     )
 
 
+def _sniff_manifest_format(path: Path) -> Literal["json", "jsonl", "csv", "tsv", "parquet"]:
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        return "json"
+    if suffix in {".jsonl", ".ndjson"}:
+        return "jsonl"
+    if suffix == ".csv":
+        return "csv"
+    if suffix == ".tsv":
+        return "tsv"
+    if suffix in _MANIFEST_PARQUET_SUFFIXES:
+        return "parquet"
+
+    try:
+        with path.open("rb") as handle:
+            head_bytes = handle.read(4096)
+    except OSError as exc:
+        raise ValidationError(
+            f"Failed to read manifest '{path}': {exc}",
+            hint="Verify file permissions and path.",
+        ) from exc
+
+    if head_bytes.startswith(b"PAR1"):
+        return "parquet"
+
+    head_text = head_bytes.decode("utf-8-sig", errors="ignore")
+    stripped = head_text.lstrip()
+    if stripped.startswith("["):
+        return "json"
+    if stripped.startswith("{"):
+        non_empty = [line.strip() for line in head_text.splitlines() if line.strip()]
+        if len(non_empty) >= 2 and non_empty[0].startswith("{") and non_empty[0].endswith("}"):
+            return "jsonl"
+        return "json"
+
+    first_line = next((line for line in head_text.splitlines() if line.strip()), "")
+    if "\t" in first_line and "," not in first_line:
+        return "tsv"
+    if "," in first_line:
+        return "csv"
+
+    raise ValidationError(
+        f"Unsupported manifest format '{suffix}' for '{path}'.",
+        hint="Use a .json, .jsonl, .csv, .tsv, or .parquet manifest file.",
+    )
+
+
 def load_oracle_manifest(
     manifest_path: Path | str,
     *,
     structures_dir: Path | str | None = None,
 ) -> list[OracleComplexEntry]:
-    """Load and validate an oracle complex manifest from .json, .jsonl, or .csv."""
+    """Load and validate a complex manifest from .json, .jsonl, .csv, .tsv, or .parquet."""
     path = _validate_non_empty_path(manifest_path, name="manifest_path")
     if not path.exists() or not path.is_file():
         raise ValidationError(
-            f"Oracle manifest file not found: '{path}'.",
-            hint="Provide an existing .json, .jsonl, or .csv oracle manifest path.",
+            f"Manifest file not found: '{path}'.",
+            hint="Provide an existing .json, .jsonl, .csv, .tsv, or .parquet manifest path.",
         )
 
     sdir = _validate_optional_path(structures_dir, name="structures_dir")
@@ -884,16 +1010,16 @@ def load_oracle_manifest(
         )
     base_dir = sdir if sdir is not None else path.parent
 
-    suffix = path.suffix.lower()
+    fmt = _sniff_manifest_format(path)
     raw_records: list[tuple[Mapping[str, Any], bool, str]] = []
 
-    if suffix == ".json":
+    if fmt == "json":
         try:
             text = path.read_text(encoding="utf-8")
             payload = json.loads(text, parse_constant=_reject_json_constant)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValidationError(
-                f"Failed to parse JSON oracle manifest '{path}': {exc}",
+                f"Failed to parse JSON manifest '{path}': {exc}",
                 hint="Verify the manifest is valid UTF-8 JSON (list of complex objects or {'complexes': [...]}).",
             ) from exc
 
@@ -908,7 +1034,7 @@ def load_oracle_manifest(
             items = payload
         else:
             raise ValidationError(
-                f"JSON oracle manifest '{path}' must be a list or object with 'complexes', "
+                f"JSON manifest '{path}' must be a list or object with 'complexes', "
                 f"got {type(payload).__name__}.",
                 hint="Use a top-level JSON list of complex records or {'complexes': [...]}.",
             )
@@ -921,12 +1047,12 @@ def load_oracle_manifest(
                 )
             raw_records.append((item, False, f"{path.name}[{idx}]"))
 
-    elif suffix == ".jsonl":
+    elif fmt == "jsonl":
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:
             raise ValidationError(
-                f"Failed to read JSONL oracle manifest '{path}': {exc}",
+                f"Failed to read JSONL manifest '{path}': {exc}",
                 hint="Verify file permissions and UTF-8 encoding.",
             ) from exc
 
@@ -948,13 +1074,15 @@ def load_oracle_manifest(
                 )
             raw_records.append((item, False, f"{path.name}:{line_no}"))
 
-    elif suffix == ".csv":
+    elif fmt in ("csv", "tsv"):
+        delimiter = "\t" if fmt == "tsv" else ","
+        label_fmt = fmt.upper()
         try:
             with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle)
+                reader = csv.DictReader(handle, delimiter=delimiter)
                 if reader.fieldnames is None:
                     raise ValidationError(
-                        f"CSV oracle manifest '{path}' is missing a header row.",
+                        f"{label_fmt} manifest '{path}' is missing a header row.",
                         hint=(
                             "Include a header with at least: "
                             f"{', '.join(_REQUIRED_MANIFEST_FIELDS)}."
@@ -964,7 +1092,7 @@ def load_oracle_manifest(
                 missing_cols = [col for col in _REQUIRED_MANIFEST_FIELDS if col not in headers]
                 if missing_cols:
                     raise ValidationError(
-                        f"CSV oracle manifest '{path}' is missing required column(s): "
+                        f"{label_fmt} manifest '{path}' is missing required column(s): "
                         f"{', '.join(missing_cols)}.",
                         hint=(
                             "Include columns: "
@@ -974,8 +1102,8 @@ def load_oracle_manifest(
                 for row_no, row in enumerate(reader, start=2):
                     if row.get(None):
                         raise ValidationError(
-                            f"CSV row {row_no} in '{path}' has extra unkeyed columns.",
-                            hint="Ensure commas inside CSV cells are properly quoted.",
+                            f"{label_fmt} row {row_no} in '{path}' has extra unkeyed columns.",
+                            hint="Ensure embedded delimiters inside cells are properly quoted.",
                         )
                     cleaned_row = {
                         k.strip(): (v if v is not None else "")
@@ -987,15 +1115,27 @@ def load_oracle_manifest(
                     raw_records.append((cleaned_row, True, f"{path.name}:{row_no}"))
         except (OSError, UnicodeDecodeError, csv.Error) as exc:
             raise ValidationError(
-                f"Failed to read CSV oracle manifest '{path}': {exc}",
-                hint="Verify the CSV file is readable UTF-8 with properly quoted fields.",
+                f"Failed to read {label_fmt} manifest '{path}': {exc}",
+                hint=f"Verify the {label_fmt} file is readable UTF-8 with properly quoted fields.",
             ) from exc
 
-    else:
-        raise ValidationError(
-            f"Unsupported oracle manifest format '{suffix}' for '{path}'.",
-            hint="Use a .json, .jsonl, or .csv manifest file.",
-        )
+    elif fmt == "parquet":
+        pa, pq = _require_pyarrow()
+        try:
+            table = pq.read_table(path)
+        except (pa.ArrowInvalid, OSError) as exc:
+            raise ValidationError(
+                f"Failed to read Parquet manifest '{path}': {exc}",
+                hint="Verify the manifest is a valid Apache Parquet file.",
+            ) from exc
+        missing_cols = [col for col in _REQUIRED_MANIFEST_FIELDS if col not in table.column_names]
+        if missing_cols:
+            raise ValidationError(
+                f"Parquet manifest '{path}' is missing required column(s): {', '.join(missing_cols)}.",
+                hint=f"Include columns: {', '.join(_REQUIRED_MANIFEST_FIELDS)}.",
+            )
+        for idx, row in enumerate(table.to_pylist()):
+            raw_records.append((row, False, f"{path.name}[{idx}]"))
 
     entries: list[OracleComplexEntry] = []
     seen_ids: set[str] = set()
@@ -1043,17 +1183,30 @@ def _partition_manifest_entries(
     return sorted_entries, shard_entries
 
 
-def _resolve_protocol_and_phase2_bases(
+def _resolve_plan_and_phase2_bases(
     cfg: OracleConfig,
-) -> tuple[ProtocolConfig, Phase2Config]:
-    proto_cfg = parse_protocol_config(cfg.protocol)
-    if cfg.seed != 0 and proto_cfg.seed == 0:
-        proto_cfg = parse_protocol_config(proto_cfg, seed=cfg.seed)
+) -> tuple[ScoringPlan, Phase2Config]:
+    if cfg.protocol is not None:
+        proto_cfg = parse_protocol_config(cfg.protocol)
+        if cfg.seed != 0 and proto_cfg.seed == 0:
+            proto_cfg = parse_protocol_config(proto_cfg, seed=cfg.seed)
+        plan = resolve_scoring_mode(
+            mode=None,
+            protocol=proto_cfg,
+            funnel_fraction=cfg.funnel_fraction,
+        )
+    else:
+        plan = resolve_scoring_mode(
+            mode=cfg.mode,
+            protocol=None,
+            funnel_fraction=cfg.funnel_fraction,
+            seed=cfg.seed,
+        )
 
     base_phase2 = Phase2Config() if cfg.phase2_config is None else cfg.phase2_config
     if cfg.seed != 0 and base_phase2.seed == Phase2Config().seed:
         base_phase2 = replace(base_phase2, seed=cfg.seed)
-    return proto_cfg, base_phase2
+    return plan, base_phase2
 
 
 def _resolve_entry_mutations(
@@ -1087,16 +1240,21 @@ def _resolve_entry_mutations(
 
 
 def check_oracle_shard(config: OracleConfig) -> OracleShardPreflight:
-    """Validate oracle manifest and estimate per-shard complex/mutation counts on CPU."""
+    """Validate manifest and estimate per-shard complex/mutation counts on CPU."""
     if not isinstance(config, OracleConfig):
         raise TypeError(
             f"config must be an OracleConfig, got {type(config).__name__}."
         )
 
-    proto_cfg, base_phase2 = _resolve_protocol_and_phase2_bases(config)
-    protocol_id = normalize_gam_protocol_id(proto_cfg)
-    num_frames = int(proto_cfg.num_frames)
-    _resolve_gam_model(config.gam, proto_cfg=proto_cfg, gam_split=config.gam_split)
+    plan, base_phase2 = _resolve_plan_and_phase2_bases(config)
+    protocol_id = plan.protocol_id
+    num_frames = int(plan.total_frames)
+    runtime = _detect_runtime_or_raise(config.device)
+    if plan.requires_openmm:
+        _require_openmm_runtime(
+            runtime,
+            caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
+        )
 
     entries = load_oracle_manifest(
         config.manifest_path,
@@ -1148,7 +1306,6 @@ class _PartFooterInfo:
     complex_id: str | None
     protocol_id: str | None
     num_frames: int | None
-    gam_sha256: str | None
     expected_mutations_sha256: str | None
     num_rows: int
     schema_matches: bool
@@ -1170,11 +1327,10 @@ def _inspect_part_footer(
     expected_schema: Any,
     protocol_id: str,
     num_frames: int,
-    gam_sha256: str,
     pa: Any,
     pq: Any,
 ) -> _PartFooterInfo | None:
-    """Read Parquet footer metadata only; raise ValidationError on protocol/num_frames/gam mismatch."""
+    """Read Parquet footer metadata only; raise ValidationError on protocol/num_frames mismatch."""
     if not part_path.is_file() or part_path.name.startswith(".") or part_path.suffix != ".parquet":
         return None
 
@@ -1189,7 +1345,6 @@ def _inspect_part_footer(
     meta_version = _decode_meta_str(meta, b"boundry_oracle_schema_version")
     meta_protocol = _decode_meta_str(meta, b"protocol_id")
     meta_num_frames_raw = _decode_meta_str(meta, b"num_frames")
-    meta_gam_sha256 = _decode_meta_str(meta, b"gam_sha256")
     meta_complex_id = _decode_meta_str(meta, b"complex_id")
     meta_sha256 = _decode_meta_str(meta, b"expected_mutations_sha256")
 
@@ -1197,14 +1352,14 @@ def _inspect_part_footer(
         raise ValidationError(
             f"Existing oracle part file '{part_path}' has schema version '{meta_version}', "
             f"which conflicts with expected version '{ORACLE_SCHEMA_VERSION}'.",
-            hint="Use a clean --output-dir when upgrading oracle dataset schema versions.",
+            hint="Use a clean --output directory when upgrading dataset schema versions.",
         )
     if meta_protocol is not None and meta_protocol != protocol_id:
         raise ValidationError(
             f"Existing oracle part file '{part_path}' has protocol_id '{meta_protocol}', "
             f"which conflicts with configured protocol_id '{protocol_id}'.",
             hint=(
-                "Use a separate --output-dir per protocol so incompatible oracle labels "
+                "Use a separate --output directory per mode/protocol so incompatible labels "
                 "are never mixed."
             ),
         )
@@ -1213,17 +1368,8 @@ def _inspect_part_footer(
             f"Existing oracle part file '{part_path}' has num_frames={meta_num_frames_raw!r}, "
             f"which conflicts with configured num_frames={num_frames}.",
             hint=(
-                "Use a separate --output-dir per num_frames setting so incompatible oracle "
+                "Use a separate --output directory per num_frames setting so incompatible "
                 "labels are never mixed."
-            ),
-        )
-    if meta_gam_sha256 is not None and meta_gam_sha256 != gam_sha256:
-        raise ValidationError(
-            f"Existing oracle part file '{part_path}' has gam_sha256 '{meta_gam_sha256}', "
-            f"which conflicts with configured gam_sha256 '{gam_sha256}'.",
-            hint=(
-                "Use a separate --output-dir per GAM calibration setting so incompatible "
-                "oracle ddg_gam labels are never mixed."
             ),
         )
 
@@ -1233,7 +1379,6 @@ def _inspect_part_footer(
         complex_id=meta_complex_id,
         protocol_id=meta_protocol,
         num_frames=meta_num_frames,
-        gam_sha256=meta_gam_sha256,
         expected_mutations_sha256=meta_sha256,
         num_rows=num_rows,
         schema_matches=schema_matches,
@@ -1246,7 +1391,6 @@ def _footer_matches_expected(
     complex_id: str,
     protocol_id: str,
     num_frames: int,
-    gam_sha256: str,
     expected_mutations_sha256: str,
     expected_num_rows: int,
 ) -> bool:
@@ -1257,7 +1401,6 @@ def _footer_matches_expected(
         and footer.complex_id == complex_id
         and footer.protocol_id == protocol_id
         and footer.num_frames == num_frames
-        and footer.gam_sha256 == gam_sha256
         and footer.expected_mutations_sha256 == expected_mutations_sha256
         and footer.num_rows == expected_num_rows
     )
@@ -1286,7 +1429,6 @@ def _build_complex_arrow_table(
     results: Sequence[DdGResult],
     protocol_id: str,
     num_frames: int,
-    gam_sha256: str,
     expected_mutations_sha256: str,
     base_schema: Any,
     pa: Any,
@@ -1296,11 +1438,11 @@ def _build_complex_arrow_table(
     paratope_list = list(entry.complex_spec.paratope_chains)
     antigen_list = list(entry.complex_spec.antigen_chains)
 
+    num_frames_col: list[int] = []
     mutations_col: list[str] = []
     mutation_list_col: list[list[str]] = []
     num_mutations_col: list[int] = []
     ddg_raw_col: list[float] = []
-    ddg_gam_col: list[float | None] = []
     ddg_stab_col: list[float] = []
     ddg_std_col: list[float] = []
     ddg_sem_col: list[float] = []
@@ -1310,15 +1452,12 @@ def _build_complex_arrow_table(
 
     for res in results:
         mut_tokens = _format_mutation_list(res.mutation_set)
+        row_frames = len(res.per_frame_ddg) if res.per_frame_ddg else int(num_frames)
+        num_frames_col.append(int(row_frames))
         mutations_col.append(",".join(mut_tokens))
         mutation_list_col.append(mut_tokens)
         num_mutations_col.append(len(mut_tokens))
         ddg_raw_col.append(_validate_finite_float(res.ddg_raw, name="ddg_raw"))
-        ddg_gam_col.append(
-            None
-            if res.ddg_gam is None
-            else _validate_finite_float(res.ddg_gam, name="ddg_gam")
-        )
         ddg_stab_col.append(
             _validate_finite_float(res.ddg_stability_raw, name="ddg_stability_raw")
         )
@@ -1344,7 +1483,6 @@ def _build_complex_arrow_table(
             b"complex_id": entry.complex_id.encode("utf-8"),
             b"protocol_id": protocol_id.encode("utf-8"),
             b"num_frames": str(num_frames).encode("utf-8"),
-            b"gam_sha256": gam_sha256.encode("utf-8"),
             b"expected_mutations_sha256": expected_mutations_sha256.encode("utf-8"),
         }
     )
@@ -1355,12 +1493,11 @@ def _build_complex_arrow_table(
         "paratope_chains": [paratope_list] * n_rows,
         "antigen_chains": [antigen_list] * n_rows,
         "protocol_id": [protocol_id] * n_rows,
-        "num_frames": [int(num_frames)] * n_rows,
+        "num_frames": num_frames_col,
         "mutations": mutations_col,
         "mutation_list": mutation_list_col,
         "num_mutations": num_mutations_col,
         "ddg_raw": ddg_raw_col,
-        "ddg_gam": ddg_gam_col,
         "ddg_stability_raw": ddg_stab_col,
         "ddg_std": ddg_std_col,
         "ddg_sem": ddg_sem_col,
@@ -1369,6 +1506,37 @@ def _build_complex_arrow_table(
         "per_term_stability_deltas": stab_deltas_col,
     }
     return pa.table(columns, schema=part_schema)
+
+
+def write_single_complex_parquet(
+    *,
+    complex_id: str,
+    complex_spec: ComplexSpec,
+    results: Sequence[DdGResult],
+    output_path: Path,
+    protocol_id: str,
+    total_frames: int,
+) -> Path:
+    """Write single-complex scoring results atomically using the canonical 16-column Arrow schema."""
+    pa, pq = _require_pyarrow()
+    base_schema = build_oracle_arrow_schema()
+    mut_sets = [res.mutation_set for res in results]
+    entry = OracleComplexEntry(
+        complex_id=complex_id,
+        complex_spec=complex_spec,
+        scan_policy="explicit" if mut_sets else "paratope_saturation",
+        mutations=tuple(mut_sets),
+    )
+    table = _build_complex_arrow_table(
+        entry=entry,
+        results=results,
+        protocol_id=protocol_id,
+        num_frames=total_frames,
+        expected_mutations_sha256=_compute_mutations_sha256(mut_sets),
+        base_schema=base_schema,
+        pa=pa,
+    )
+    return _atomic_write_parquet_table(table, output_path, pq=pq)
 
 
 def _atomic_write_parquet_table(table: Any, target_path: Path, *, pq: Any) -> Path:
@@ -1466,7 +1634,7 @@ def _append_oracle_shard_error(
 
 
 def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
-    """Execute one deterministic complex shard and stream Arrow/Parquet oracle datasets."""
+    """Execute one deterministic complex shard and stream Arrow/Parquet scoring datasets."""
     if not isinstance(config, OracleConfig):
         raise TypeError(
             f"config must be an OracleConfig, got {type(config).__name__}."
@@ -1475,18 +1643,17 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
     pa, pq = _require_pyarrow()
     base_schema = build_oracle_arrow_schema()
 
-    proto_cfg, base_phase2 = _resolve_protocol_and_phase2_bases(config)
-    protocol_id = normalize_gam_protocol_id(proto_cfg)
-    num_frames = int(proto_cfg.num_frames)
-    gam_model, missing_auto_gam = _resolve_gam_model(
-        config.gam,
-        proto_cfg=proto_cfg,
-        gam_split=config.gam_split,
-    )
-    gam_sha256 = _compute_gam_sha256(gam_model)
+    plan, base_phase2 = _resolve_plan_and_phase2_bases(config)
+    protocol_id = plan.protocol_id
+    num_frames = int(plan.total_frames)
 
     runtime = _detect_runtime_or_raise(config.device)
     _require_tmol_runtime(runtime, caller="run_oracle_shard")
+    if plan.requires_openmm:
+        _require_openmm_runtime(
+            runtime,
+            caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
+        )
 
     entries = load_oracle_manifest(
         config.manifest_path,
@@ -1509,7 +1676,7 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
     )
 
     # Pre-check existing non-hidden .parquet part files in parts_dir before any scoring so
-    # incompatible protocol_id / num_frames / gam_sha256 runs fail fast and never mix oracle labels.
+    # incompatible protocol_id / num_frames runs fail fast and never mix labels.
     cached_footers: dict[Path, _PartFooterInfo | None] = {}
     for candidate_path in sorted(parts_dir.iterdir()):
         if (
@@ -1523,7 +1690,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
             expected_schema=base_schema,
             protocol_id=protocol_id,
             num_frames=num_frames,
-            gam_sha256=gam_sha256,
             pa=pa,
             pq=pq,
         )
@@ -1532,7 +1698,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
     skipped_complexes = 0
     failed_complexes = 0
     part_paths: list[Path] = []
-    gam_warning_emitted = False
 
     for entry in shard_entries:
         part_path = parts_dir / _part_filename(entry.complex_id)
@@ -1544,7 +1709,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 expected_schema=base_schema,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
-                gam_sha256=gam_sha256,
                 pa=pa,
                 pq=pq,
             )
@@ -1557,7 +1721,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 complex_id=entry.complex_id,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
-                gam_sha256=gam_sha256,
                 expected_mutations_sha256=explicit_sha,
                 expected_num_rows=len(deduped_explicit),
             ):
@@ -1583,7 +1746,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 complex_id=entry.complex_id,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
-                gam_sha256=gam_sha256,
                 expected_mutations_sha256=expected_sha,
                 expected_num_rows=len(mutation_sets),
             ):
@@ -1603,44 +1765,21 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
 
             results: list[DdGResult]
             if mutation_sets:
-                if missing_auto_gam is not None and not gam_warning_emitted:
-                    proto_warn_id, split_warn_id = missing_auto_gam
-                    _GAM_LOGGER.warning(
-                        "No calibrated GAM artifact found for protocol '%s' and split '%s'; "
-                        "leaving ddg_gam=None. Pass --gam none (gam='none') to suppress this warning.",
-                        proto_warn_id,
-                        split_warn_id,
-                    )
-                    gam_warning_emitted = True
-
-                ensemble_result = _generate_from_prepared(
-                    prepared,
-                    proto_cfg,
-                    runtime.device,
-                    active_region=None,
-                    cache=cache,
-                )
-                effective_phase2 = _merge_phase2_config(
-                    base_phase2,
-                    ensemble_result.phase2_override,
-                    proto_cfg,
-                )
-                results, _stats = score_phase2_ensemble(
+                runner = PreparedScoringPlan(
                     prepared=prepared,
-                    ensemble_pose_stack=ensemble_result.pose_stack,
-                    mutation_sets=mutation_sets,
-                    config=effective_phase2,
+                    plan=plan,
+                    base_phase2=base_phase2,
                     device=runtime.device,
+                    cache=cache,
                     allow_interface_breaks=config.allow_interface_breaks,
+                    generate_fn=_generate_from_prepared,
+                    score_fn=score_phase2_ensemble,
                 )
-                del ensemble_result
-                if len(results) != len(mutation_sets):
-                    raise RuntimeError(
-                        f"score_phase2_ensemble returned {len(results)} results for "
-                        f"{len(mutation_sets)} mutations."
-                    )
-                if gam_model is not None:
-                    results = gam_model.apply_to_results(results)
+                results, _promoted = runner.score_batch(
+                    mutation_sets,
+                    min_promoted=DEFAULT_MIN_PROMOTED,
+                )
+                del runner
             else:
                 results = []
 
@@ -1649,7 +1788,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 results=results,
                 protocol_id=protocol_id,
                 num_frames=num_frames,
-                gam_sha256=gam_sha256,
                 expected_mutations_sha256=expected_sha,
                 base_schema=base_schema,
                 pa=pa,
@@ -1687,7 +1825,6 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 b"boundry_oracle_schema_version": ORACLE_SCHEMA_VERSION.encode("utf-8"),
                 b"protocol_id": protocol_id.encode("utf-8"),
                 b"num_frames": str(num_frames).encode("utf-8"),
-                b"gam_sha256": gam_sha256.encode("utf-8"),
                 b"shard_index": str(config.shard_index).encode("utf-8"),
                 b"num_shards": str(config.num_shards).encode("utf-8"),
             }

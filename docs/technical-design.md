@@ -19,8 +19,8 @@ In legacy `ddG-backrub.xml`, the protocol consists of:
 - First-class antibody structure handling: lossless Chothia/IMGT/Kabat insertion-code mapping (e.g., `H:Y100AW` $\leftrightarrow$ `ResidueId("H", 100, "A")`) and arbitrary multi-chain partner partitioning (e.g., `paratope_chains=["H", "L"]`, `antigen_chains=["A"]` or `["A", "B"]`).
 - **Chemical-block extensibility for glycans & HETATMs:** Initial proving runs target protein–protein interfaces, while core data models, covalent-link graphs, partner partitioning, shell resolution, and `HetatmPolicy` remain strictly non-polymer-agnostic so adding epitope glycans (`NAG`, `MAN`, `FUC`, `SIA`), metal cofactors, and PTMs requires zero core refactoring.
 - 19× WT Phase-2 amortization for site-saturation scans via identical-shell grouping plus automatic VRAM-bounded `PoseStack` chunking across 24–192 GB NVIDIA GPUs.
-- Native `beta2016` per-term energy extraction (both inter-partner binding and monomer stability deltas) and per-protocol cross-validated `beta2016` GAM calibration fitted on SKEMPI v2 / AB-Bind.
-- Clean Python APIs and CLI commands covering all three deployment modes: downstream scoring (Mode 1), multi-round saturation beam search (Mode 2), and high-throughput Parquet/Arrow oracle labeling (Mode 3).
+- Native `beta2016` per-term energy extraction (both inter-partner binding and monomer stability deltas) reported directly in raw `tmol` `beta2016` REU, plus empirically calibrated multi-protocol runtime modes (`fast`, `default`, and two-stage funnel `accurate`).
+- Clean Python APIs and a 5-command CLI (`manual`, `doctor`, `score`, `optimize`, `benchmark`) covering all three deployment modes: single-structure scoring/scanning and multi-complex Parquet/Arrow manifest scoring via unified `boundry score`, plus multi-round saturation beam search via `boundry optimize`.
 - Reproducible SKEMPI v2 / AB-Bind / ZEMu head-to-head benchmarking harness built into the repository.
 
 ### Non-Goals (Initial Proving Runs)
@@ -33,7 +33,7 @@ In legacy `ddG-backrub.xml`, the protocol consists of:
 - **Global repacking or unmasked exterior motion outside the 8.0 Å neighborhood shell:** Non-local rotamer flips or lever-arm coordinate drift inject multi-kcal/mol noise and destroy mutational ranking.
 - **Objective mismatch between packer, minimizer, and scorer:** All Phase-2 packing, minimization, and energy evaluation must use the exact same `tmol` `beta2016` score function.
 - **Re-running WT Phase-1 ensemble generation per mutation** during site-saturation or multi-variant batch scoring.
-- **Reusing legacy `talaris2014` GAM spline coefficients (`apply_zemu_gam`) on `beta2016` energy terms:** Term definitions and scales differ (`lk_ball`, `gen_bonded`, solvation/electrostatics scaling).
+- **Reusing legacy `talaris2014` GAM spline coefficients (`apply_zemu_gam`) or post-hoc rescaling on `beta2016` energy terms:** `boundry` operates strictly in raw `tmol` `beta2016` REU for scale-invariant relative ranking.
 - **Scrambling or dropping PDB insertion codes** on antibody inputs, mutation specifications, or output structures.
 - **Hardcoding 20-amino-acid integer tables or destructive HETATM stripping** inside core structure/shell containers in ways that block future glycan/HETATM scoring.
 
@@ -66,7 +66,10 @@ We evaluated three strategies to replace Rosetta's missing `BackrubProtocol` in 
 | **C (`tmol_fastrelax`)** | Multi-start perturbed `tmol` `FastRelax` (thermal torsion/coord kicks + ramped `fa_rep`) | **`C-pre`**: standard Phase 2 on WT ensemble.<br>**`C-post`**: per-variant perturbed `FastRelax` ensemble. | Pure `tmol` `beta2016` | `C-pre`: Yes<br>`C-post`: No (per variant) | High in `C-post`; Moderate in `C-pre` | Fastest pure-`tmol` option (`C-pre`), and `C-post` allows post-mutation backbone reshaping; heuristic basin-hopping rather than Boltzmann sampling. |
 | **D (`openmm_md_fastrelax`, A+C Hybrid)** | Identical to Protocol A (OpenMM restrained MD WT ensemble) | 8.0 Å shell **repulsive-ramped local `FastRelax`** (2–4 cycles of ramped `fa_rep` pack + shell-masked Cartesian L-BFGS) on WT & Mutant branches | AMBER14 $\rightarrow$ `tmol` `beta2016` | Yes (once/round) | **Highest** (physical equilibrium loop states + soft-core mutant backbone accommodation) | ~2–4× slower Phase 2 than Protocol A, but directly targets bulky small-to-large and multi-site CDR mutations. |
 
-*Decision:* Implement all four protocols (including `A-gbn2` vs. `A-tip3p`, `B-35k` vs. `B-short/MALA`, and `C-pre` vs. `C-post` ablations) behind one shared `EnsembleGenerator` + `Phase2Refiner` contract, then select default presets for Modes 1–3 empirically from the SKEMPI v2 / AB-Bind Pareto frontier.
+*Decision:* Implement all four protocols (including `A-gbn2` vs. `A-tip3p`, `B-35k` vs. `B-short/MALA`, and `C-pre` vs. `C-post` ablations) behind one shared `EnsembleGenerator` + `Phase2Refiner` contract, and expose the empirically validated SKEMPI v2 / AB-Bind Pareto winners as three top-level runtime modes:
+- **`--mode fast`:** `B-short(5) + C-pre(5)` (`10` frames, pure `tmol`).
+- **`--mode default`:** `B-short(15) + C-pre(15)` (`30` frames, pure `tmol`).
+- **`--mode accurate`:** Two-stage top-25% multi-physics funnel — Stage 1 screens all candidates on 5 equispaced frames subsampled from `B-short(15)` and `C-pre(15)` (`10` frames), then Stage 2 promotes the top `max(8, ceil(0.25 * M))` candidates to `B-short(15) + C-pre(15) + D-gbn2(15)` (`45` frames, reusing the cached `B-short(15)` and `C-pre(15)` ensembles; `--no-funnel` scores all candidates on all `45` frames). Requires `boundry[md]` (`openmm` + `pdbfixer`).
 
 ---
 
@@ -75,8 +78,8 @@ We evaluated three strategies to replace Rosetta's missing `BackrubProtocol` in 
 #### Protocol A — `openmm_md`
 1. **Topology prep:** Repair missing heavy atoms/hydrogens (preserving input numbering map), detect disulfides (`CYX`), assign standard pH 7.0 protonation states.
 2. **Solvent presets (both benchmarked):**
-   - `gbn2` (fast preset): `amber14-all.xml` + `implicit/gbn2.xml`, 2 fs timestep, 10–25 ns at 300 K (`LangevinMiddleIntegrator`, friction $1.0\text{ ps}^{-1}$).
-   - `tip3pfb` (explicit gold preset): `amber14-all.xml` + `amber14/tip3pfb.xml`, 10 Å padded cubic/rhombic box, 150 mM NaCl neutralizing ions, PME electrostatics, hydrogen mass repartitioning (HMR, 4 fs timestep), 10–25 ns production after NPT equilibration.
+   - `gbn2` (fast preset): `amber14-all.xml` + `implicit/gbn2.xml`, 2 fs timestep, 0.4 ns equilibration (`200,000` steps) + 2.0 ns production (`1,000,000` steps) at 300 K (`LangevinMiddleIntegrator`, friction $1.0\text{ ps}^{-1}$).
+   - `tip3pfb` (explicit gold preset): `amber14-all.xml` + `amber14/tip3pfb.xml`, 10 Å padded cubic/rhombic box, 150 mM NaCl neutralizing ions, PME electrostatics, hydrogen mass repartitioning (HMR, 4 fs timestep), 0.4 ns NPT equilibration (`100,000` steps) + 2.0 ns production (`500,000` steps).
 3. **Interface-aware restraints:** Identify active mobile region = all residues within $R_{\text{md}} = 12.0\,\text{\AA}$ (heavy-atom distance) of the inter-partner interface (or explicit user-supplied CDR/target mask). Apply flat-bottom harmonic restraints ($k = 5.0\text{ kcal mol}^{-1}\text{ \AA}^{-2}$, flat-bottom radius $0.5\,\text{\AA}$) to backbone heavy atoms (`N, CA, C, O`) **outside** the mobile region; leave interface/CDR loops completely unrestrained.
 4. **Frame extraction & `tmol` settle:** Discard equilibration prefix (first 20%), extract $N = 35\text{–}50$ equispaced frames, strip solvent/ions, deterministically map histidine tautomers (`HID`/`HIE`/`HIP` $\rightarrow$ `tmol` `HIS_D`/`HIS`) and cysteine disulfides (`CYX` $\rightarrow$ `CYD`), load as a single `PoseStack` of shape `[N, max_atoms, 3]`, and run one batched $C_\alpha$–$C_\alpha$-restrained `tmol` `beta2016` L-BFGS minimization so bond lengths/angles settle into `tmol`'s energy basin before Phase 2.
 5. **Phase 2:** Standard single-cycle full-repulsion 8.0 Å `tmol` pack + shell-masked Cartesian L-BFGS under $C_\alpha$–$C_\alpha$ restraints (see §5.4).
@@ -133,11 +136,11 @@ Input PDB/mmCIF + ComplexSpec (paratope_chains=["H","L"], antigen_chains=["A"])
    - Extract per-frame, per-term beta2016 interface ΔΔE_t^(k) AND unbound stability ΔE_t^(k)
        │
        ▼
-[4. Aggregation & Per-Protocol beta2016 GAM Calibration Head]
-   - Raw mean/median/std interface ΔΔG + stability ΔΔG + GAM-calibrated ΔΔG
+[4. Aggregation & Multi-Protocol Funnel Combination (Raw REU)]
+   - Raw mean/median/std/sem interface ΔΔG + stability ΔΔG + per-term deltas (in beta2016 REU)
        │
        ▼
-[5. Workflows: score_mutations (Mode 1) | optimize_interface (Mode 2) | oracle (Mode 3)]
+[5. Workflows: score_mutations / run_oracle_shard (boundry score) | optimize_interface (boundry optimize)]
 ```
 
 ### 5.2 Core Data Models, Glycan/HETATM Extensibility & Structure-Prep Policy
@@ -160,13 +163,12 @@ To ensure future epitope glycan (`NAG`, `MAN`, `FUC`, `SIA`), structural metal i
 - `DdGResult`:
   - `mutation_set: MutationSet`
   - `ddg_raw: float` (ensemble mean raw `beta2016` interface $\Delta\Delta G$, in REU)
-  - `ddg_gam: float | None` (calibrated $\Delta\Delta G$ in kcal/mol when a matching protocol GAM artifact is loaded; `None` otherwise)
-  - `ddg_stability_raw: float` (ensemble mean unbound/monomer stability delta $\Delta E_{\text{unbound}} = E_{\text{unbound,mut}} - E_{\text{unbound,wt}}$, capturing intra-paratope clashes, `fa_dun` rotamer strain, and bonded distortion)
+  - `ddg_stability_raw: float` (ensemble mean unbound/monomer stability delta $\Delta E_{\text{unbound}} = E_{\text{unbound,mut}} - E_{\text{unbound,wt}}$, capturing intra-paratope clashes, `dunbrack_rot` rotamer strain, and bonded distortion)
   - `ddg_std: float` & `ddg_sem: float` (standard deviation / standard error of interface $\Delta\Delta G$ across $N$ frames)
   - `ddg_median: float` (outlier-robust summary)
   - `per_frame_ddg: list[float]`
   - `per_term_interface_deltas: dict[str, float]` (ensemble-mean non-zero inter-partner $\Delta\Delta E_{t,\text{iface}}$ terms)
-  - `per_term_stability_deltas: dict[str, float]` (ensemble-mean intra-partner/one-body $\Delta E_{t,\text{unbound}}$ terms, including `fa_dun_*`, `cart_bonded`/`gen_bonded`, `rama_prepro`, `p_aa_pp`, `ref`, and intra-partner `fa_rep`/`hbond_*`)
+  - `per_term_stability_deltas: dict[str, float]` (ensemble-mean intra-partner/one-body $\Delta E_{t,\text{unbound}}$ terms, including `dunbrack_rot`, `cart_lengths`, `cart_angles`, `rama`, `fa_ljrep`, `hbond`)
 
 ### 5.3 8.0 Å Shell Resolution, 19× WT Amortization & Multi-GPU-Tier Batch Sizing
 - **Block-agnostic shell definition:** For a `MutationSet` targeting block indices $T$, the active neighborhood shell $S(T)$ is the set of all chemical blocks (polymer and non-polymer, across both paratope and antigen) having any heavy atom within **$8.0\,\text{\AA}$** of any heavy atom of any block in $T$ (evaluated as the union across the $N$ ensemble frames so $S(T)$ is strictly identical between WT and Mutant branches).
@@ -194,43 +196,42 @@ Because rigid-body unbinding causes all one-body and intra-partner score terms (
    $$\Delta E_{t,\text{unbound}}^{(k)} = E_{t,\text{unbound,mut}}^{(k)} - E_{t,\text{unbound,wt}}^{(k)}$$
    This retains `fa_dun_*`, `cart_bonded`/`gen_bonded`, `rama_prepro`, `p_aa_pp`, `ref`, and intra-CDR steric clashes (`fa_rep`) as explicit diagnostics for Mode 1 filtering, Mode 2 fold-stability guarding, Mode 3 multi-task oracle labels, and optional ablation features in GAM calibration.
 
-### 5.6 `beta2016` GAM Calibration Head
-Because `talaris2014` (`apply_zemu_gam`) and `tmol`'s `beta2016` have distinct solvation, bonded, and rotamer term decompositions—and because Protocols A/B vs. D/`C-post` produce systematically different `fa_rep` and relaxation-term distributions—`boundry` fits **per-protocol** `beta2016` GAM calibration artifacts:
-- **Functional form:** $\widehat{\Delta\Delta G}_{\text{GAM}} = \beta_0 + \sum_{t \in \mathcal{T}_{\text{iface}}} f_t\big(\overline{\Delta\Delta E}_{t,\text{iface}}\big)$ (with an optional ablation including $\overline{\Delta E}_{\text{unbound}}$ stability terms during M3 benchmarking), where each $f_t$ is a regularized 1D natural cubic spline over **non-zero** interface terms with optional monotonicity constraints on repulsive/attractive terms and tail-clamping so extreme steric outliers cannot extrapolate wildly.
-- **Zero-leakage validation & antibody shrinkage:** Fitted with **homologous-complex-grouped nested $k$-fold cross-validation** on SKEMPI v2 (grouping by PDB/sequence cluster at 30% identity so no complex or homolog leaks between train and test folds, ensuring fair head-to-head comparison across all four protocols). Because the 30%-identity antibody subset (`ab_bind`) has ~30–50 clusters, the `ab_bind` calibration head is fitted via **hierarchical L2 shrinkage toward the `skempi_all` spline parameters** rather than unregularized standalone fitting.
-- **Artifact registry & fallback contract:** Versioned JSON spline knots/coefficients ship under `src/boundry/data/gam/{protocol_id}/{split}.json` (and per reduced-$N$ Mode-3 preset if ablation shows scale shift). If a user invokes a protocol/preset without a matching calibrated JSON artifact, `ddg_gam` is set to `None`, a single `WARNING` is logged per run, and Mode 2 automatically falls back to `ddg_raw`. Every `DdGResult` always reports `ddg_raw`, `ddg_gam`, and `ddg_stability_raw`.
+### 5.6 Energy Units & Scale Convention (`beta2016` REU)
+Empirical head-to-head benchmarking on AB-Bind/SKEMPI v2 showed that raw `tmol` `beta2016` REU sums match or outperform spline GAM reweighting on antibody–antigen ranking while eliminating overfitting and calibration-artifact maintenance. Accordingly, `boundry` operates strictly in raw `tmol` `beta2016` REU across every scoring, optimization, oracle, and benchmark workflow (with zero scalar rescaling in code). When comparing REU magnitudes qualitatively to experimental $\text{kcal/mol}$, an empirical rule of thumb on antibody–antigen interfaces is $\approx 0.43\text{ kcal/mol per REU}$.
 
 ---
 
-## 6. Interaction Surface & Downstream Workflows (Modes 1, 2, 3)
+## 6. Interaction Surface & Downstream Workflows
 
 ### 6.1 Agent-First `typer` CLI Design
-`boundry` ships a clean, scheduler-agnostic `typer` CLI (`boundry`) designed equally for interactive researchers, batch pipelines, and autonomous coding/research agents:
+`boundry` ships a clean, scheduler-agnostic 5-command `typer` CLI (`manual`, `doctor`, `score`, `optimize`, `benchmark`) designed equally for interactive researchers, batch pipelines, and autonomous coding/research agents:
 
-- **`boundry manual [topic]`:** Emits version-matched, plain-text Markdown documentation directly to `stdout` (zero ANSI escape codes or box-drawing chrome) from packaged manual pages (`overview` default, `cli`, `protocols`, `schemas`). Any agent or human can discover exact flags, mutation syntax (`H:Y100AW`), output schemas, sharding idioms, and exit codes in one command without reading source files.
-- **`boundry runtime [--device ...] [--json]`:** Instant environment & hardware check reporting Python/PyTorch/`tmol`/OpenMM availability, detected GPU model, CUDA `sm_arch`, VRAM bytes, and recommended `PoseStack` batch size.
+- **`boundry manual [topic]`:** Emits version-matched, plain-text Markdown documentation directly to `stdout` (zero ANSI escape codes or box-drawing chrome) from packaged manual pages (`overview` default, `cli`, `protocols`, `workflows`, `benchmarks`, `schemas`). Any agent or human can discover exact flags, mutation syntax (`H:Y100AW`), output schemas, sharding idioms, and exit codes in one command without reading source files.
+- **`boundry doctor [--device ...] [--json]`:** Instant environment & hardware check reporting Python/PyTorch/`tmol`/OpenMM availability, detected GPU model, CUDA `sm_arch`, VRAM bytes, and recommended `PoseStack` batch size.
 - **Strict stdout/stderr separation & `--json` mode:** `stdout` carries only requested payloads (Markdown manual, `--json` records, or tables); all logs, warnings, and progress output write exclusively to `stderr` so piping `boundry score ... --json` never breaks parsers.
-- **Fast CPU preflight (`--check`):** Validates structure files, partner chains, `HetatmPolicy`, chain breaks, WT amino-acid matches across all mutations, unique 8.0 Å shell count, and estimated `PoseStack` batch size in milliseconds on CPU before committing GPU time.
+- **Fast CPU preflight (`--check`):** Validates structure or manifest files, runtime mode / OpenMM availability, partner chains, `HetatmPolicy`, chain breaks, WT amino-acid matches across all mutations, unique 8.0 Å shell count, and estimated `PoseStack` batch size in milliseconds on CPU before committing GPU time.
 - **Actionable errors & stable exit codes:** Every domain exception (`WildTypeMismatchError`, `InterfaceHetatmError`, `InterfaceChainBreakError`, `ResidueNotFoundError`) includes a machine-readable `error_code` and a concrete remediation hint. Exit codes are deterministic: `0` success, `2` CLI usage error, `3` structure/mutation validation error, `4` runtime/device failure.
-- **Stateless explicit paths & sharding:** All commands accept explicit `--output`, `--cache-dir`, and `--data-dir` paths (zero hidden `$HOME` requirements) and batch runners accept `--shard-index` / `--num-shards` with atomic per-complex writes for trivial external parallelization.
+- **Stateless explicit paths & sharding:** All commands accept explicit `--output`, `--cache-dir`, and `--data-dir` paths (zero hidden `$HOME` requirements) and manifest/benchmark runners accept `--shard-index` / `--num-shards` with atomic per-complex writes for trivial external parallelization.
 
-### 6.2 Mode 1: Batch Mutation Scoring (`boundry.score_mutations` / `boundry score`)
-- **Input:** `ComplexSpec`, list of `MutationSet`s (or CSV / Rosetta resfile / mutant FASTA), `ProtocolConfig` (`openmm_md`, `tmol_backrub`, `tmol_fastrelax`, `openmm_md_fastrelax`).
-- **Behavior:** Supports `--check` preflight validation, loads or populates `EnsembleCache`, groups variants by 8.0 Å shell mask, runs batched GPU Phase 2, and returns `list[DdGResult]` (exportable to JSON/CSV/Parquet).
+### 6.2 Unified Batch & Multi-Complex Scoring (`boundry score`)
+- **Auto-detection (`detect_score_input_kind`):** Inspects `INPUT` by extension and file content (including extensionless files) to dispatch between:
+  - **Single-structure mode (`boundry.score_mutations`):** Accepts a PDB/mmCIF complex with `--paratope`, `--antigen`, and either `--mutations` or `--scan paratope_saturation|interface_saturation`, writing `.json`, `.csv`, or canonical 16-column `.parquet` outputs.
+  - **Multi-complex manifest mode (`boundry.run_oracle_shard`):** Accepts `.json`, `.jsonl`, `.ndjson`, `.csv`, `.tsv`, or `.parquet`/`.pq` manifests with stateless `--shard-index` / `--num-shards` sharding, footer-validated atomic per-complex resume into `--output <dir>`, or single-file `.parquet`/`.csv`/`.json` output when `--num-shards 1`.
+- **Runtime modes:** Uses `--mode default` (`B-short(15) + C-pre(15)`, 30 frames) unless `--mode fast`, `--mode accurate` (two-stage top-25% funnel with `D-gbn2(15)`), or an expert `--protocol` override is given.
 
 ### 6.3 Mode 2: Iterative Beam-Search Affinity Optimizer (`boundry.optimize_interface` / `boundry optimize`)
-- **Inputs:** `ComplexSpec`, target designable positions (explicit list or auto-selected paratope residues within e.g. 6.0 Å of antigen), `rounds`, `beam_width` ($B$), `mutations_per_round` ($m \ge 1$), `max_stability_ddg` (intra-paratope stability guardrail, default `+2.5` REU on `ddg_stability_raw` so beam search cannot trade antibody unfolding/internal CDR clashes for artificial inter-chain `fa_atr`), optional sequence liability filter (`exclude_unpaired_cys=True`, `exclude_n_glycan_motif=True`, `exclude_pro_in_helix=False`), and an optional `ProposalGenerator` protocol (`propose(lead: BeamLead, round_history: RoundHistory) -> list[MutationSet]`).
+- **Inputs:** `ComplexSpec`, target designable positions (explicit list or auto-selected paratope residues within e.g. 6.0 Å of antigen), `rounds`, `beam_width` ($B$), `mutations_per_round` ($m \ge 1$), `max_stability_ddg` (intra-paratope stability guardrail, default `+2.5` REU on `ddg_stability_raw` so beam search cannot trade antibody unfolding/internal CDR clashes for artificial inter-chain `fa_ljatr`), optional sequence liability filter (`exclude_unpaired_cys=True`, `exclude_n_glycan_motif=True`, `exclude_pro_in_helix=False`), runtime mode (`--mode fast|default|accurate`, default `default`) or `--protocol` override, and an optional `ProposalGenerator` protocol (`propose(lead: BeamLead, round_history: RoundHistory) -> list[MutationSet]`).
 - **Round loop:**
-  1. Generate/load WT ensemble for each active beam lead (up to $B$ leads; Round 1 starts from input WT).
+  1. Generate/load WT ensemble(s) for each active beam lead (up to $B$ leads; Round 1 starts from input WT).
   2. **Proposal step:**
      - If a `ProposalGenerator` is supplied, invoke `propose(lead, round_history)` **once per active beam lead**, emitting incremental `MutationSet`s relative to that lead's current sequence.
      - Otherwise, when `mutations_per_round == 1`, run an exhaustive single-site saturation scan over all designable positions ($\approx 1{,}000$ mutations/lead, leveraging 19× WT shell amortization). When `mutations_per_round > 1`, run a two-stage round: (i) full single-site saturation scan $\rightarrow$ retain top-$K$ stabilizing single mutations ($K = 15$ default), then (ii) score combinatorial $2 \dots m$-tuples of those top-$K$ hits to capture epistasis directly.
-  3. **Selection & cross-lead ranking:** Filter out liability violations and any variant exceeding `max_stability_ddg`. Rank candidates across all beam leads by **cumulative $\Delta\Delta G$ relative to Round-0 WT** (`parent.cumulative_ddg + candidate.incremental_ddg`, using `ddg_gam` with `ddg_raw` fallback) paired with a regression guard and optional $\text{mean} + \lambda \cdot \text{SEM}$ upper-confidence-bound penalty against noisy outliers. (Optional `reanchor_every_n_rounds` scores cumulative `MutationSet`s directly against Round-0's cached WT ensemble to check drift.)
-  4. **Targeted lead materialization:** Scanning stores only scalar `DdGResult` metrics (never holding $1{,}140 \times 50$ full-atom structures in RAM). For only the top $B$ selected winners, materialize Round $r+1$'s canonical lead PDB by applying the winning mutation(s) onto the parent round's prepared reference backbone followed by a single 8.0 Å shell pack + restrained minimize (`lead_materialization="parent_backbone_relax"`, preventing multi-round cumulative coordinate drift; `"medoid_frame"` available as a configurable option). Log full lineage (`round_history.parquet` + lead PDBs with preserved original antibody numbering).
+  3. **Selection & cross-lead ranking:** Filter out liability violations and any variant exceeding `max_stability_ddg`. Rank candidates across all beam leads in raw REU by **cumulative $\Delta\Delta G$ relative to Round-0 WT** (`parent.cumulative_ddg + candidate.ddg_raw`) paired with a regression guard, Stage-2 tier priority under `--mode accurate` funneling (without shifting physical REU scores), and optional $\text{mean} + \lambda \cdot \text{SEM}$ upper-confidence-bound penalty against noisy outliers. (Optional `reanchor_every_n_rounds` scores cumulative `MutationSet`s directly against Round-0's cached WT ensemble(s) to check drift.)
+  4. **Targeted lead materialization:** Scanning stores only scalar `DdGResult` metrics (never holding $1{,}140 \times 45$ full-atom structures in RAM). For only the top $B$ selected winners, materialize Round $r+1$'s canonical lead PDB by applying the winning mutation(s) onto the parent round's prepared reference backbone followed by a single 8.0 Å shell pack + restrained minimize (`lead_materialization="parent_backbone_relax"`, preventing multi-round cumulative coordinate drift; `"medoid_frame"` available as a configurable option). Log full lineage (`round_history.parquet`, `round_history.csv`, `summary.json`, and lead PDBs with preserved original antibody numbering).
 
-### 6.4 Mode 3: High-Throughput Oracle Dataset Generator (`boundry.oracle` / `boundry oracle-dataset`)
-- **Inputs:** Manifest of `(ComplexSpec, mutation_manifest_or_scan_policy)` across many PDB/SAbDab complexes, protocol preset (e.g., full $N=35\text{–}50$ or calibrated fast-oracle $N=10\text{–}15$), stateless shard flags (`--shard-index`, `--num-shards`), and explicit `--output-dir` / `--cache-dir`.
-- **Behavior:** Runs single-GPU per process with deterministic manifest sharding and atomic per-complex Parquet checkpointing (skipping completed shards on restart). Streams structured **Parquet/Arrow** shards containing complex ID, canonical mutation list, `ddg_raw`, `ddg_gam`, `ddg_stability_raw`, `ddg_std`, `ddg_median`, `per_term_interface_deltas`, and `per_term_stability_deltas`—ready for supervised regression, preference/DPO ranking, or RL reward modeling.
+### 6.4 Mode 3: High-Throughput Oracle Dataset Generation (`boundry.run_oracle_shard` / `boundry score <manifest>`)
+- **Inputs:** Manifest (`.json`, `.jsonl`, `.csv`, `.tsv`, `.parquet`) of `(ComplexSpec, mutation_manifest_or_scan_policy)` across many PDB/SAbDab complexes, runtime mode (`--mode fast|default|accurate`) or `--protocol`, stateless shard flags (`--shard-index`, `--num-shards`), and explicit `--output` / `--cache-dir`.
+- **Behavior:** Runs single-GPU per process with deterministic manifest sharding and atomic per-complex Parquet checkpointing (skipping completed shards on restart). Streams structured 16-column **Parquet/Arrow** shards (`ORACLE_SCHEMA_VERSION = "2.0"`) containing complex ID, canonical mutation list, `protocol_id`, per-row `num_frames`, `ddg_raw`, `ddg_stability_raw`, `ddg_std`, `ddg_sem`, `ddg_median`, `per_term_interface_deltas`, and `per_term_stability_deltas`—ready for supervised regression, preference/DPO ranking, or RL reward modeling.
 
 ---
 
@@ -247,15 +248,15 @@ Benchmarking is a first-class subpackage (`boundry.benchmarks`), not ad-hoc scri
 - **Splits:**
   1. **Antibody–Antigen Primary Split (SKEMPI v2 Antibody + AB-Bind Crystal):** Primary decision benchmark for antibody optimization.
   2. **ZEMu 1,240-Mutation Reference Split:** Exact mutation subset benchmarked in Barlow et al. (2018), enabling direct apples-to-apples comparison against published legacy Rosetta `flex_ddG` Pearson $r$ and MAE without running commercial Rosetta.
-  3. **Full Curated SKEMPI v2 (~7,085 mutations):** Used in Tier 2 validation and `skempi_all` GAM fitting.
+  3. **Full Curated SKEMPI v2 (~7,085 mutations):** Used in Tier 2 cross-interface validation.
   4. **Diagnostic Stratifications:** Single-point vs. multi-point epistatic mutations; small-to-large steric substitutions ($\Delta V_{\text{sidechain}} > 0$, e.g., Ala/Gly $\rightarrow$ Trp/Tyr/Phe/Arg); affinity-improving mutations ($\Delta\Delta G_{\text{exp}} \le -1.0\text{ kcal/mol}$).
 
 ### Tiered Evaluation Matrix (Compute-Bounded)
 - **Tier 1 — Full 9-Variant Head-to-Head Sweep (Ab–Ag / AB-Bind Crystal + ZEMu 1,240):**
   - Protocols: `A-gbn2`, `A-tip3p`, `B-35k` (plus scaled-by-active-region & per-site parity check), `B-short` (5k–10k), `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`.
   - Ensemble-size ablation: $N \in \{1, 5, 15, 35, 50\}$ (directly quantifies the speed–accuracy curve for Mode 3 fast-oracle presets).
-  - Scoring head: Raw `beta2016` vs. per-protocol nested-CV `beta2016` GAM (interface-only vs. interface + stability features).
-- **Tier 2 — Full SKEMPI v2 Scaling:** Run only the **top 2 Pareto winners** from Tier 1 across all ~345 SKEMPI v2 complexes / ~7,085 mutations to finalize shipped `skempi_all` and `ab_bind` GAM JSON artifacts.
+  - Scoring head: Raw `tmol` `beta2016` REU (`ddg_raw`).
+- **Tier 2 — Multi-Protocol Ensemble & Funnel Validation:** Validate the top Pareto winners and multi-physics combinations (`B-short + C-pre` and two-stage `B-short + C-pre + D-gbn2` funnel) to lock in shipped `fast`, `default`, and `accurate` runtime modes.
 
 ### Leaderboard Metrics
 - **Per-complex mean Pearson $r$ & Spearman $\rho$** (primary ranking metric so large single-complex mutational scans do not dominate global statistics).
@@ -270,7 +271,7 @@ Benchmarking is a first-class subpackage (`boundry.benchmarks`), not ad-hoc scri
 ```text
 src/boundry/
 ├── __init__.py              # Public high-level API (score_mutations, check_mutations, optimize_interface, ...)
-├── cli.py                   # Agent-first typer CLI (manual, runtime, score, optimize, oracle-dataset, benchmark)
+├── cli.py                   # Agent-first typer CLI (manual, doctor, score, optimize, benchmark)
 ├── manual.py                # Packaged Markdown manual loader for `boundry manual [topic]`
 ├── core/
 │   ├── errors.py            # Actionable domain exceptions (error_code, hint, exit_code)
@@ -280,22 +281,21 @@ src/boundry/
 │   ├── prep.py              # Structure cleanup, H/disulfide/His normalization, HetatmPolicy, domain crop
 │   └── cache.py             # Content-addressed EnsembleCache (atomic temp-file writes)
 ├── ensembles/
-│   ├── base.py              # EnsembleGenerator protocol & EnsembleConfig dataclasses
+│   ├── base.py              # EnsembleGenerator protocol, RuntimeMode & EnsembleConfig dataclasses
 │   ├── openmm_md.py         # Protocols A & D Phase 1 (GBn2 & TIP3P-FB restrained MD)
 │   ├── tmol_backrub.py      # Protocol B Phase 1 (batched PyTorch Backrub MC + MALA)
 │   └── tmol_fastrelax.py    # Protocol C (perturbed FastRelax, C-pre & C-post)
 ├── scoring/
 │   ├── shell.py             # Block-agnostic 8.0 Å heavy-atom shell resolver & identical-shell grouper
 │   ├── restraints.py        # Pairwise CA-CA PyTorch autograd restraints (<= 9.0 Å)
-│   ├── phase2.py            # Batched tmol PoseStack packer, shell-masked L-BFGS / FastRelax, unbound dG
-│   └── gam.py               # Per-protocol beta2016 1D-spline GAM (nested CV) & JSON inference
+│   └── phase2.py            # Batched tmol PoseStack packer, shell-masked L-BFGS / FastRelax, unbound dG
 ├── data/
-│   ├── manual/              # Plain-Markdown manual pages (overview.md, cli.md, protocols.md, schemas.md)
-│   └── gam/                 # Shipped versioned JSON spline artifacts ({protocol_id}/{split}.json)
+│   └── manual/              # Plain-Markdown manual pages (overview, cli, protocols, workflows, benchmarks, schemas)
 ├── workflows/
-│   ├── score.py             # Mode 1: batch mutation scorer
+│   ├── design.py            # Designable position selection, liability filtering, lead materialization
+│   ├── score.py             # Runtime modes, two-stage funnel, and single-structure scoring
 │   ├── optimize.py          # Mode 2: multi-round beam search, ProposalGenerator hook, liability & stability guards
-│   └── oracle.py            # Mode 3: multi-complex streaming Parquet/Arrow oracle runner
+│   └── oracle.py            # Multi-complex manifest auto-detection & streaming Parquet/Arrow scoring
 └── benchmarks/
     ├── skempi.py            # SKEMPI v2 / AB-Bind / ZEMu dataset loader & cluster splitter
     ├── metrics.py           # Per-complex r/rho, MAE/RMSE, enrichment@K, timing summaries
@@ -314,12 +314,11 @@ src/boundry/
 5. **Complex-level 12.0 Å Phase-1 active regions across A, B, `C-pre`, and D (with scaled Backrub trials + benchmark per-site parity check):** Keeps `EnsembleCache` keys invariant across incremental mutation queries.
 6. **Mode 2 cumulative-WT ranking & targeted parent-backbone lead materialization:** Avoids RAM explosion during saturation scans, prevents multi-round structural drift, and ranks beam leads consistently against Round-0 WT.
 7. **Strict PDB prep defaults (no synthetic loop building; fail/flag interface chain breaks & interface HETATMs/glycans/metals by default):** Prevents silent biophysical artifacts on real SAbDab/SKEMPI PDBs.
-8. **Per-protocol nested-CV `beta2016` GAM calibration with hierarchical `skempi_all` $\rightarrow$ `ab_bind` shrinkage:** Prevents protocol-bias and small-cluster overfitting, with safe `ddg_gam=None` + warning fallback.
-9. **Agent-first `typer` CLI & scheduler-agnostic execution:** `boundry` ships `typer` commands including `boundry manual [topic]` (ANSI-free packaged Markdown for agents/humans), `boundry runtime [--json]`, `--check` CPU preflight, strict stdout/stderr separation, semantic exit codes (`0`/`2`/`3`/`4`), and stateless `--shard-index`/`--num-shards` scaling—remaining amenable to any scheduler or agent orchestrator without baking scheduler-specific dependencies into `boundry`.
+8. **Raw `beta2016` REU scoring + empirically validated runtime modes (`fast`, `default`, `accurate`):** Keeps all scoring scale-consistent in raw REU without GAM overfitting or calibration artifact drift, while offering a two-stage top-25% multi-physics funnel for `--mode accurate`.
+9. **Agent-first `typer` CLI & scheduler-agnostic execution:** `boundry` ships five `typer` commands (`manual`, `doctor`, `score`, `optimize`, `benchmark`) with ANSI-free packaged Markdown manuals, auto-detected single-structure vs. multi-complex manifest scoring, `--check` CPU preflight, strict stdout/stderr separation, semantic exit codes (`0`/`2`/`3`/`4`), and stateless `--shard-index`/`--num-shards` scaling—remaining amenable to any scheduler or agent orchestrator without baking scheduler-specific dependencies into `boundry`.
 10. **Tiered M3 benchmark sweep:** Runs the full 9-variant sweep on Ab–Ag + ZEMu first, then scales the top 2 winners to full SKEMPI v2.
 
 ### Left to the Builder
 - Exact on-disk tensor format inside `EnsembleCache` (`safetensors` vs. `HDF5` vs. `.pt`).
 - Exact VRAM-to-`max_poses_per_batch` heuristic constants and PyTorch CUDA memory cleanup cadence between chunks.
-- Choice of spline solver library (`scipy.interpolate` / regularized ridge-spline design matrix in `numpy`/`scipy` vs. `pygam`) for fitting the portable JSON GAM coefficients.
 - Exact `biotite` vs. `pdbfixer` split for non-MD structure preparation in pure-`tmol` runs (Protocols B & C should not require an OpenMM runtime if the user only installs core `tmol`).

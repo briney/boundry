@@ -216,7 +216,6 @@ class DdGResult:
 
     mutation_set: MutationSet
     ddg_raw: float
-    ddg_gam: float | None
     ddg_stability_raw: float
     ddg_std: float
     ddg_sem: float
@@ -230,7 +229,6 @@ class DdGResult:
         return {
             "mutation_set": self.mutation_set.to_dict(),
             "ddg_raw": self.ddg_raw,
-            "ddg_gam": self.ddg_gam,
             "ddg_stability_raw": self.ddg_stability_raw,
             "ddg_std": self.ddg_std,
             "ddg_sem": self.ddg_sem,

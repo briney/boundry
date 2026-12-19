@@ -1,6 +1,6 @@
 # Boundry Manual
 
-Boundry (`v0.0.1`, Milestone 4) is a GPU-accelerated conformational-ensemble ddG engine for antibody-antigen interfaces built on `tmol` and optional OpenMM.
+Boundry is a GPU-accelerated conformational-ensemble ddG engine and iterative affinity-maturation framework for antibody-antigen interfaces built on `tmol` and optional OpenMM.
 
 ## Capabilities
 
@@ -9,23 +9,28 @@ Boundry (`v0.0.1`, Milestone 4) is a GPU-accelerated conformational-ensemble ddG
   - `strict` (default): Fails with `INTERFACE_HETATM` (exit `3`) if any non-water `HETATM` lies within `5.0 A` of the opposing partner; strips distal `HETATM` blocks with a warning on `stderr`.
   - `warn_and_strip`: Strips all non-water `HETATM` blocks and logs warnings to `stderr`.
   - `preserve`: Retains interface non-polymer `HETATM` blocks and parameterizes them via `tmol` ligand preparation.
-- **Fast CPU preflight (`--check`)**: Validates the structure, protocol preset, partner chains, mutation syntax, wild-type residue identity, and interface chain-break rules; counts unique `8.0 A` heavy-atom neighborhood shells; and recommends VRAM-bounded `PoseStack` batch sizes without invoking `tmol` scoring kernels.
-- **Phase-1 conformational ensemble protocols (`--protocol`, `generate_ensemble`)**: Supports `single_frame`, Protocol A (`openmm_md` / `A-gbn2` / `A-tip3p`), Protocol B (`tmol_backrub` / `B-35k` / `B-short` / `B-mala`), Protocol C (`tmol_fastrelax` / `C-pre` / `C-post`), and Protocol D (`openmm_md_fastrelax` / `D-gbn2` / `D-tip3p`), with atomic on-disk caching via `EnsembleCache` (`--cache-dir`).
-- **Phase-2 ensemble ddG scoring**: Runs an initial C-alpha-restrained `beta2016` settle minimization (or consumes a Phase-1 ensemble), packs WT + mutant rotamers deterministically per shell, runs shell-masked Cartesian L-BFGS minimization with SE(3)-invariant C-alpha pair restraints (and optional `fa_ljrep` ramping / perturbations), and computes both interface binding ddG (`ddg_raw`) and unbound monomer stability delta (`ddg_stability_raw`) with per-term decompositions.
-- **Per-protocol GAM calibration (`--gam`, `--gam-split`)**: Applies calibrated 1D natural cubic spline GAMs over `beta2016` per-term energy deltas to populate `ddg_gam` without altering `ddg_raw`.
-- **Mode 2 iterative beam-search affinity optimization (`boundry optimize`, `optimize_interface`)**: Multi-round paratope affinity maturation with 19x shell-amortized single-site saturation and two-stage top-K combinatorial epistasis scanning, pluggable external `ProposalGenerator` hooks, emergent sequence-liability (`N-X-[S/T]`, unpaired Cys, optional helical Pro) and monomer stability (`--max-stability-ddg`) guardrails, cross-beam sequence deduplication, optional Round-0 WT re-anchoring, and lossless insertion-code-preserving lead PDB materialization.
-- **Mode 3 streaming Parquet/Arrow oracle dataset generation (`boundry oracle-dataset`, `run_oracle_shard`)**: Multi-complex JSON/JSONL/CSV manifest ingestion (`explicit`, `paratope_saturation`, `interface_saturation`), stateless complex-level sharding (`--shard-index`/`--num-shards`), atomic footer-validated per-complex Parquet checkpointing, and constant-memory streaming `ParquetWriter` shard consolidation.
-- **Stateless sharded benchmarking (`boundry benchmark`)**: Supports SKEMPI v2 / AB-Bind / ZEMu staging (`fetch-data`), deterministic complex-sharded evaluation with atomic checkpoints (`run`), and nested-CV GAM fitting with stratified leaderboards and per-split Pareto frontier summaries (`summarize`).
+- **Empirically calibrated runtime modes (`--mode fast | default | accurate`)**:
+  - `fast`: `B-short(5) + C-pre(5)` (`10` frames, pure `tmol`, no OpenMM required) — fast high-throughput screening.
+  - `default` (used whenever neither `--mode` nor `--protocol` is passed): `B-short(15) + C-pre(15)` (`30` frames, pure `tmol`, no OpenMM required) — balanced accuracy and speed.
+  - `accurate`: Two-stage top-25% funnel (`--funnel-fraction 0.25`, or `--no-funnel` to score all candidates on all `45` frames). Stage 1 screens all candidates on 5 equispaced frames subsampled from `B-short(15)` and `C-pre(15)` (`10` frames); Stage 2 promotes the top `max(8, ceil(funnel_fraction * M))` candidates to the full `B-short(15) + C-pre(15) + D-gbn2(15)` multi-physics ensemble (`45` frames), reusing the cached Stage-1 `B-short(15)` and `C-pre(15)` ensembles. Requires `pip install 'boundry[md]'` (`openmm` + `pdbfixer`).
+  - Expert single-protocol override: Pass `--protocol <name>` (and optional `--num-frames N`) instead of `--mode` to run any single Phase-1 protocol (`single_frame`, `A-gbn2`, `A-tip3p`, `B-35k`, `B-short`, `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`).
+- **Units (`tmol` `beta2016` REU)**: All predicted binding energies (`ddg_raw`), monomer stability deltas (`ddg_stability_raw`), uncertainties (`ddg_std`, `ddg_sem`, `ddg_median`), and per-term decompositions are reported directly in raw `tmol` `beta2016` Rosetta Energy Units (REU). Negative values indicate predicted affinity improvement (more stabilizing). Because relative ranking is scale-invariant, Boundry performs zero post-hoc rescaling in code; as an empirical rule of thumb when comparing magnitudes against experimental `kcal/mol` on antibody-antigen benchmarks, `1 REU ~ 0.43 kcal/mol` (i.e., multiply REU by `~0.43` for rough `kcal/mol` scale).
+- **Fast CPU preflight (`--check`)**: Validates structures or manifests, runtime mode or protocol preset, OpenMM dependency requirements, partner chains, mutation syntax, wild-type residue identity, and interface chain-break rules; counts unique `8.0 A` heavy-atom neighborhood shells; and recommends VRAM-bounded `PoseStack` batch sizes without invoking `tmol` scoring kernels.
+- **Unified batch and multi-complex scoring (`boundry score`)**: Auto-detects whether `INPUT` is a single PDB/mmCIF structure (explicit `--mutations` or single-complex `--scan`) or a multi-complex manifest (`.json`, `.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.parquet`, or content-sniffed extensionless file) supporting stateless complex-level sharding (`--shard-index`/`--num-shards`), footer-validated atomic resume, and `.json`/`.csv`/`.parquet` outputs.
+- **Iterative beam-search affinity optimization (`boundry optimize`, `optimize_interface`)**: Multi-round paratope affinity maturation with 19x shell-amortized single-site saturation and two-stage top-K combinatorial epistasis scanning, pluggable external `ProposalGenerator` hooks, emergent sequence-liability (`N-X-[S/T]`, unpaired Cys, optional helical Pro) and monomer stability (`--max-stability-ddg`) guardrails, cross-beam sequence deduplication, optional Round-0 WT re-anchoring, and lossless insertion-code-preserving lead PDB materialization.
+- **Stateless sharded benchmarking (`boundry benchmark`)**: Supports SKEMPI v2 / AB-Bind / ZEMu staging (`fetch-data`), deterministic complex-sharded evaluation with atomic checkpoints (`run`), and stratified raw `beta2016` leaderboards with per-split Pareto frontier summaries (`summarize`).
 
-## Manual Topics
+## Commands & Manual Topics
+
+Top-level CLI commands: `boundry manual`, `boundry doctor`, `boundry score`, `boundry optimize`, and `boundry benchmark`.
 
 Run `boundry manual <topic>` for focused reference pages:
 
-- `overview` (default): Architecture, policies, and exit codes.
+- `overview` (default): Architecture, runtime modes, REU units, policies, and exit codes.
 - `cli`: Exact command syntax, mutation grammar, and flags.
-- `protocols`: Phase-1 ensemble protocols (A/B/C/D), presets, restraints, and `EnsembleCache`.
-- `workflows`: Mode 1 (`score`), Mode 2 (`optimize` + `ProposalGenerator`), and Mode 3 (`oracle-dataset` Parquet/Arrow oracle).
-- `benchmarks`: SKEMPI v2 / AB-Bind / ZEMu staging, stateless sharding, GAM fitting, and leaderboards.
+- `protocols`: Runtime modes, Phase-1 ensemble protocols (A/B/C/D), presets, restraints, and `EnsembleCache`.
+- `workflows`: Single-structure & manifest scoring (`score`), beam-search optimization (`optimize` + `ProposalGenerator`), and Arrow/Parquet dataset generation.
+- `benchmarks`: SKEMPI v2 / AB-Bind / ZEMu staging, stateless sharding, and leaderboards.
 - `schemas`: JSON, CSV, and Parquet/Arrow output schemas and structured error payloads.
 
 ## Stream Hygiene & Exit Codes
@@ -36,4 +41,4 @@ Run `boundry manual <topic>` for focused reference pages:
   - `0`: Success.
   - `2`: CLI usage error or unknown manual topic.
   - `3`: Input validation or benchmark data error (`ValidationError`, `ResidueNotFoundError`, `WildTypeMismatchError`, `InterfaceHetatmError`, `InterfaceChainBreakError`, `BENCHMARK_DATA_MISSING`).
-  - `4`: Runtime or compute device error (`RuntimeEnvironmentError`, missing `tmol` or unavailable CUDA device).
+  - `4`: Runtime or compute device error (`RuntimeEnvironmentError`, missing `tmol`, missing `openmm`/`pdbfixer` for `--mode accurate` or OpenMM protocols, or unavailable CUDA device).

@@ -110,7 +110,6 @@ def test_null_mutation_zero_ddg_and_zero_exterior_drift(mini_interface_pdb: Path
     assert stats.max_abs_exterior_drift == 0.0
 
     res = results[0]
-    assert res.ddg_gam is None
     assert len(res.per_frame_ddg) == 2
     assert abs(res.ddg_raw) < 1e-4
     assert abs(res.ddg_stability_raw) < 1e-4
@@ -139,7 +138,6 @@ def test_dual_interface_and_stability_term_separation(mini_interface_pdb: Path):
     assert stats.max_abs_exterior_drift == 0.0
 
     res = results[0]
-    assert res.ddg_gam is None
     assert len(res.per_frame_ddg) == 1
     assert res.ddg_std == 0.0
     assert res.ddg_sem == 0.0

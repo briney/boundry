@@ -1,4 +1,4 @@
-"""Stateless sharded head-to-head benchmark runner, atomic checkpointing, and GAM aggregator."""
+"""Stateless sharded head-to-head benchmark runner, atomic checkpointing, and leaderboard aggregator."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ import torch
 from boundry.benchmarks.metrics import (
     ComplexTiming,
     ProtocolLeaderboardRow,
-    ScoringHead,
     SplitMetrics,
     ThroughputMetrics,
     compute_pareto_frontier,
@@ -42,18 +41,8 @@ from boundry.core.types import ComplexSpec, DdGResult, HetatmPolicy, MutationSet
 from boundry.ensembles.base import (
     ProtocolConfig,
     TmolBackrubConfig,
+    canonical_protocol_id,
     parse_protocol_config,
-)
-from boundry.scoring.gam import (
-    GamFeatureSet,
-    GamFitConfig,
-    GamModel,
-    GamObservation,
-    load_gam_artifact,
-    nested_cv_gam,
-    normalize_gam_protocol_id,
-    normalize_gam_split,
-    save_gam_artifact,
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -238,7 +227,7 @@ def _resolve_protocol_descriptor(
     per_site_shell: bool,
 ) -> tuple[ProtocolConfig, str, str, bool]:
     proto_cfg = parse_protocol_config(spec, num_frames=num_frames, seed=seed)
-    protocol_id = normalize_gam_protocol_id(proto_cfg)
+    protocol_id = canonical_protocol_id(proto_cfg)
     is_per_site = bool(per_site_shell and isinstance(proto_cfg, TmolBackrubConfig))
     protocol_label = f"{protocol_id}+per_site_shell" if is_per_site else protocol_id
     return proto_cfg, protocol_id, protocol_label, is_per_site
@@ -509,7 +498,6 @@ class BenchmarkSummaryReport:
     leaderboard_csv_path: Path
     predictions_csv_path: Path
     summary_json_path: Path
-    exported_gam_paths: tuple[Path, ...]
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary report dictionary."""
@@ -520,7 +508,6 @@ class BenchmarkSummaryReport:
             "leaderboard_csv_path": str(self.leaderboard_csv_path),
             "predictions_csv_path": str(self.predictions_csv_path),
             "summary_json_path": str(self.summary_json_path),
-            "exported_gam_paths": [str(p) for p in self.exported_gam_paths],
         }
 
 
@@ -1280,10 +1267,10 @@ def _load_checkpoint_payload(path: Path) -> _LoadedCheckpoint:
         )
     raw_pid = payload.get("protocol_id")
     if isinstance(raw_pid, str) and raw_pid.strip():
-        protocol_id = normalize_gam_protocol_id(raw_pid.strip())
+        protocol_id = canonical_protocol_id(raw_pid.strip())
     else:
         base_label = protocol_label.removesuffix("+per_site_shell")
-        protocol_id = normalize_gam_protocol_id(base_label)
+        protocol_id = canonical_protocol_id(base_label)
 
     num_frames = _validate_int_bound(
         payload["num_frames"], name=f"{path.name}.num_frames", min_val=1
@@ -1526,9 +1513,6 @@ def _render_predictions_csv(prediction_rows: Sequence[Mapping[str, Any]]) -> str
         "ddg_std",
         "ddg_sem",
         "ddg_median",
-        "ddg_gam_interface",
-        "ddg_gam_interface_stability",
-        "gam_outer_fold",
     ]
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
     writer.writeheader()
@@ -1537,153 +1521,13 @@ def _render_predictions_csv(prediction_rows: Sequence[Mapping[str, Any]]) -> str
     return buf.getvalue()
 
 
-def _export_candidate_rank(
-    row: ProtocolLeaderboardRow, *, per_site_shell: bool
-) -> tuple[float, float, int, int, str]:
-    r = row.overall.per_complex_mean_pearson_r
-    r_score = float(r) if r is not None and math.isfinite(r) else -math.inf
-    rmse = row.overall.rmse
-    rmse_score = -float(rmse) if rmse is not None and math.isfinite(rmse) else -math.inf
-    return (r_score, rmse_score, row.num_frames, 0 if per_site_shell else 1, row.protocol_label)
-
-
-def _evaluate_gam_heads_for_group(
-    *,
-    entries: Sequence[BenchmarkEntry],
-    records: Sequence[Mapping[str, Any]],
-    base_gam_cfg: GamFitConfig,
-    protocol_id: str,
-    protocol_label: str,
-    num_frames: int,
-    split: str,
-    throughput: ThroughputMetrics,
-    parent_dir_path: Path | None,
-    min_complex_mutations: int,
-) -> tuple[
-    list[ProtocolLeaderboardRow],
-    list[float | None],
-    list[float | None],
-    list[int | None],
-    GamModel | None,
-    ProtocolLeaderboardRow | None,
-]:
-    gam_iface_preds: list[float | None] = [None] * len(entries)
-    gam_stab_preds: list[float | None] = [None] * len(entries)
-    outer_folds: list[int | None] = [None] * len(entries)
-
-    fit_indices = [
-        idx
-        for idx, entry in enumerate(entries)
-        if not entry.is_censored and math.isfinite(entry.ddg_exp)
-    ]
-    fit_clusters = {entries[idx].cluster_id for idx in fit_indices}
-    if len(fit_clusters) < 2:
-        return [], gam_iface_preds, gam_stab_preds, outer_folds, None, None
-
-    obs_list = [
-        GamObservation(
-            entry_id=entries[idx].entry_id,
-            cluster_id=entries[idx].cluster_id,
-            ddg_exp=entries[idx].ddg_exp,
-            interface_deltas=records[idx]["per_term_interface_deltas"],
-            stability_deltas=records[idx]["per_term_stability_deltas"],
-        )
-        for idx in fit_indices
-    ]
-    loaded_parent = (
-        load_gam_artifact(protocol_id, "skempi_all", gam_dir=parent_dir_path)
-        if parent_dir_path is not None
-        else None
-    )
-
-    gam_rows: list[ProtocolLeaderboardRow] = []
-    final_iface_model: GamModel | None = None
-    final_iface_row: ProtocolLeaderboardRow | None = None
-    fit_pos_by_idx = {orig_idx: pos for pos, orig_idx in enumerate(fit_indices)}
-
-    head_specs: tuple[tuple[ScoringHead, GamFeatureSet], ...] = (
-        ("gam_interface", "interface_only"),
-        ("gam_interface_stability", "interface_plus_stability"),
-    )
-    for head_name, feature_set in head_specs:
-        cfg_head = replace(base_gam_cfg, feature_set=feature_set)
-        effective_parent = (
-            loaded_parent
-            if loaded_parent is not None and loaded_parent.feature_set == feature_set
-            else None
-        )
-        cv_res = nested_cv_gam(
-            obs_list,
-            cfg_head,
-            protocol_id=protocol_id,
-            split=split,
-            parent_model=effective_parent,
-        )
-
-        pred_vector: list[float] = [0.0] * len(entries)
-        for idx, rec in enumerate(records):
-            pos = fit_pos_by_idx.get(idx)
-            if pos is not None:
-                val = float(cv_res.oof_predictions[pos])
-                if head_name == "gam_interface":
-                    gam_iface_preds[idx] = val
-                    outer_folds[idx] = int(cv_res.outer_fold_ids[pos])
-                else:
-                    gam_stab_preds[idx] = val
-            else:
-                val = float(
-                    cv_res.final_model.predict_one(
-                        rec["per_term_interface_deltas"],
-                        rec["per_term_stability_deltas"],
-                    )
-                )
-                if head_name == "gam_interface":
-                    gam_iface_preds[idx] = val
-                else:
-                    gam_stab_preds[idx] = val
-            pred_vector[idx] = val
-
-        head_strat = evaluate_stratified_predictions(
-            entries,
-            pred_vector,
-            min_complex_mutations=min_complex_mutations,
-        )
-        head_row = ProtocolLeaderboardRow(
-            protocol_label=protocol_label,
-            num_frames=num_frames,
-            scoring_head=head_name,
-            split=split,
-            overall=head_strat["overall"],
-            stratified=head_strat,
-            throughput=throughput,
-            on_pareto_frontier=False,
-        )
-        gam_rows.append(head_row)
-        if head_name == "gam_interface":
-            final_iface_model = cv_res.final_model
-            final_iface_row = head_row
-
-    return (
-        gam_rows,
-        gam_iface_preds,
-        gam_stab_preds,
-        outer_folds,
-        final_iface_model,
-        final_iface_row,
-    )
-
-
 def summarize_benchmark_runs(
     runs_dir: Path | str,
     output_dir: Path | str,
     *,
-    fit_gam_models: bool = True,
-    export_gam_dir: Path | str | None = None,
-    parent_gam_dir: Path | str | None = None,
-    gam_config: GamFitConfig | None = None,
     min_complex_mutations: int = 3,
 ) -> BenchmarkSummaryReport:
-    """Aggregate sharded checkpoints, run nested-CV GAM calibration, and write leaderboards."""
+    """Aggregate sharded checkpoints and write stratified REU leaderboards."""
     runs_path = _validate_existing_dir(
         _validate_non_empty_path(runs_dir, name="runs_dir"),
         name="runs_dir",
@@ -1693,31 +1537,8 @@ def summarize_benchmark_runs(
         _validate_non_empty_path(output_dir, name="output_dir"),
         name="output_dir",
     )
-    _validate_bool(fit_gam_models, name="fit_gam_models")
     min_muts = _validate_int_bound(
         min_complex_mutations, name="min_complex_mutations", min_val=1
-    )
-
-    if gam_config is not None and not isinstance(gam_config, GamFitConfig):
-        raise TypeError(f"gam_config must be a GamFitConfig or None, got {type(gam_config).__name__}.")
-    base_gam_cfg = GamFitConfig() if gam_config is None else gam_config
-
-    export_dir_path = (
-        _ensure_writable_dir(
-            _validate_non_empty_path(export_gam_dir, name="export_gam_dir"),
-            name="export_gam_dir",
-        )
-        if export_gam_dir is not None
-        else None
-    )
-    parent_dir_path = (
-        _validate_existing_dir(
-            _validate_non_empty_path(parent_gam_dir, name="parent_gam_dir"),
-            name="parent_gam_dir",
-            hint="Pass an existing directory containing exported parent GAM JSON artifacts.",
-        )
-        if parent_gam_dir is not None
-        else None
     )
 
     ckpt_files = _discover_checkpoint_files(runs_path)
@@ -1742,14 +1563,10 @@ def summarize_benchmark_runs(
 
     raw_rows: list[ProtocolLeaderboardRow] = []
     prediction_rows: list[dict[str, Any]] = []
-    export_candidates: dict[
-        tuple[str, str], tuple[tuple[float, float, int, int, str], GamModel]
-    ] = {}
 
     for split, protocol_label, num_frames in sorted(grouped_ckpts):
         ckpts = sorted(grouped_ckpts[(split, protocol_label, num_frames)], key=lambda c: c.complex_key)
         protocol_id = ckpts[0].protocol_id
-        group_per_site = any(c.per_site_shell for c in ckpts)
 
         entries: list[BenchmarkEntry] = []
         records: list[dict[str, Any]] = []
@@ -1795,43 +1612,7 @@ def summarize_benchmark_runs(
             )
         )
 
-        gam_iface_preds: list[float | None] = [None] * len(entries)
-        gam_stab_preds: list[float | None] = [None] * len(entries)
-        outer_folds: list[int | None] = [None] * len(entries)
-
-        if fit_gam_models:
-            (
-                gam_rows,
-                gam_iface_preds,
-                gam_stab_preds,
-                outer_folds,
-                iface_model,
-                iface_row,
-            ) = _evaluate_gam_heads_for_group(
-                entries=entries,
-                records=records,
-                base_gam_cfg=base_gam_cfg,
-                protocol_id=protocol_id,
-                protocol_label=protocol_label,
-                num_frames=num_frames,
-                split=split,
-                throughput=throughput,
-                parent_dir_path=parent_dir_path,
-                min_complex_mutations=min_muts,
-            )
-            raw_rows.extend(gam_rows)
-            if export_dir_path is not None and iface_model is not None and iface_row is not None:
-                norm_pid = normalize_gam_protocol_id(protocol_id)
-                norm_split = normalize_gam_split(split)
-                export_key = (norm_pid, norm_split)
-                rank = _export_candidate_rank(iface_row, per_site_shell=group_per_site)
-                prev = export_candidates.get(export_key)
-                if prev is None or rank > prev[0]:
-                    export_candidates[export_key] = (rank, iface_model)
-
-        for idx, (entry, rec, ckey) in enumerate(
-            zip(entries, records, record_complex_keys, strict=True)
-        ):
+        for entry, rec, ckey in zip(entries, records, record_complex_keys, strict=True):
             prediction_rows.append(
                 {
                     "split": split,
@@ -1853,9 +1634,6 @@ def summarize_benchmark_runs(
                     "ddg_std": float(rec["ddg_std"]),
                     "ddg_sem": float(rec["ddg_sem"]),
                     "ddg_median": float(rec["ddg_median"]),
-                    "ddg_gam_interface": _format_csv_float(gam_iface_preds[idx]),
-                    "ddg_gam_interface_stability": _format_csv_float(gam_stab_preds[idx]),
-                    "gam_outer_fold": "" if outer_folds[idx] is None else int(outer_folds[idx]),
                 }
             )
 
@@ -1883,12 +1661,6 @@ def summarize_benchmark_runs(
     )
     pareto_rows = tuple(pareto_list)
 
-    exported_paths: list[Path] = []
-    if export_dir_path is not None:
-        for (norm_pid, norm_split), (_rank, model) in sorted(export_candidates.items()):
-            dest = export_dir_path / norm_pid / f"{norm_split}.json"
-            exported_paths.append(save_gam_artifact(model, dest))
-
     out_path.mkdir(parents=True, exist_ok=True)
     leaderboard_md_path = _atomic_write_text(
         out_path / "leaderboard.md", _render_leaderboard_markdown(flagged_rows)
@@ -1904,10 +1676,8 @@ def summarize_benchmark_runs(
         "runs_dir": str(runs_path),
         "output_dir": str(out_path),
         "min_complex_mutations": min_muts,
-        "fit_gam_models": fit_gam_models,
         "leaderboard": [_leaderboard_row_to_dict(row) for row in flagged_rows],
         "pareto_frontier": [_leaderboard_row_to_dict(row) for row in pareto_rows],
-        "exported_gam_paths": [str(p) for p in exported_paths],
     }
     summary_json_path = _atomic_write_json(out_path / "summary.json", summary_payload)
 
@@ -1918,7 +1688,6 @@ def summarize_benchmark_runs(
         leaderboard_csv_path=leaderboard_csv_path,
         predictions_csv_path=predictions_csv_path,
         summary_json_path=summary_json_path,
-        exported_gam_paths=tuple(exported_paths),
     )
 
 
