@@ -57,6 +57,8 @@ from boundry.ensembles.tmol_backrub import TmolBackrubGenerator
 from boundry.ensembles.tmol_fastrelax import TmolFastRelaxGenerator
 from boundry.scoring.phase2 import (
     Phase2Config,
+    _build_block_type_metadata,
+    _pose_ca_atom_indices,
     evaluate_pose_stack_energies,
     score_phase2_ensemble,
     settle_pose_stack,
@@ -220,20 +222,21 @@ def resolve_scoring_mode(
             seed=eff_seed,
         )
     )
+    is_no_funnel = abs(fval - 1.0) < 1e-9
     if abs(fval - DEFAULT_FUNNEL_FRACTION) < 1e-9:
         pid = "accurate"
-    elif abs(fval - 1.0) < 1e-9:
+    elif is_no_funnel:
         pid = "accurate_no_funnel"
     else:
-        pid = f"accurate_f{fval:.4g}"
+        pid = f"accurate_f{fval:.4g}".replace(".", "p")
     return ScoringPlan(
         kind="funnel",
         mode="accurate",
         protocol_id=pid,
         protocols=(b15, c15, d15),
-        stage1_frames=(5 if fval < 1.0 else None),
+        stage1_frames=(None if is_no_funnel else 5),
         total_frames=45,
-        funnel_fraction=fval,
+        funnel_fraction=(1.0 if is_no_funnel else fval),
         requires_openmm=True,
     )
 
@@ -669,6 +672,86 @@ class PreparedScoringPlan:
             return self._phase2_configs[0]
         return self.base_phase2
 
+    def _select_medoid_across_members(
+        self,
+        ordered: Sequence[EnsembleResult],
+        union_active: frozenset[int],
+    ) -> EnsembleResult:
+        """Select global SE(3)-invariant C-alpha medoid without stacking incompatible chem_dbs."""
+        per_member_ca_sets: list[set[int]] = []
+        per_member_meta: list[Any] = []
+        for ens in ordered:
+            ps = ens.pose_stack
+            pbt = ps.packed_block_types
+            bt_meta = _build_block_type_metadata(pbt, ps.device)
+            per_member_meta.append(bt_meta)
+            bt_all = ps.block_type_ind64
+            is_poly_bt = torch.tensor(
+                [bool(bt.properties.polymer.is_polymer) for bt in pbt.active_block_types],
+                dtype=torch.bool,
+                device=ps.device,
+            )
+            max_b = int(ps.max_n_blocks)
+            cand_t = torch.arange(max_b, dtype=torch.long, device=ps.device)
+            bt_cand = bt_all[:, cand_t]
+            valid_bt = (bt_cand >= 0).all(dim=0)
+            safe_bt = bt_cand.clamp_min(0)
+            is_poly = is_poly_bt[safe_bt].all(dim=0)
+            has_ca = (bt_meta.ca_local_atom[safe_bt] >= 0).all(dim=0)
+            valid_blocks = set(cand_t[valid_bt & is_poly & has_ca].detach().cpu().tolist())
+            per_member_ca_sets.append(valid_blocks)
+
+        common_all_ca = set.intersection(*per_member_ca_sets) if per_member_ca_sets else set()
+        active_ca = sorted(common_all_ca & union_active)
+        selected_ca = active_ca if len(active_ca) >= 2 else sorted(common_all_ca)
+
+        frame_refs: list[tuple[int, int]] = [
+            (m_idx, f_idx)
+            for m_idx, ens in enumerate(ordered)
+            for f_idx in range(int(ens.pose_stack.n_poses))
+        ]
+        if len(selected_ca) < 2 or len(frame_refs) <= 1:
+            best_m, best_f = frame_refs[0]
+        else:
+            ca_chunks: list[torch.Tensor] = []
+            for ens, bt_meta in zip(ordered, per_member_meta, strict=True):
+                ps = ens.pose_stack
+                ca_blocks_t = torch.tensor(selected_ca, dtype=torch.long, device=ps.device)
+                ca_idx_2d = _pose_ca_atom_indices(ps, ca_blocks_t, bt_meta)
+                rows = torch.arange(int(ps.n_poses), dtype=torch.long, device=ps.device).unsqueeze(1)
+                ca_coords = ps.coords[rows, ca_idx_2d].detach().to(device="cpu", dtype=torch.float64)
+                ca_chunks.append(ca_coords)
+            all_ca = torch.cat(ca_chunks, dim=0)
+            dist_mats = torch.cdist(
+                all_ca,
+                all_ca,
+                compute_mode="donot_use_mm_for_euclid_dist",
+            )
+            flat_mats = dist_mats.reshape(all_ca.shape[0], -1)
+            frob_dists = torch.cdist(
+                flat_mats,
+                flat_mats,
+                compute_mode="donot_use_mm_for_euclid_dist",
+            )
+            mean_dists = frob_dists.mean(dim=1).tolist()
+            best_global = int(min(range(len(frame_refs)), key=lambda idx: mean_dists[idx]))
+            best_m, best_f = frame_refs[best_global]
+
+        best_ens = ordered[best_m]
+        best_energy = (
+            (best_ens.frame_energies[best_f],)
+            if best_f < len(best_ens.frame_energies)
+            else ()
+        )
+        return EnsembleResult(
+            pose_stack=best_ens.pose_stack.split(best_f),
+            frame_energies=best_energy,
+            active_region_indices=union_active,
+            cache_key=None,
+            cache_hit=all(ens.cache_hit for ens in ordered),
+            phase2_override={},
+        )
+
     def combined_ensemble_for_medoid(self) -> EnsembleResult | None:
         """Return a combined EnsembleResult across generated members for medoid_frame export."""
         if not self._ensembles:
@@ -676,11 +759,14 @@ class PreparedScoringPlan:
         ordered = [self._ensembles[idx] for idx in sorted(self._ensembles)]
         if len(ordered) == 1:
             return ordered[0]
-        combined_ps = PoseStackBuilder.from_poses(
-            [ens.pose_stack for ens in ordered],
-            device=self.device,
-        )
         union_active = frozenset().union(*(ens.active_region_indices for ens in ordered))
+        try:
+            combined_ps = PoseStackBuilder.from_poses(
+                [ens.pose_stack for ens in ordered],
+                device=self.device,
+            )
+        except ValueError:
+            return self._select_medoid_across_members(ordered, union_active)
         combined_energies = tuple(e for ens in ordered for e in ens.frame_energies)
         return EnsembleResult(
             pose_stack=combined_ps,
@@ -810,6 +896,7 @@ def check_mutations(
     allow_interface_breaks: bool = False,
     shell_radius: float = 8.0,
     device: str | torch.device | None = None,
+    _prepared: PreparedComplex | None = None,
 ) -> PreflightReport:
     """Validate structure, mode/protocol, mutations, unique neighborhood shells, and batch sizing on CPU."""
     plan = resolve_scoring_mode(
@@ -833,7 +920,11 @@ def check_mutations(
 
     mutation_sets = _normalize_mutation_sets(mutations)
 
-    prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+    prepared = (
+        prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+        if _prepared is None
+        else _prepared
+    )
     for mut_set in mutation_sets:
         validate_mutation_set(
             prepared,
@@ -882,6 +973,7 @@ def score_mutations(
     allow_interface_breaks: bool = False,
     device: str | torch.device | None = None,
     seed: int | None = None,
+    _prepared: PreparedComplex | None = None,
 ) -> list[DdGResult]:
     """Prepare complex, generate or settle Phase-1 ensemble(s), and score via Phase 2 in REU."""
     config = Phase2Config() if phase2_config is None else phase2_config
@@ -920,7 +1012,11 @@ def score_mutations(
 
     mutation_sets = _normalize_mutation_sets(mutations)
 
-    prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+    prepared = (
+        prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+        if _prepared is None
+        else _prepared
+    )
     for mut_set in mutation_sets:
         validate_mutation_set(
             prepared,

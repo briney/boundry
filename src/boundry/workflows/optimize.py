@@ -1247,7 +1247,8 @@ def optimize_interface(
                                 num_scored += len(stage2_results)
 
                 parent_phase2_by_id[lead.lead_id] = lead_scoring_plan.effective_base_phase2
-                if cfg.lead_materialization == "medoid_frame":
+                will_materialize = persistent_out_dir is not None or round_idx < cfg.rounds
+                if cfg.lead_materialization == "medoid_frame" and will_materialize:
                     medoid_ens = lead_scoring_plan.combined_ensemble_for_medoid()
                     if medoid_ens is not None:
                         parent_ensemble_by_id[lead.lead_id] = medoid_ens
@@ -1360,10 +1361,11 @@ def optimize_interface(
                         continue
                     if (
                         cand.parent_lead.round_idx == 0
+                        and cand.scoring_tier == 0
                         and len(cand.cumulative_mutations.mutations)
                         == len(cand.incremental_mutations.mutations)
                     ):
-                        # Already scored directly against Round-0 WT ensemble in Round 1.
+                        # Already scored at full ensemble tier against Round-0 WT in Round 1.
                         reanchored_by_pos[pos] = cand.incremental_objective
                     else:
                         reanchor_positions.append(pos)

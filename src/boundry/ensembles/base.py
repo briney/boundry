@@ -127,8 +127,8 @@ class OpenMMMdConfig:
     temperature_kelvin: float = 300.0
     friction_per_ps: float = 1.0
     timestep_fs: float | None = None
-    equilibration_steps: int = 200_000
-    production_steps: int = 1_000_000
+    equilibration_steps: int | None = None
+    production_steps: int | None = None
     active_region_radius_angstrom: float = 12.0
     restraint_k_kcal_mol_a2: float = 5.0
     restraint_flat_bottom_angstrom: float = 0.5
@@ -159,15 +159,19 @@ class OpenMMMdConfig:
                 "timestep_fs",
                 _validate_float(self.timestep_fs, "timestep_fs", strictly_positive=True),
             )
+        default_eq_steps = 200_000 if self.solvent == "gbn2" else 100_000
+        default_prod_steps = 1_000_000 if self.solvent == "gbn2" else 500_000
+        eq_steps = default_eq_steps if self.equilibration_steps is None else self.equilibration_steps
+        prod_steps = default_prod_steps if self.production_steps is None else self.production_steps
         object.__setattr__(
             self,
             "equilibration_steps",
-            _validate_int(self.equilibration_steps, "equilibration_steps", min_val=0),
+            _validate_int(eq_steps, "equilibration_steps", min_val=0),
         )
         object.__setattr__(
             self,
             "production_steps",
-            _validate_int(self.production_steps, "production_steps", min_val=1),
+            _validate_int(prod_steps, "production_steps", min_val=1),
         )
         object.__setattr__(
             self,

@@ -25,7 +25,13 @@ from boundry.cli import app
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.prep import prepare_complex
 from boundry.core.runtime import RuntimeInfo
-from boundry.core.types import ComplexSpec, DdGResult, MutationSet, parse_mutation_set
+from boundry.core.types import (
+    ComplexSpec,
+    DdGResult,
+    HetatmPolicy,
+    MutationSet,
+    parse_mutation_set,
+)
 from boundry.ensembles.base import (
     EnsembleResult,
     OpenMMMdConfig,
@@ -116,6 +122,10 @@ def test_resolve_scoring_mode_presets_openmm_defaults_and_validation() -> None:
     assert a_tip3p.equilibration_steps == 100_000
     assert a_tip3p.production_steps == 500_000
 
+    tip3p_direct = OpenMMMdConfig(solvent="tip3pfb")
+    assert tip3p_direct.equilibration_steps == 100_000
+    assert tip3p_direct.production_steps == 500_000
+
     d_tip3p = parse_protocol_config("D-tip3p")
     assert isinstance(d_tip3p, OpenMMMdFastRelaxConfig)
     assert d_tip3p.md_config.equilibration_steps == 100_000
@@ -164,12 +174,17 @@ def test_resolve_scoring_mode_presets_openmm_defaults_and_validation() -> None:
     assert acc.protocols[2].md_config.production_steps == 1_000_000
     assert acc.protocols[2].md_config.seed == 3
 
-    # accurate with funnel_fraction=1.0 (--no-funnel)
+    # accurate with funnel_fraction=1.0 (--no-funnel) and custom fraction (safe protocol_id)
     acc_nf = resolve_scoring_mode(mode="accurate", funnel_fraction=1.0)
     assert acc_nf.protocol_id == "accurate_no_funnel"
     assert acc_nf.stage1_frames is None
     assert acc_nf.total_frames == 45
     assert acc_nf.funnel_fraction == pytest.approx(1.0)
+
+    acc_half = resolve_scoring_mode(mode="accurate", funnel_fraction=0.5)
+    assert acc_half.protocol_id == "accurate_f0p5"
+    assert "." not in acc_half.protocol_id
+    assert acc_half.stage1_frames == 5
 
     # single protocol override
     single = resolve_scoring_mode(protocol="C-pre", num_frames=4)
@@ -690,11 +705,16 @@ def test_detect_score_input_kind_all_formats_and_errors(
     assert detect_score_input_kind(pq_path) == "manifest"
     assert len(load_oracle_manifest(pq_path)) == 1
 
-    # 4. Extensionless JSON and extensionless CSV
+    # 4. Extensionless JSON, single-line extensionless JSONL, and extensionless CSV
     extless_json = tmp_path / "manifest_json_no_ext"
     extless_json.write_text(json.dumps([rec]), encoding="utf-8")
     assert detect_score_input_kind(extless_json) == "manifest"
     assert len(load_oracle_manifest(extless_json)) == 1
+
+    extless_jsonl_single = tmp_path / "manifest_jsonl_single_no_ext"
+    extless_jsonl_single.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    assert detect_score_input_kind(extless_jsonl_single) == "manifest"
+    assert len(load_oracle_manifest(extless_jsonl_single)) == 1
 
     extless_csv = tmp_path / "manifest_csv_no_ext"
     extless_csv.write_text(csv_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -914,3 +934,155 @@ def test_unified_score_cli_single_scan_manifest_single_file_and_removed_commands
     )
     assert res_bad_funnel.exit_code == 3
     assert json.loads(res_bad_funnel.stderr)["error_code"] == "VALIDATION_ERROR"
+
+
+def test_review_regressions_hetatm_medoid_scan_preflight_and_single_file_errors(
+    mini_interface_with_hetatm_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. combined_ensemble_for_medoid succeeds across distinct ligand chem_dbs (HetatmPolicy.PRESERVE)
+    het_spec = ComplexSpec(
+        structure_path=mini_interface_with_hetatm_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    het_prep = prepare_complex(het_spec, hetatm_policy=HetatmPolicy.PRESERVE)
+    coords0 = torch.as_tensor(het_prep.atom_array.coord, dtype=torch.float32)
+    coords1 = coords0.clone()
+    coords1[:, 2] += 0.25
+    # Two independent pose_stack builds create distinct prepare_ligands ChemicalDatabase instances
+    ps_lig_0 = build_pose_stack_from_prepared(het_prep, coords0, torch.device("cpu"))
+    ps_lig_1 = build_pose_stack_from_prepared(het_prep, coords1, torch.device("cpu"))
+    runner_het = PreparedScoringPlan(
+        prepared=het_prep,
+        plan=resolve_scoring_mode(mode="fast"),
+        base_phase2=Phase2Config(max_min_iter=5),
+        device=torch.device("cpu"),
+    )
+    runner_het._ensembles[0] = EnsembleResult(
+        pose_stack=ps_lig_0,
+        frame_energies=(0.0,),
+        active_region_indices=frozenset(range(len(het_prep.numbering_map))),
+        cache_key=None,
+        cache_hit=False,
+    )
+    runner_het._ensembles[1] = EnsembleResult(
+        pose_stack=ps_lig_1,
+        frame_energies=(0.0,),
+        active_region_indices=frozenset(range(len(het_prep.numbering_map))),
+        cache_key=None,
+        cache_hit=False,
+    )
+    medoid_ens = runner_het.combined_ensemble_for_medoid()
+    assert medoid_ens is not None
+    assert medoid_ens.pose_stack.n_poses == 1
+
+    runner = CliRunner()
+
+    # 2. Single-structure --scan --mode accurate fails fast with exit 4 (OpenMM missing) BEFORE
+    # strict HETATM prep (exit 3), and --hetatm-policy warn_and_strip emits prep warnings only once.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            score_module,
+            "detect_runtime",
+            lambda _dev=None: _cpu_runtime_info(has_openmm=False),
+        )
+        res_scan_openmm = runner.invoke(
+            app,
+            [
+                "score",
+                str(mini_interface_with_hetatm_pdb),
+                "--paratope",
+                "H",
+                "--antigen",
+                "A",
+                "--scan",
+                "paratope_saturation",
+                "--positions",
+                "H:3",
+                "--mode",
+                "accurate",
+                "--device",
+                "cpu",
+                "--check",
+                "--json",
+            ],
+        )
+        assert res_scan_openmm.exit_code == 4
+        assert res_scan_openmm.stdout == ""
+        err_openmm = json.loads(res_scan_openmm.stderr)
+        assert err_openmm["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
+        assert "boundry[md]" in err_openmm["hint"]
+
+    res_scan_warn = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_with_hetatm_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--scan",
+            "paratope_saturation",
+            "--positions",
+            "H:3",
+            "--allowed-aas",
+            "A,W",
+            "--protocol",
+            "single_frame",
+            "--hetatm-policy",
+            "warn_and_strip",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_scan_warn.exit_code == 0, res_scan_warn.stderr
+    assert res_scan_warn.stderr.count("WARNING:") == 1
+    assert json.loads(res_scan_warn.stdout)["num_mutations"] == 1
+
+    # 3. Single-file manifest output preserves error log alongside output and warns on stderr
+    broken_manifest = tmp_path / "broken_single_file.json"
+    broken_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c_missing",
+                    "structure_path": str(tmp_path / "missing_complex.pdb"),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "explicit",
+                    "mutations": ["H:A3W"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_pq = tmp_path / "broken_out.parquet"
+    res_broken = runner.invoke(
+        app,
+        [
+            "score",
+            str(broken_manifest),
+            "--output",
+            str(out_pq),
+            "--protocol",
+            "single_frame",
+            "--device",
+            "cpu",
+            "--json",
+        ],
+    )
+    assert res_broken.exit_code == 0, res_broken.stderr
+    broken_summary = json.loads(res_broken.stdout)
+    assert broken_summary["failed_complexes"] == 1
+    assert out_pq.is_file()
+    err_log = tmp_path / "broken_out.errors.jsonl"
+    assert err_log.is_file()
+    assert "c_missing" in err_log.read_text(encoding="utf-8")
+    assert "WARNING:" in res_broken.stderr
+    assert str(err_log) in res_broken.stderr
+

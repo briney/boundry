@@ -973,7 +973,10 @@ def _sniff_manifest_format(path: Path) -> Literal["json", "jsonl", "csv", "tsv",
         return "json"
     if stripped.startswith("{"):
         non_empty = [line.strip() for line in head_text.splitlines() if line.strip()]
-        if len(non_empty) >= 2 and non_empty[0].startswith("{") and non_empty[0].endswith("}"):
+        if (
+            (len(non_empty) >= 2 and non_empty[0].startswith("{") and non_empty[0].endswith("}"))
+            or ('"complexes"' not in head_text and ('"complex_id"' in head_text or '"structure_path"' in head_text))
+        ):
             return "jsonl"
         return "json"
 

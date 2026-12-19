@@ -77,6 +77,9 @@ from boundry.workflows.oracle import (
 from boundry.workflows.score import (
     DEFAULT_FUNNEL_FRACTION,
     ScoringPlan,
+    _detect_runtime_or_raise,
+    _require_openmm_runtime,
+    _require_tmol_runtime,
     check_mutations,
     resolve_scoring_mode,
     score_mutations,
@@ -839,12 +842,12 @@ def score(
         ),
     ] = None,
     design_radius: Annotated[
-        float,
+        float | None,
         typer.Option(
             "--design-radius",
-            help="Heavy-atom interface cutoff in Angstroms for single-structure --scan.",
+            help="Heavy-atom interface cutoff in Angstroms for single-structure --scan (default: 6.0).",
         ),
-    ] = 6.0,
+    ] = None,
     mode: Annotated[
         str | None,
         typer.Option(
@@ -1084,6 +1087,11 @@ def score(
                     "--on-complex-error only applies to manifest inputs, not single structures.",
                     hint="Remove --on-complex-error or pass a manifest file as INPUT.",
                 )
+            if not resume:
+                raise ValidationError(
+                    "--no-resume only applies to manifest inputs, not single structures.",
+                    hint="Remove --no-resume or pass a manifest file as INPUT.",
+                )
 
             if output is not None:
                 try:
@@ -1141,6 +1149,17 @@ def score(
                     "--positions requires --scan on single-structure inputs.",
                     hint="Pass --scan paratope_saturation or --scan interface_saturation with --positions.",
                 )
+            if not has_scan and (
+                allowed_aas is not None
+                or design_radius is not None
+                or exclude_unpaired_cys
+                or exclude_n_glycan_motif
+                or exclude_pro_in_helix
+            ):
+                raise ValidationError(
+                    "Flags --allowed-aas, --design-radius, and --exclude-* liability filters require --scan on single-structure inputs.",
+                    hint="Pass --scan paratope_saturation or --scan interface_saturation, or remove scan-only flags.",
+                )
 
             paratope_chains = _parse_chain_list(paratope, "--paratope")
             antigen_chains = _parse_chain_list(antigen, "--antigen")
@@ -1150,6 +1169,7 @@ def score(
                 antigen_chains=antigen_chains,
             )
 
+            prepped_for_scan = None
             if has_mutations:
                 assert mutations is not None
                 mutation_sets = _parse_mutations_inputs(mutations)
@@ -1172,20 +1192,32 @@ def score(
                     if positions is not None
                     else None
                 )
-                prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+                # Validate compute device & OpenMM availability BEFORE structure prep so
+                # missing CUDA / boundry[md] fails fast with exit 4 consistently.
+                scan_runtime = _detect_runtime_or_raise(device)
+                if not check:
+                    _require_tmol_runtime(scan_runtime, caller="score")
+                if plan.requires_openmm:
+                    _require_openmm_runtime(
+                        scan_runtime,
+                        caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
+                    )
+
+                eff_design_radius = 6.0 if design_radius is None else design_radius
+                prepped_for_scan = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
                 partner: Literal["paratope", "interface"] = (
                     "paratope" if cleaned_scan == "paratope_saturation" else "interface"
                 )
                 resolved_positions = resolve_designable_positions(
-                    prepared,
+                    prepped_for_scan,
                     explicit_positions=parsed_positions,
                     partner=partner,
-                    design_radius_angstrom=design_radius,
+                    design_radius_angstrom=eff_design_radius,
                     shell_radius_angstrom=Phase2Config().shell_radius,
                     allow_interface_breaks=allow_interface_breaks,
                 )
                 mutation_sets, _n_filtered = enumerate_single_site_mutations(
-                    prepared,
+                    prepped_for_scan,
                     resolved_positions,
                     allowed_amino_acids=parsed_allowed_aas,
                     liability_config=liability_filter,
@@ -1201,6 +1233,7 @@ def score(
                     hetatm_policy=hetatm_policy,
                     allow_interface_breaks=allow_interface_breaks,
                     device=device,
+                    _prepared=prepped_for_scan,
                 )
                 report_dict = report.to_dict()
                 if output is not None:
@@ -1237,6 +1270,7 @@ def score(
                 allow_interface_breaks=allow_interface_breaks,
                 device=device,
                 seed=seed,
+                _prepared=prepped_for_scan,
             )
             records = [res.to_dict() for res in results]
             if output is not None:
@@ -1264,11 +1298,11 @@ def score(
         # Manifest scoring branch
         if any(
             opt is not None
-            for opt in (paratope, antigen, mutations, scan, positions)
+            for opt in (paratope, antigen, mutations, scan, positions, design_radius)
         ):
             raise ValidationError(
-                "Flags --paratope, --antigen, --mutations, --scan, and --positions only apply to single-structure inputs.",
-                hint="Define chains, mutations, scan_policy, and designable_positions inside the manifest file.",
+                "Flags --paratope, --antigen, --mutations, --scan, --positions, and --design-radius only apply to single-structure inputs.",
+                hint="Define chains, mutations, scan_policy, designable_positions, and design_radius_angstrom inside the manifest file.",
             )
 
         is_single_file_output = False
@@ -1405,6 +1439,17 @@ def score(
                         output_dir=output.parent,
                         shard_parquet_path=None,
                         part_paths=(),
+                    )
+                tmp_errors = tmp_dir / f"errors_shard_{shard_index}.jsonl"
+                if tmp_errors.is_file() and tmp_errors.stat().st_size > 0:
+                    err_out = output.parent / f"{output.stem}.errors.jsonl"
+                    os.replace(tmp_errors, err_out)
+                    first_line = err_out.read_text(encoding="utf-8").splitlines()[0]
+                    logging.getLogger("boundry.cli").warning(
+                        "%d complex(es) failed during manifest scoring; error details saved to '%s' (first: %s).",
+                        summary.failed_complexes,
+                        err_out,
+                        first_line,
                     )
         else:
             oracle_cfg = OracleConfig(
