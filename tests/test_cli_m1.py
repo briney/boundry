@@ -57,8 +57,8 @@ def test_manual_emits_plain_markdown_without_ansi():
     assert "schemas" in bad.stderr
 
 
-def test_runtime_json_stdout_contract():
-    res = _run_cli("runtime", "--device", "cpu", "--json")
+def test_doctor_json_stdout_contract():
+    res = _run_cli("doctor", "--device", "cpu", "--json")
     assert res.returncode == 0
     assert not ANSI_RE.search(res.stdout)
     payload = json.loads(res.stdout)
@@ -67,14 +67,14 @@ def test_runtime_json_stdout_contract():
     assert isinstance(payload["has_tmol"], bool)
     assert isinstance(payload["has_openmm"], bool)
 
-    res_human = _run_cli("runtime", "--device", "cpu")
+    res_human = _run_cli("doctor", "--device", "cpu")
     assert res_human.returncode == 0
     assert "cpu" in res_human.stdout
     assert not ANSI_RE.search(res_human.stdout)
 
 
-def test_runtime_unsupported_device_and_missing_cuda(monkeypatch: pytest.MonkeyPatch):
-    res_bad = _run_cli("runtime", "--device", "mps", "--json")
+def test_doctor_unsupported_device_and_missing_cuda(monkeypatch: pytest.MonkeyPatch):
+    res_bad = _run_cli("doctor", "--device", "mps", "--json")
     assert res_bad.returncode == 3
     assert res_bad.stdout == ""
     err_payload = json.loads(res_bad.stderr)
@@ -83,7 +83,7 @@ def test_runtime_unsupported_device_and_missing_cuda(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     runner = CliRunner()
-    res_cuda = runner.invoke(app, ["runtime", "--device", "cuda", "--json"])
+    res_cuda = runner.invoke(app, ["doctor", "--device", "cuda", "--json"])
     assert res_cuda.exit_code == 4
     cuda_payload = json.loads(res_cuda.stderr)
     assert cuda_payload["error_code"] == "RUNTIME_ENVIRONMENT_ERROR"
@@ -194,6 +194,8 @@ def test_score_json_stdout_stays_clean_when_warnings_go_to_stderr(
         "A",
         "--mutations",
         "H:A3A,H:A3W",
+        "--protocol",
+        "single_frame",
         "--hetatm-policy",
         "warn_and_strip",
         "--device",
@@ -222,6 +224,8 @@ def test_score_output_writes_json_and_csv_atomically(
         "A",
         "--mutations",
         "H:A3A",
+        "--protocol",
+        "single_frame",
         "--max-poses-per-batch",
         "4",
         "--device",
@@ -245,6 +249,8 @@ def test_score_output_writes_json_and_csv_atomically(
         "A",
         "--mutations",
         "H:A3A",
+        "--protocol",
+        "single_frame",
         "--device",
         "cpu",
         "--output",

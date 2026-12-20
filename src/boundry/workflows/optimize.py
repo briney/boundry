@@ -6,7 +6,6 @@ import csv
 import io
 import itertools
 import json
-import logging
 import math
 import os
 import tempfile
@@ -35,8 +34,12 @@ from boundry.core.types import (
     MutationSet,
     ResidueId,
 )
-from boundry.ensembles.base import EnsembleResult, ProtocolConfig, parse_protocol_config
-from boundry.scoring.gam import GamModel, normalize_gam_split
+from boundry.ensembles.base import (
+    EnsembleResult,
+    ProtocolConfig,
+    RuntimeMode,
+    parse_protocol_config,
+)
 from boundry.scoring.phase2 import (
     Phase2Config,
     score_phase2_ensemble,
@@ -56,16 +59,19 @@ from boundry.workflows.design import (
     resolve_designable_positions,
 )
 from boundry.workflows.score import (
+    DEFAULT_FUNNEL_FRACTION,
+    DEFAULT_MIN_PROMOTED,
+    PreparedScoringPlan,
+    ScoringPlan,
     _detect_runtime_or_raise,
     _extract_heavy_coords_and_blocks,
     _generate_from_prepared,
-    _merge_phase2_config,
     _normalize_mutation_sets,
+    _require_openmm_runtime,
     _require_tmol_runtime,
-    _resolve_gam_model,
+    resolve_scoring_mode,
 )
 
-_GAM_LOGGER = logging.getLogger("boundry.scoring.gam")
 _VALID_LEAD_MODES: frozenset[str] = frozenset(("parent_backbone_relax", "medoid_frame"))
 
 _CANDIDATE_RECORD_FIELDS: tuple[str, ...] = (
@@ -74,7 +80,6 @@ _CANDIDATE_RECORD_FIELDS: tuple[str, ...] = (
     "incremental_mutations",
     "cumulative_mutations",
     "ddg_raw",
-    "ddg_gam",
     "ddg_stability_raw",
     "ddg_std",
     "ddg_sem",
@@ -186,7 +191,6 @@ class BeamLead:
     incremental_ddg: float
     ranking_score: float
     ddg_raw: float
-    ddg_gam: float | None
     ddg_stability_raw: float
     ddg_std: float
     ddg_sem: float
@@ -210,7 +214,6 @@ class BeamLead:
             "incremental_ddg": float(self.incremental_ddg),
             "ranking_score": float(self.ranking_score),
             "ddg_raw": float(self.ddg_raw),
-            "ddg_gam": None if self.ddg_gam is None else float(self.ddg_gam),
             "ddg_stability_raw": float(self.ddg_stability_raw),
             "ddg_std": float(self.ddg_std),
             "ddg_sem": float(self.ddg_sem),
@@ -232,7 +235,6 @@ class CandidateRecord:
     incremental_mutations: str
     cumulative_mutations: str
     ddg_raw: float
-    ddg_gam: float | None
     ddg_stability_raw: float
     ddg_std: float
     ddg_sem: float
@@ -251,7 +253,6 @@ class CandidateRecord:
             "incremental_mutations": self.incremental_mutations,
             "cumulative_mutations": self.cumulative_mutations,
             "ddg_raw": float(self.ddg_raw),
-            "ddg_gam": None if self.ddg_gam is None else float(self.ddg_gam),
             "ddg_stability_raw": float(self.ddg_stability_raw),
             "ddg_std": float(self.ddg_std),
             "ddg_sem": float(self.ddg_sem),
@@ -338,12 +339,12 @@ class OptimizeConfig:
     reanchor_every_n_rounds: int | None = None
     lead_materialization: LeadMaterializationMode = "parent_backbone_relax"
     liability_filter: LiabilityFilterConfig = field(default_factory=LiabilityFilterConfig)
-    protocol: ProtocolConfig | str = "single_frame"
+    mode: RuntimeMode | None = None
+    protocol: ProtocolConfig | str | None = None
+    funnel_fraction: float = DEFAULT_FUNNEL_FRACTION
     phase2_config: Phase2Config | None = None
     cache_dir: Path | str | None = None
     output_dir: Path | str | None = None
-    gam: GamModel | Path | str | None = "auto"
-    gam_split: str = "ab_bind"
     hetatm_policy: HetatmPolicy = HetatmPolicy.STRICT
     allow_interface_breaks: bool = False
     device: str | torch.device | None = None
@@ -442,23 +443,12 @@ class OptimizeConfig:
             raise TypeError(
                 f"liability_filter must be a LiabilityFilterConfig, got {type(self.liability_filter).__name__}."
             )
-        parse_protocol_config(self.protocol)
         if self.phase2_config is not None and not isinstance(self.phase2_config, Phase2Config):
             raise TypeError(
                 f"phase2_config must be a Phase2Config or None, got {type(self.phase2_config).__name__}."
             )
         _validate_optional_path(self.cache_dir, name="cache_dir")
         _validate_optional_path(self.output_dir, name="output_dir")
-        if self.gam is not None and not isinstance(self.gam, (GamModel, Path, str)):
-            raise TypeError(
-                f"gam must be a GamModel, Path, str, or None, got {type(self.gam).__name__}."
-            )
-        if isinstance(self.gam, str) and not self.gam.strip():
-            raise ValidationError(
-                "gam specification cannot be empty.",
-                hint="Pass 'auto', 'none', or a path to a calibrated GAM JSON artifact.",
-            )
-        object.__setattr__(self, "gam_split", normalize_gam_split(self.gam_split))
         try:
             policy = HetatmPolicy(self.hetatm_policy)
         except ValueError as exc:
@@ -482,6 +472,14 @@ class OptimizeConfig:
                 hint="Specify an integer RNG seed.",
             )
         object.__setattr__(self, "seed", int(self.seed))
+        plan = resolve_scoring_mode(
+            mode=self.mode,
+            protocol=self.protocol,
+            funnel_fraction=self.funnel_fraction,
+        )
+        if self.mode is not None:
+            object.__setattr__(self, "mode", plan.mode)
+        object.__setattr__(self, "funnel_fraction", float(self.funnel_fraction))
 
 
 @dataclass(frozen=True)
@@ -522,7 +520,7 @@ class OptimizeResult:
     best_lead: BeamLead
     final_beam: tuple[BeamLead, ...]
     history: RoundHistory
-    scoring_metric: Literal["ddg_gam", "ddg_raw"]
+    scoring_metric: Literal["ddg_raw"]
     halted_early: bool
     halt_reason: str | None
     round_history_parquet_path: Path | None
@@ -660,10 +658,7 @@ def _write_round_history_csv(records: Sequence[CandidateRecord], path: Path) -> 
     writer = csv.DictWriter(buf, fieldnames=list(_CANDIDATE_RECORD_FIELDS), lineterminator="\n")
     writer.writeheader()
     for rec in records:
-        row = rec.to_dict()
-        if row["ddg_gam"] is None:
-            row["ddg_gam"] = ""
-        writer.writerow(row)
+        writer.writerow(rec.to_dict())
     return _atomic_write_text(path, buf.getvalue())
 
 
@@ -684,7 +679,6 @@ def _write_round_history_parquet(records: Sequence[CandidateRecord], path: Path)
             pa.field("incremental_mutations", pa.string()),
             pa.field("cumulative_mutations", pa.string()),
             pa.field("ddg_raw", pa.float64()),
-            pa.field("ddg_gam", pa.float64()),
             pa.field("ddg_stability_raw", pa.float64()),
             pa.field("ddg_std", pa.float64()),
             pa.field("ddg_sem", pa.float64()),
@@ -726,17 +720,30 @@ def _write_summary_json(result: OptimizeResult, path: Path) -> Path:
     return _atomic_write_text(path, content)
 
 
-def _resolve_protocol_and_phase2_bases(
+def _resolve_plan_and_phase2_bases(
     cfg: OptimizeConfig,
-) -> tuple[ProtocolConfig, Phase2Config]:
-    proto_cfg = parse_protocol_config(cfg.protocol)
-    if cfg.seed != 0 and proto_cfg.seed == 0:
-        proto_cfg = parse_protocol_config(proto_cfg, seed=cfg.seed)
+) -> tuple[ScoringPlan, Phase2Config]:
+    if cfg.protocol is not None:
+        proto_cfg = parse_protocol_config(cfg.protocol)
+        if cfg.seed != 0 and proto_cfg.seed == 0:
+            proto_cfg = parse_protocol_config(proto_cfg, seed=cfg.seed)
+        plan = resolve_scoring_mode(
+            mode=None,
+            protocol=proto_cfg,
+            funnel_fraction=cfg.funnel_fraction,
+        )
+    else:
+        plan = resolve_scoring_mode(
+            mode=cfg.mode,
+            protocol=None,
+            funnel_fraction=cfg.funnel_fraction,
+            seed=cfg.seed,
+        )
 
     base_phase2 = Phase2Config() if cfg.phase2_config is None else cfg.phase2_config
     if cfg.seed != 0 and base_phase2.seed == Phase2Config().seed:
         base_phase2 = replace(base_phase2, seed=cfg.seed)
-    return proto_cfg, base_phase2
+    return plan, base_phase2
 
 
 def _validate_lead_pdb_chain_ids(prepared: PreparedComplex, cfg: OptimizeConfig) -> None:
@@ -775,13 +782,13 @@ def check_optimize(
             f"config must be an OptimizeConfig or None, got {type(cfg).__name__}."
         )
 
-    proto_cfg, base_phase2 = _resolve_protocol_and_phase2_bases(cfg)
-    _, missing_auto_gam = _resolve_gam_model(
-        cfg.gam,
-        proto_cfg=proto_cfg,
-        gam_split=cfg.gam_split,
-    )
+    plan, base_phase2 = _resolve_plan_and_phase2_bases(cfg)
     runtime = _detect_runtime_or_raise(cfg.device)
+    if plan.requires_openmm:
+        _require_openmm_runtime(
+            runtime,
+            caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
+        )
     prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
     _validate_lead_pdb_chain_ids(prepared, cfg)
 
@@ -821,14 +828,6 @@ def check_optimize(
     else:
         unique_shells = 0
 
-    warnings_list = list(prepared.warnings)
-    if missing_auto_gam is not None:
-        proto_id, split_id = missing_auto_gam
-        warnings_list.append(
-            f"No calibrated GAM artifact found for protocol '{proto_id}' and split "
-            f"'{split_id}'; optimization will fall back to ddg_raw."
-        )
-
     recommended_batch = recommend_max_poses_per_batch(
         n_atoms=prepared.atom_array.array_length(),
         vram_bytes=runtime.vram_bytes,
@@ -843,7 +842,7 @@ def check_optimize(
         beam_width=cfg.beam_width,
         mutations_per_round=cfg.mutations_per_round,
         recommended_max_poses_per_batch=recommended_batch,
-        warnings=tuple(warnings_list),
+        warnings=prepared.warnings,
     )
 
 
@@ -858,7 +857,6 @@ class _ScoredCandidate:
     incremental_str: str
     cumulative_str: str
     ddg_raw: float
-    ddg_gam: float | None
     ddg_stability_raw: float
     ddg_std: float
     ddg_sem: float
@@ -868,12 +866,14 @@ class _ScoredCandidate:
     ranking_score: float
     passed_stability: bool
     passed_improvement: bool
+    scoring_tier: int = 0
 
 
 def _candidate_rank_key(
     cand: _ScoredCandidate,
-) -> tuple[float, float, float, str, str, str]:
+) -> tuple[int, float, float, float, str, str, str]:
     return (
+        cand.scoring_tier,
         cand.ranking_score,
         cand.cumulative_ddg,
         cand.ddg_raw,
@@ -883,58 +883,35 @@ def _candidate_rank_key(
     )
 
 
-def _score_batch_with_gam(
-    *,
-    prepared: PreparedComplex,
-    ensemble_pose_stack: Any,
-    mutation_sets: Sequence[MutationSet],
-    phase2_config: Phase2Config,
-    device: torch.device,
-    allow_interface_breaks: bool,
-    gam_model: GamModel | None,
-) -> list[DdGResult]:
-    results, _ = score_phase2_ensemble(
-        prepared=prepared,
-        ensemble_pose_stack=ensemble_pose_stack,
-        mutation_sets=mutation_sets,
-        config=phase2_config,
-        device=device,
-        allow_interface_breaks=allow_interface_breaks,
-    )
-    if len(results) != len(mutation_sets):
-        raise RuntimeError(
-            f"score_phase2_ensemble returned {len(results)} results for {len(mutation_sets)} mutations."
-        )
-    if gam_model is not None:
-        results = gam_model.apply_to_results(results)
-    return results
-
-
 def _build_stage2_combinations(
     *,
     lead_prepared: PreparedComplex,
     single_results: Sequence[DdGResult],
     cfg: OptimizeConfig,
     helical_blocks: frozenset[int] | None,
+    promoted_indices: frozenset[int] | None = None,
 ) -> tuple[list[MutationSet], int, int]:
     """Generate position-disjoint 2..m-tuples from top-K stability-passing singles."""
     stable_singles = [
-        res for res in single_results if res.ddg_stability_raw <= cfg.max_stability_ddg
+        (idx, res)
+        for idx, res in enumerate(single_results)
+        if res.ddg_stability_raw <= cfg.max_stability_ddg
     ]
     if len(stable_singles) < 2:
         return [], 0, 0
 
-    def _single_key(res: DdGResult) -> tuple[float, float, float, str]:
-        inc_obj = res.ddg_gam if res.ddg_gam is not None else res.ddg_raw
+    def _single_key(item: tuple[int, DdGResult]) -> tuple[int, float, float, str]:
+        idx, res = item
+        tier = 0 if (promoted_indices is None or idx in promoted_indices) else 1
         return (
-            inc_obj + cfg.ucb_lambda * res.ddg_sem,
-            inc_obj,
+            tier,
+            res.ddg_raw + cfg.ucb_lambda * res.ddg_sem,
             res.ddg_raw,
             _format_mutation_set(res.mutation_set),
         )
 
     sorted_stable = sorted(stable_singles, key=_single_key)
-    distinct_positions = {res.mutation_set.mutations[0].residue_id for res in sorted_stable}
+    distinct_positions = {res.mutation_set.mutations[0].residue_id for _, res in sorted_stable}
     if len(distinct_positions) < 2:
         return [], 0, 0
 
@@ -948,22 +925,23 @@ def _build_stage2_combinations(
     )
     seed_indices: list[int] = []
     seeded_positions: set[ResidueId] = set()
-    for idx, res in enumerate(sorted_stable):
+    for pos_idx, (_, res) in enumerate(sorted_stable):
         rid = res.mutation_set.mutations[0].residue_id
         if rid not in seeded_positions:
             seeded_positions.add(rid)
-            seed_indices.append(idx)
+            seed_indices.append(pos_idx)
             if len(seed_indices) >= target_seed_positions:
                 break
 
     seed_index_set = set(seed_indices)
-    top_singles: list[DdGResult] = [sorted_stable[idx] for idx in seed_indices]
-    for idx, res in enumerate(sorted_stable):
-        if len(top_singles) >= cfg.top_k_singles:
+    top_singles_items: list[tuple[int, DdGResult]] = [sorted_stable[pos_idx] for pos_idx in seed_indices]
+    for pos_idx, item in enumerate(sorted_stable):
+        if len(top_singles_items) >= cfg.top_k_singles:
             break
-        if idx not in seed_index_set:
-            top_singles.append(res)
-    top_singles.sort(key=_single_key)
+        if pos_idx not in seed_index_set:
+            top_singles_items.append(item)
+    top_singles_items.sort(key=_single_key)
+    top_singles = [res for _, res in top_singles_items]
 
     unique_positions = {res.mutation_set.mutations[0].residue_id for res in top_singles}
     max_arity = min(cfg.mutations_per_round, len(unique_positions))
@@ -1057,30 +1035,19 @@ def optimize_interface(
             f"got {type(proposal_generator).__name__}."
         )
 
-    proto_cfg, base_phase2 = _resolve_protocol_and_phase2_bases(cfg)
-    gam_model, missing_auto_gam = _resolve_gam_model(
-        cfg.gam,
-        proto_cfg=proto_cfg,
-        gam_split=cfg.gam_split,
-    )
-    scoring_metric: Literal["ddg_gam", "ddg_raw"] = (
-        "ddg_gam" if gam_model is not None else "ddg_raw"
-    )
+    plan, base_phase2 = _resolve_plan_and_phase2_bases(cfg)
+    scoring_metric: Literal["ddg_raw"] = "ddg_raw"
 
     runtime = _detect_runtime_or_raise(cfg.device)
     _require_tmol_runtime(runtime, caller="optimize_interface")
+    if plan.requires_openmm:
+        _require_openmm_runtime(
+            runtime,
+            caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
+        )
 
     round0_prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
     _validate_lead_pdb_chain_ids(round0_prepared, cfg)
-
-    if missing_auto_gam is not None:
-        proto_id, split_id = missing_auto_gam
-        _GAM_LOGGER.warning(
-            "No calibrated GAM artifact found for protocol '%s' and split '%s'; "
-            "falling back to ddg_raw. Pass --gam none (gam='none') to suppress this warning.",
-            proto_id,
-            split_id,
-        )
 
     cache = EnsembleCache(Path(cfg.cache_dir)) if cfg.cache_dir is not None else None
     persistent_out_dir = Path(cfg.output_dir) if cfg.output_dir is not None else None
@@ -1096,7 +1063,6 @@ def optimize_interface(
         incremental_ddg=0.0,
         ranking_score=0.0,
         ddg_raw=0.0,
-        ddg_gam=0.0 if gam_model is not None else None,
         ddg_stability_raw=0.0,
         ddg_std=0.0,
         ddg_sem=0.0,
@@ -1105,8 +1071,7 @@ def optimize_interface(
     )
 
     active_beam: list[BeamLead] = [round0_lead]
-    round0_wt_ensemble: EnsembleResult | None = None
-    round0_effective_phase2: Phase2Config = base_phase2
+    round0_scoring_plan: PreparedScoringPlan | None = None
 
     round_summaries: list[RoundSummary] = []
     all_records: list[CandidateRecord] = []
@@ -1154,9 +1119,17 @@ def optimize_interface(
                     else None
                 )
 
-                lead_results: list[DdGResult] = []
-                lead_ensemble: EnsembleResult | None = None
-                effective_phase2 = base_phase2
+                lead_results_with_tier: list[tuple[DdGResult, int]] = []
+                lead_scoring_plan = PreparedScoringPlan(
+                    prepared=lead_prepared,
+                    plan=plan,
+                    base_phase2=base_phase2,
+                    device=runtime.device,
+                    cache=cache,
+                    allow_interface_breaks=cfg.allow_interface_breaks,
+                    generate_fn=_generate_from_prepared,
+                    score_fn=score_phase2_ensemble,
+                )
 
                 if proposal_generator is not None:
                     raw_proposals = proposal_generator.propose(lead, current_history)
@@ -1193,30 +1166,20 @@ def optimize_interface(
                         filtered_proposals.append(mut_set)
 
                     if filtered_proposals:
-                        lead_ensemble = _generate_from_prepared(
-                            lead_prepared,
-                            proto_cfg,
-                            runtime.device,
-                            active_region=None,
-                            cache=cache,
-                        )
-                        effective_phase2 = _merge_phase2_config(
-                            base_phase2, lead_ensemble.phase2_override, proto_cfg
+                        min_prom = max(DEFAULT_MIN_PROMOTED, cfg.beam_width * 2)
+                        batch_results, promoted = lead_scoring_plan.score_batch(
+                            filtered_proposals,
+                            min_promoted=min_prom,
+                            stability_ceiling=cfg.max_stability_ddg,
+                            ucb_lambda=cfg.ucb_lambda,
                         )
                         if lead.round_idx == 0 and cfg.reanchor_every_n_rounds is not None:
-                            round0_wt_ensemble = lead_ensemble
-                            round0_effective_phase2 = effective_phase2
-
-                        lead_results = _score_batch_with_gam(
-                            prepared=lead_prepared,
-                            ensemble_pose_stack=lead_ensemble.pose_stack,
-                            mutation_sets=filtered_proposals,
-                            phase2_config=effective_phase2,
-                            device=runtime.device,
-                            allow_interface_breaks=cfg.allow_interface_breaks,
-                            gam_model=gam_model,
+                            round0_scoring_plan = lead_scoring_plan
+                        lead_results_with_tier.extend(
+                            (res, 0 if idx in promoted else 1)
+                            for idx, res in enumerate(batch_results)
                         )
-                        num_scored += len(lead_results)
+                        num_scored += len(batch_results)
                 else:
                     positions = resolve_designable_positions(
                         lead_prepared,
@@ -1237,30 +1200,23 @@ def optimize_interface(
 
                     if single_mut_sets:
                         validate_phase2_mutation_targets(lead_prepared, single_mut_sets)
-                        lead_ensemble = _generate_from_prepared(
-                            lead_prepared,
-                            proto_cfg,
-                            runtime.device,
-                            active_region=None,
-                            cache=cache,
+                        min_prom_singles = max(
+                            DEFAULT_MIN_PROMOTED,
+                            cfg.beam_width * 2,
+                            cfg.top_k_singles * 2 if cfg.mutations_per_round > 1 else 0,
                         )
-                        effective_phase2 = _merge_phase2_config(
-                            base_phase2, lead_ensemble.phase2_override, proto_cfg
+                        single_results, promoted_singles = lead_scoring_plan.score_batch(
+                            single_mut_sets,
+                            min_promoted=min_prom_singles,
+                            stability_ceiling=cfg.max_stability_ddg,
+                            ucb_lambda=cfg.ucb_lambda,
                         )
                         if lead.round_idx == 0 and cfg.reanchor_every_n_rounds is not None:
-                            round0_wt_ensemble = lead_ensemble
-                            round0_effective_phase2 = effective_phase2
-
-                        single_results = _score_batch_with_gam(
-                            prepared=lead_prepared,
-                            ensemble_pose_stack=lead_ensemble.pose_stack,
-                            mutation_sets=single_mut_sets,
-                            phase2_config=effective_phase2,
-                            device=runtime.device,
-                            allow_interface_breaks=cfg.allow_interface_breaks,
-                            gam_model=gam_model,
+                            round0_scoring_plan = lead_scoring_plan
+                        lead_results_with_tier.extend(
+                            (res, 0 if idx in promoted_singles else 1)
+                            for idx, res in enumerate(single_results)
                         )
-                        lead_results.extend(single_results)
                         num_scored += len(single_results)
 
                         if cfg.mutations_per_round > 1 and single_results:
@@ -1270,39 +1226,41 @@ def optimize_interface(
                                     single_results=single_results,
                                     cfg=cfg,
                                     helical_blocks=helical_blocks,
+                                    promoted_indices=promoted_singles,
                                 )
                             )
                             num_proposed += n_s2_proposed
                             num_liability_filtered += n_s2_filtered
                             if stage2_sets:
                                 validate_phase2_mutation_targets(lead_prepared, stage2_sets)
-                                stage2_results = _score_batch_with_gam(
-                                    prepared=lead_prepared,
-                                    ensemble_pose_stack=lead_ensemble.pose_stack,
-                                    mutation_sets=stage2_sets,
-                                    phase2_config=effective_phase2,
-                                    device=runtime.device,
-                                    allow_interface_breaks=cfg.allow_interface_breaks,
-                                    gam_model=gam_model,
+                                min_prom_combos = max(DEFAULT_MIN_PROMOTED, cfg.beam_width * 2)
+                                stage2_results, promoted_combos = lead_scoring_plan.score_batch(
+                                    stage2_sets,
+                                    min_promoted=min_prom_combos,
+                                    stability_ceiling=cfg.max_stability_ddg,
+                                    ucb_lambda=cfg.ucb_lambda,
                                 )
-                                lead_results.extend(stage2_results)
+                                lead_results_with_tier.extend(
+                                    (res, 0 if idx in promoted_combos else 1)
+                                    for idx, res in enumerate(stage2_results)
+                                )
                                 num_scored += len(stage2_results)
 
-                parent_phase2_by_id[lead.lead_id] = effective_phase2
-                if (
-                    lead_ensemble is not None
-                    and cfg.lead_materialization == "medoid_frame"
-                ):
-                    parent_ensemble_by_id[lead.lead_id] = lead_ensemble
+                parent_phase2_by_id[lead.lead_id] = lead_scoring_plan.effective_base_phase2
+                will_materialize = persistent_out_dir is not None or round_idx < cfg.rounds
+                if cfg.lead_materialization == "medoid_frame" and will_materialize:
+                    medoid_ens = lead_scoring_plan.combined_ensemble_for_medoid()
+                    if medoid_ens is not None:
+                        parent_ensemble_by_id[lead.lead_id] = medoid_ens
 
-                for res in lead_results:
+                for res, tier in lead_results_with_tier:
                     inc_mut_set = res.mutation_set
                     cum_mut_set = compose_cumulative_mutations(
                         round0_prepared,
                         lead.cumulative_mutations,
                         inc_mut_set,
                     )
-                    inc_obj = float(res.ddg_gam if res.ddg_gam is not None else res.ddg_raw)
+                    inc_obj = float(res.ddg_raw)
                     cum_ddg = float(lead.cumulative_ddg + inc_obj)
                     rank_score = float(cum_ddg + cfg.ucb_lambda * res.ddg_sem)
                     passed_stab = bool(res.ddg_stability_raw <= cfg.max_stability_ddg)
@@ -1318,7 +1276,6 @@ def optimize_interface(
                             incremental_str=_format_mutation_set(inc_mut_set),
                             cumulative_str=_format_mutation_set(cum_mut_set),
                             ddg_raw=float(res.ddg_raw),
-                            ddg_gam=None if res.ddg_gam is None else float(res.ddg_gam),
                             ddg_stability_raw=float(res.ddg_stability_raw),
                             ddg_std=float(res.ddg_std),
                             ddg_sem=float(res.ddg_sem),
@@ -1328,10 +1285,11 @@ def optimize_interface(
                             ranking_score=rank_score,
                             passed_stability=passed_stab,
                             passed_improvement=passed_imp,
+                            scoring_tier=tier,
                         )
                     )
                 # Drop full DdGResult list promptly to keep memory bounded during scanning.
-                lead_results.clear()
+                lead_results_with_tier.clear()
 
             num_stability_filtered = sum(
                 1 for cand in round_candidates if not cand.passed_stability
@@ -1362,7 +1320,6 @@ def optimize_interface(
                         incremental_mutations=cand.incremental_str,
                         cumulative_mutations=cand.cumulative_str,
                         ddg_raw=cand.ddg_raw,
-                        ddg_gam=cand.ddg_gam,
                         ddg_stability_raw=cand.ddg_stability_raw,
                         ddg_std=cand.ddg_std,
                         ddg_sem=cand.ddg_sem,
@@ -1404,50 +1361,45 @@ def optimize_interface(
                         continue
                     if (
                         cand.parent_lead.round_idx == 0
+                        and cand.scoring_tier == 0
                         and len(cand.cumulative_mutations.mutations)
                         == len(cand.incremental_mutations.mutations)
                     ):
-                        # Already scored directly against Round-0 WT ensemble in Round 1.
+                        # Already scored at full ensemble tier against Round-0 WT in Round 1.
                         reanchored_by_pos[pos] = cand.incremental_objective
                     else:
                         reanchor_positions.append(pos)
                 if reanchor_positions:
-                    if round0_wt_ensemble is None:
-                        round0_wt_ensemble = _generate_from_prepared(
-                            round0_prepared,
-                            proto_cfg,
-                            runtime.device,
-                            active_region=None,
+                    if round0_scoring_plan is None:
+                        round0_scoring_plan = PreparedScoringPlan(
+                            prepared=round0_prepared,
+                            plan=plan,
+                            base_phase2=base_phase2,
+                            device=runtime.device,
                             cache=cache,
-                        )
-                        round0_effective_phase2 = _merge_phase2_config(
-                            base_phase2, round0_wt_ensemble.phase2_override, proto_cfg
+                            allow_interface_breaks=cfg.allow_interface_breaks,
+                            generate_fn=_generate_from_prepared,
+                            score_fn=score_phase2_ensemble,
                         )
                     reanchor_mut_sets = [
                         selected_candidates[pos].cumulative_mutations
                         for pos in reanchor_positions
                     ]
+                    reanchor_shell_radius = round0_scoring_plan.effective_base_phase2.shell_radius
                     for mut_set in reanchor_mut_sets:
                         validate_mutation_set(
                             round0_prepared,
                             mut_set,
                             allow_interface_breaks=cfg.allow_interface_breaks,
-                            break_radius_angstrom=round0_effective_phase2.shell_radius,
+                            break_radius_angstrom=reanchor_shell_radius,
                         )
                     validate_phase2_mutation_targets(round0_prepared, reanchor_mut_sets)
-                    reanchor_results = _score_batch_with_gam(
-                        prepared=round0_prepared,
-                        ensemble_pose_stack=round0_wt_ensemble.pose_stack,
-                        mutation_sets=reanchor_mut_sets,
-                        phase2_config=round0_effective_phase2,
-                        device=runtime.device,
-                        allow_interface_breaks=cfg.allow_interface_breaks,
-                        gam_model=gam_model,
+                    reanchor_results, _ = round0_scoring_plan.score_batch(
+                        reanchor_mut_sets,
+                        min_promoted=len(reanchor_mut_sets),
                     )
                     for pos, r_res in zip(reanchor_positions, reanchor_results, strict=True):
-                        reanchored_by_pos[pos] = float(
-                            r_res.ddg_gam if r_res.ddg_gam is not None else r_res.ddg_raw
-                        )
+                        reanchored_by_pos[pos] = float(r_res.ddg_raw)
 
             should_materialize = persistent_out_dir is not None or round_idx < cfg.rounds
             next_beam: list[BeamLead] = []
@@ -1501,7 +1453,6 @@ def optimize_interface(
                         incremental_ddg=cand.incremental_objective,
                         ranking_score=cand.ranking_score,
                         ddg_raw=cand.ddg_raw,
-                        ddg_gam=cand.ddg_gam,
                         ddg_stability_raw=cand.ddg_stability_raw,
                         ddg_std=cand.ddg_std,
                         ddg_sem=cand.ddg_sem,

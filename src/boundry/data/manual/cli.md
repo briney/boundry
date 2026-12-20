@@ -1,20 +1,20 @@
 # Boundry CLI Reference
 
-All commands support clean `stdout`/`stderr` separation and emit zero ANSI escape codes in `manual` and `--json` outputs.
+Boundry exposes five top-level commands: `manual`, `doctor`, `score`, `optimize`, and `benchmark`. All commands maintain clean `stdout`/`stderr` separation and emit zero ANSI escape codes in `manual` and `--json` outputs.
 
 ## `boundry manual [topic]`
 
-Print packaged Markdown documentation to `stdout`.
+Print packaged plain-Markdown documentation to `stdout`.
 
 - `topic` (optional, default `overview`): One of `overview`, `cli`, `protocols`, `workflows`, `benchmarks`, `schemas`.
 - Unknown topics print the valid topic list to `stderr` and exit with code `2`.
 
-## `boundry runtime`
+## `boundry doctor`
 
 Inspect compute device capabilities and installed molecular backends (`tmol`, `openmm`).
 
 ```text
-boundry runtime [--device DEVICE] [--json]
+boundry doctor [--device DEVICE] [--json]
 ```
 
 - `--device`: Target compute device (`cpu`, `cuda`, `cuda:<index>`). Defaults to `cuda:0` when CUDA is available, else `cpu`.
@@ -22,47 +22,99 @@ boundry runtime [--device DEVICE] [--json]
 
 ## `boundry score`
 
-Validate or score mutations on an antibody-antigen complex.
+Validate (`--check`) or score mutations in `tmol` `beta2016` REU for either a single PDB/mmCIF structure or a multi-complex manifest. Boundry automatically detects whether `INPUT` is a structure file or a manifest file (by extension and content sniffing).
+
+### Single-Structure Usage
 
 ```text
 boundry score STRUCTURE \
   --paratope CHAINS \
   --antigen CHAINS \
-  --mutations SPEC_OR_PATH \
-  [--protocol NAME] \
-  [--num-frames N] \
+  (--mutations SPEC_OR_PATH | --scan paratope_saturation|interface_saturation [--positions RES_IDS] [--design-radius 6.0]) \
+  [--mode fast|default|accurate] \
+  [--funnel-fraction 0.25 | --no-funnel] \
+  [--protocol NAME [--num-frames N]] \
+  [--max-min-iter 200] \
+  [--max-poses-per-batch N] \
+  [--allowed-aas AAS] \
+  [--exclude-unpaired-cys|--allow-unpaired-cys] \
+  [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
+  [--exclude-pro-in-helix|--allow-pro-in-helix] \
   [--cache-dir DIR] \
-  [--seed S] \
   [--hetatm-policy strict|warn_and_strip|preserve] \
   [--allow-interface-breaks] \
-  [--max-poses-per-batch N] \
   [--device DEVICE] \
-  [--gam auto|none|PATH] \
-  [--gam-split SPLIT] \
-  [--output PATH] \
+  [--seed S] \
+  [--output FILE.{json,csv,parquet}] \
   [--check] \
   [--json]
 ```
 
-### Arguments & Flags
+### Multi-Complex Manifest Usage
 
-- `STRUCTURE`: Path to `.pdb`, `.cif`, `.mmcif`, `.pdbx`, or `.bcif`.
-- `--paratope`: Comma-separated paratope chain IDs (e.g., `H,L`). Must not overlap `--antigen`.
-- `--antigen`: Comma-separated antigen chain IDs (e.g., `A`).
-- `--mutations`: Mutation specification(s) or path to a mutation file (may be repeated).
-- `--protocol`: Phase-1 ensemble protocol or preset (`single_frame`, `A-gbn2`, `A-tip3p`, `B-35k`, `B-short`, `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`, or canonical names `openmm_md`, `tmol_backrub`, `tmol_fastrelax`, `openmm_md_fastrelax`). Defaults to `single_frame`.
-- `--num-frames`: Optional positive integer override for the number of Phase-1 ensemble frames.
+```text
+boundry score MANIFEST \
+  --output DIR_OR_FILE \
+  [--structures-dir DIR] \
+  [--mode fast|default|accurate] \
+  [--funnel-fraction 0.25 | --no-funnel] \
+  [--protocol NAME [--num-frames N]] \
+  [--max-min-iter 200] \
+  [--max-poses-per-batch N] \
+  [--shard-index 0] \
+  [--num-shards 1] \
+  [--allowed-aas AAS] \
+  [--exclude-unpaired-cys|--allow-unpaired-cys] \
+  [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
+  [--exclude-pro-in-helix|--allow-pro-in-helix] \
+  [--cache-dir DIR] \
+  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--allow-interface-breaks] \
+  [--on-complex-error record|raise] \
+  [--resume|--no-resume] \
+  [--device DEVICE] \
+  [--seed S] \
+  [--check] \
+  [--json]
+```
+
+### Shared Scoring & Runtime Mode Flags
+
+- `INPUT`: Path to a structure (`.pdb`, `.ent`, `.cif`, `.mmcif`, `.pdbx`, `.bcif`, or content-sniffed PDB/mmCIF) or a multi-complex manifest (`.json`, `.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.parquet`, `.pq`, or content-sniffed text/Parquet manifest).
+- `--mode`: Empirically calibrated runtime preset (`fast`, `default`, or `accurate`). Defaults to `default` when neither `--mode` nor `--protocol` is passed. Mutually exclusive with `--protocol`.
+  - `fast`: `B-short(5) + C-pre(5)` (`10` frames, pure `tmol`).
+  - `default`: `B-short(15) + C-pre(15)` (`30` frames, pure `tmol`).
+  - `accurate`: Two-stage top-25% funnel (`B-short(5)+C-pre(5)` -> `B-short(15)+C-pre(15)+D-gbn2(15)`, `45` frames for promoted candidates; requires `boundry[md]`).
+- `--funnel-fraction`: Stage-1 promotion fraction in `(0.0, 1.0]` for `--mode accurate` (default `0.25`; promotes `max(8, ceil(funnel_fraction * M))` candidates). Rejected on non-`accurate` modes or with `--no-funnel`.
+- `--no-funnel`: Equivalent to `--funnel-fraction 1.0` under `--mode accurate` (skips Stage 1 and scores every candidate on all `45` frames).
+- `--protocol`: Expert single-protocol override (`single_frame`, `A-gbn2`, `A-tip3p`, `B-35k`, `B-short`, `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`, or canonical names `openmm_md`, `tmol_backrub`, `tmol_fastrelax`, `openmm_md_fastrelax`). Mutually exclusive with `--mode`.
+- `--num-frames`: Optional positive integer override for Phase-1 frame count. Requires an explicit `--protocol`.
+- `--max-min-iter`: Maximum Phase-2 Cartesian L-BFGS iterations (default `200`).
+- `--max-poses-per-batch`: Positive integer override for `PoseStack` batch size.
 - `--cache-dir`: Optional directory for content-addressed `EnsembleCache` storage of Phase-1 wild-type `PoseStack` ensembles.
-- `--seed`: Optional integer random seed override for Phase-1 sampling and Phase-2 packing/perturbation.
 - `--hetatm-policy`: `strict` (default), `warn_and_strip`, or `preserve`.
 - `--allow-interface-breaks`: Allow polymer chain breaks within the `8.0 A` active shell around a target mutation.
-- `--max-poses-per-batch`: Positive integer override for `PoseStack` batch size.
 - `--device`: Compute device (`cpu`, `cuda`, `cuda:<index>`).
-- `--gam`: GAM calibration mode (`auto` default, `none` to disable silently, or path to a calibrated GAM JSON artifact).
-- `--gam-split`: Benchmark split name used when `--gam auto` resolves packaged GAM artifacts (default `ab_bind`).
-- `--output`: Write results atomically to `.json` or `.csv`.
-- `--check`: Run CPU preflight validation only and emit a `PreflightReport`.
+- `--seed`: Optional integer random seed override for Phase-1 sampling and Phase-2 packing/perturbation.
+- `--check`: Run fast CPU preflight validation without invoking `tmol` scoring kernels (validates OpenMM availability for `--mode accurate` / OpenMM protocols).
 - `--json`: Emit strict JSON to `stdout` (and structured `BoundryError` JSON to `stderr` on failure).
+
+### Single-Structure Flags
+
+- `--paratope` / `--antigen`: Required comma-separated chain IDs (e.g., `--paratope H,L --antigen A`). Must not overlap. Rejected for manifest inputs.
+- `--mutations`: Inline mutation spec(s) or path to a newline-delimited mutation file (may be repeated). Mutually exclusive with `--scan`.
+- `--scan`: Single-structure saturation scan (`paratope_saturation` or `interface_saturation`). Mutually exclusive with `--mutations`.
+- `--positions` / `--design-radius`: Optional explicit residue IDs (requires `--scan`) and heavy-atom interface cutoff in Angstroms (default `6.0`) for saturation scanning.
+- `--allowed-aas` and `--exclude-unpaired-cys/--allow-unpaired-cys`, `--exclude-n-glycan-motif/--allow-n-glycan-motif`, `--exclude-pro-in-helix/--allow-pro-in-helix`: Control `--scan` palettes and liability filters (all three liability filters default to `--allow-*` in `score`).
+- `--output`: Optional atomic output file ending in `.json`, `.csv`, or `.parquet`/`.pq` (Parquet uses the canonical 16-column Arrow schema; `--check` supports `.json` and `.csv`).
+
+### Manifest Flags
+
+- `--output`: Required when scoring a manifest (optional with `--check`). Pass a directory path for sharded/resumable runs (`parts/part_<complex_id>.parquet`, `shard_<i>_of_<N>.parquet`, `shard_<i>_summary.json`, `errors_shard_<i>.jsonl`), or pass a single file ending in `.parquet`, `.pq`, `.csv`, or `.json` when `--num-shards 1`.
+- `--structures-dir`: Base directory for resolving relative `structure_path` entries (defaults to the manifest parent directory).
+- `--shard-index` / `--num-shards`: Deterministic complex-level sharding (`0 <= shard_index < num_shards`).
+- `--on-complex-error`: `record` (default, logs per-complex failures to `errors_shard_<i>.jsonl`) or `raise`.
+- `--resume / --no-resume`: Skip valid matching per-complex Parquet parts via footer metadata inspection (default `--resume`; conflicting `protocol_id` or `num_frames` raises exit `3`).
 
 ### Mutation Grammar
 
@@ -84,15 +136,25 @@ Single mutation syntax:
 
 ```bash
 boundry manual protocols
-boundry runtime --json
+boundry doctor --json
+
+# Single structure with default mode (B-short(15) + C-pre(15))
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW --check --json
-boundry score complex.pdb --paratope H --antigen A --mutations mutations.txt --hetatm-policy warn_and_strip --output results.json --json
-boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW --protocol C-pre --num-frames 10 --cache-dir ./cache --seed 0 --gam none --json
+boundry score complex.pdb --paratope H,L --antigen A --mutations mutations.txt --mode accurate --cache-dir ./cache --output results.parquet --json
+
+# Single structure paratope saturation scan
+boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation --mode fast --output scan.parquet --json
+
+# Multi-complex manifest (directory output with sharding + resume)
+boundry score manifest.json --output ./oracle_out --structures-dir ./pdbs --mode default --shard-index 0 --num-shards 4 --json
+
+# Multi-complex manifest (single-file Parquet output when --num-shards 1)
+boundry score manifest.parquet --output combined.parquet --mode fast --json
 ```
 
 ## `boundry optimize`
 
-Run Mode 2 multi-round beam-search affinity optimization (or CPU preflight with `--check`). See `boundry manual workflows` for `ProposalGenerator`, two-stage epistasis, liability/stability guardrails, and lossless lead materialization details.
+Run Mode 2 multi-round beam-search affinity optimization in raw `tmol` `beta2016` REU (or CPU preflight with `--check`). See `boundry manual workflows` for `ProposalGenerator`, two-stage epistasis, liability/stability guardrails, and lossless lead materialization details.
 
 ```text
 boundry optimize STRUCTURE \
@@ -113,13 +175,12 @@ boundry optimize STRUCTURE \
   [--exclude-unpaired-cys|--allow-unpaired-cys] \
   [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
   [--exclude-pro-in-helix|--allow-pro-in-helix] \
-  [--protocol single_frame] \
-  [--num-frames N] \
+  [--mode fast|default|accurate] \
+  [--funnel-fraction 0.25 | --no-funnel] \
+  [--protocol NAME [--num-frames N]] \
   [--max-min-iter 200] \
   [--cache-dir DIR] \
   [--output-dir DIR] \
-  [--gam auto|none|PATH] \
-  [--gam-split ab_bind] \
   [--hetatm-policy strict|warn_and_strip|preserve] \
   [--allow-interface-breaks] \
   [--device DEVICE] \
@@ -139,52 +200,12 @@ boundry optimize STRUCTURE \
 - `--reanchor-every`: Optional round interval to re-score winning cumulative mutations directly against Round-0 WT.
 - `--lead-materialization`: `parent_backbone_relax` (default) or `medoid_frame`.
 - Liability filters: `--exclude-unpaired-cys/--allow-unpaired-cys` (default exclude), `--exclude-n-glycan-motif/--allow-n-glycan-motif` (default exclude), `--exclude-pro-in-helix/--allow-pro-in-helix` (default allow).
+- `--mode` / `--funnel-fraction` / `--no-funnel` / `--protocol` / `--num-frames`: Same scoring-mode resolution as `boundry score` (defaults to `--mode default`). Under `--mode accurate`, Stage-2 promoted finalists rank ahead of unpromoted Stage-1 candidates without shifting physical REU scores.
 - `--output-dir`: Persists materialized lead PDBs, `round_history.parquet`, `round_history.csv`, and `summary.json` (when omitted, returned mutated leads report `structure_path: null`).
-- `--gam` / `--gam-split`: Defaults to `auto` / `ab_bind`; missing packaged GAM logs one `WARNING` to `stderr` and falls back to `ddg_raw`.
-
-## `boundry oracle-dataset`
-
-Stream one deterministic complex shard of Mode 3 Parquet/Arrow oracle data from a `.json`, `.jsonl`, or `.csv` manifest (or CPU preflight with `--check`).
-
-```text
-boundry oracle-dataset MANIFEST \
-  --output-dir DIR \
-  [--structures-dir DIR] \
-  [--protocol C-pre] \
-  [--num-frames N] \
-  [--max-min-iter 200] \
-  [--cache-dir DIR] \
-  [--shard-index 0] \
-  [--num-shards 1] \
-  [--allowed-aas AAS] \
-  [--exclude-unpaired-cys|--allow-unpaired-cys] \
-  [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
-  [--exclude-pro-in-helix|--allow-pro-in-helix] \
-  [--gam auto|none|PATH] \
-  [--gam-split ab_bind] \
-  [--hetatm-policy strict|warn_and_strip|preserve] \
-  [--allow-interface-breaks] \
-  [--on-complex-error record|raise] \
-  [--resume|--no-resume] \
-  [--device DEVICE] \
-  [--seed 0] \
-  [--check] \
-  [--json]
-```
-
-### Key Flags
-
-- `MANIFEST`: Path to `.json`, `.jsonl`, or `.csv` complex manifest.
-- `--output-dir`: Target directory for `parts/part_<complex_id>.parquet`, consolidated `shard_<i>_of_<N>.parquet`, `shard_<i>_summary.json`, and `errors_shard_<i>.jsonl`.
-- `--structures-dir`: Base directory for resolving relative `structure_path` entries (defaults to manifest parent directory).
-- `--shard-index` / `--num-shards`: Deterministic complex-level sharding (`0 <= shard_index < num_shards`).
-- `--allowed-aas` and liability flags (`--exclude-unpaired-cys/--allow-unpaired-cys`, `--exclude-n-glycan-motif/--allow-n-glycan-motif`, `--exclude-pro-in-helix/--allow-pro-in-helix`): Control saturation policies (`paratope_saturation`, `interface_saturation`); all three liability filters default to disabled (`--allow-*`) for unbiased oracle scans.
-- `--on-complex-error`: `record` (default, logs per-complex failures to `errors_shard_<i>.jsonl`) or `raise`.
-- `--resume / --no-resume`: Skip valid matching per-complex Parquet parts via footer metadata inspection (default `--resume`; conflicting `protocol_id` or `num_frames` raises exit `3`).
 
 ## `boundry benchmark`
 
-Head-to-head SKEMPI v2, AB-Bind, and ZEMu benchmark workflows. See `boundry manual benchmarks` for dataset staging, sharding, and GAM calibration details.
+Head-to-head SKEMPI v2, AB-Bind, and ZEMu benchmark workflows. See `boundry manual benchmarks` for dataset staging, sharding, and leaderboard details.
 
 ### `boundry benchmark fetch-data`
 
@@ -230,14 +251,10 @@ boundry benchmark run \
 boundry benchmark summarize \
   --runs-dir PATH \
   --output-dir PATH \
-  [--fit-gam/--no-fit-gam] \
-  [--export-gam-dir PATH] \
-  [--parent-gam-dir PATH] \
   [--min-complex-mutations 3] \
   [--json]
 ```
 
 - `--runs-dir`: Directory created by `boundry benchmark run` containing `checkpoints/`.
-- `--fit-gam / --no-fit-gam`: Fit nested-CV `beta2016` spline GAM heads (`gam_interface`, `gam_interface_stability`) alongside `raw` (default `--fit-gam`).
-- `--export-gam-dir`: Export calibrated `gam_interface` JSON artifacts as `<export-gam-dir>/<protocol>/<split>.json`.
-- `--parent-gam-dir`: Directory of parent GAM artifacts (`skempi_all.json`) for hierarchical L2 shrinkage.
+- `--output-dir`: Target directory for `leaderboard.md`, `leaderboard.csv`, `predictions.csv`, and `summary.json`.
+- `--min-complex-mutations`: Minimum uncensored mutations per complex required for per-complex correlations (default `3`).

@@ -48,10 +48,10 @@ def test_cli_manual_protocols_and_score_protocol_flags(
     assert res_schemas.returncode == 0
     assert "has_tmol_cuda" in res_schemas.stdout
 
-    res_runtime = _run_cli("runtime", "--device", "cpu", "--json")
-    assert res_runtime.returncode == 0
-    runtime_payload = json.loads(res_runtime.stdout)
-    assert "has_tmol_cuda" in runtime_payload
+    res_doctor = _run_cli("doctor", "--device", "cpu", "--json")
+    assert res_doctor.returncode == 0
+    doctor_payload = json.loads(res_doctor.stdout)
+    assert "has_tmol_cuda" in doctor_payload
 
     cache_dir = tmp_path / "cli_cache"
     res_score = _run_cli(

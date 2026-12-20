@@ -13,7 +13,7 @@ import numpy as np
 from boundry.benchmarks.skempi import BenchmarkEntry
 from boundry.core.errors import ValidationError
 
-ScoringHead = Literal["raw", "gam_interface", "gam_interface_stability"]
+ScoringHead = Literal["raw"]
 
 _STRATIFICATION_KEYS: tuple[str, ...] = (
     "overall",

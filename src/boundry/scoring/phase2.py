@@ -1800,7 +1800,6 @@ def score_phase2_ensemble(
             result = DdGResult(
                 mutation_set=mut_set,
                 ddg_raw=ddg_raw,
-                ddg_gam=None,
                 ddg_stability_raw=ddg_stability_raw,
                 ddg_std=ddg_std,
                 ddg_sem=ddg_sem,

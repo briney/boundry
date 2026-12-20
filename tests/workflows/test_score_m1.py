@@ -195,7 +195,12 @@ def test_score_mutations_end_to_end_single_frame_cpu(mini_interface_pdb: Path):
         paratope_chains=("H",),
         antigen_chains=("A",),
     )
-    results = boundry.score_mutations(spec, ["H:A3A", "H:A3W"], device="cpu")
+    results = boundry.score_mutations(
+        spec,
+        ["H:A3A", "H:A3W"],
+        protocol="single_frame",
+        device="cpu",
+    )
     assert len(results) == 2
     assert all(isinstance(r, DdGResult) for r in results)
     assert abs(results[0].ddg_raw) < 1e-4
@@ -245,6 +250,7 @@ def test_score_mutations_hetatm_preserve_and_empty_mutations(
     results = boundry.score_mutations(
         het_spec,
         ["H:A3W"],
+        protocol="single_frame",
         phase2_config=Phase2Config(max_min_iter=15),
         hetatm_policy=HetatmPolicy.PRESERVE,
         device="cpu",
@@ -301,7 +307,7 @@ def test_score_mutations_fast_fails_before_settle_on_invalid_or_disulfide_target
     )
     for bad_mut in ("H:A3XYZ", "H:A3HOH", "H:A3AIB"):
         with pytest.raises(ValidationError) as exc_info:
-            boundry.score_mutations(spec, [bad_mut], device="cpu")
+            boundry.score_mutations(spec, [bad_mut], protocol="single_frame", device="cpu")
         assert exc_info.value.exit_code == 3
 
     dslf_pdb = tmp_path / "disulfide.pdb"
@@ -328,6 +334,6 @@ END
         antigen_chains=("A",),
     )
     with pytest.raises(ValidationError) as dslf_exc:
-        boundry.score_mutations(dslf_spec, ["H:C1W"], device="cpu")
+        boundry.score_mutations(dslf_spec, ["H:C1W"], protocol="single_frame", device="cpu")
     assert dslf_exc.value.exit_code == 3
     assert "disulfide" in dslf_exc.value.message.lower()

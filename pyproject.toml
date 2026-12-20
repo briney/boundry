@@ -44,7 +44,6 @@ packages = ["src/boundry"]
 [tool.hatch.build]
 artifacts = [
     "src/boundry/data/manual/*.md",
-    "src/boundry/data/gam/**/*.json",
 ]
 
 [tool.pytest.ini_options]

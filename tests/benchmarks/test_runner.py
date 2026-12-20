@@ -24,7 +24,6 @@ from boundry.core.errors import RuntimeEnvironmentError, ValidationError
 from boundry.core.prep import prepare_complex
 from boundry.core.types import ComplexSpec, HetatmPolicy
 from boundry.ensembles.base import TmolBackrubConfig, TmolFastRelaxConfig
-from boundry.scoring.gam import GamFitConfig, GamModel, load_gam_artifact
 from boundry.scoring.shell import group_mutations_by_shell
 from boundry.workflows.score import _extract_heavy_coords_and_blocks
 
@@ -466,7 +465,7 @@ def _write_synthetic_checkpoint(
     return path
 
 
-def test_summarize_benchmark_runs_produces_raw_and_nested_cv_gam_leaderboards_and_exports_artifacts(
+def test_summarize_benchmark_runs_produces_raw_leaderboards_and_pareto_artifacts(
     tmp_path: Path,
 ) -> None:
     skempi_runs = tmp_path / "skempi_runs"
@@ -508,38 +507,22 @@ def test_summarize_benchmark_runs_produces_raw_and_nested_cv_gam_leaderboards_an
             noise_scale=0.08,
         )
 
-    gam_cfg = GamFitConfig(
-        n_knots=4,
-        ridge_grid=(1e-2, 1e-1),
-        shrink_grid=(0.1, 1.0),
-        outer_folds=3,
-        inner_folds=2,
-        seed=0,
-    )
-    parent_gam_dir = tmp_path / "exported_parent_gam"
     parent_summary_dir = tmp_path / "parent_summary"
     report = summarize_benchmark_runs(
         skempi_runs,
         parent_summary_dir,
-        fit_gam_models=True,
-        export_gam_dir=parent_gam_dir,
-        gam_config=gam_cfg,
         min_complex_mutations=3,
     )
 
     assert isinstance(report, BenchmarkSummaryReport)
-    assert len(report.rows) == 6
+    assert len(report.rows) == 2
     assert all(isinstance(row, ProtocolLeaderboardRow) for row in report.rows)
     heads_by_proto = {
         (row.protocol_label, row.scoring_head) for row in report.rows
     }
     assert heads_by_proto == {
         ("C-pre", "raw"),
-        ("C-pre", "gam_interface"),
-        ("C-pre", "gam_interface_stability"),
         ("D-gbn2", "raw"),
-        ("D-gbn2", "gam_interface"),
-        ("D-gbn2", "gam_interface_stability"),
     }
 
     assert report.pareto_rows
@@ -557,38 +540,42 @@ def test_summarize_benchmark_runs_produces_raw_and_nested_cv_gam_leaderboards_an
     md_text = report.leaderboard_md_path.read_text(encoding="utf-8")
     assert "C-pre" in md_text
     assert "D-gbn2" in md_text
-    assert "gam_interface" in md_text
-    assert "gam_interface_stability" in md_text
     assert "\x1b[" not in md_text
 
     with report.leaderboard_csv_path.open("r", encoding="utf-8", newline="") as handle:
         lb_rows = list(csv.DictReader(handle))
-    assert len(lb_rows) == 6
-    assert {r["scoring_head"] for r in lb_rows} == {
-        "raw",
-        "gam_interface",
-        "gam_interface_stability",
-    }
+    assert len(lb_rows) == 2
+    assert {r["scoring_head"] for r in lb_rows} == {"raw"}
 
     with report.predictions_csv_path.open("r", encoding="utf-8", newline="") as handle:
         pred_rows = list(csv.DictReader(handle))
     assert len(pred_rows) == 60  # 2 protocols * 6 complexes * 5 mutations
+    assert tuple(pred_rows[0].keys()) == (
+        "split",
+        "protocol_label",
+        "protocol_id",
+        "num_frames",
+        "complex_key",
+        "entry_id",
+        "pdb_id",
+        "cluster_id",
+        "ddg_exp",
+        "is_censored",
+        "is_single_point",
+        "is_multi_point",
+        "is_small_to_large",
+        "is_affinity_improving",
+        "ddg_raw",
+        "ddg_stability_raw",
+        "ddg_std",
+        "ddg_sem",
+        "ddg_median",
+    )
 
     summary_payload = json.loads(report.summary_json_path.read_text(encoding="utf-8"))
-    assert len(summary_payload["leaderboard"]) == 6
+    assert len(summary_payload["leaderboard"]) == 2
     assert len(summary_payload["pareto_frontier"]) == len(report.pareto_rows)
 
-    assert len(report.exported_gam_paths) == 2
-    for proto_id in ("C-pre", "D-gbn2"):
-        expected_gam_file = parent_gam_dir / proto_id / "skempi_all.json"
-        assert expected_gam_file.is_file()
-        loaded = load_gam_artifact(proto_id, "skempi_all", gam_dir=parent_gam_dir)
-        assert isinstance(loaded, GamModel)
-        assert loaded.protocol_id == proto_id
-        assert loaded.feature_set == "interface_only"
-
-    # Second call on ab_ag split using parent_gam_dir for hierarchical L2 shrinkage,
-    # verifying normalized export path ("ab_ag" -> "ab_bind.json").
     ab_runs = tmp_path / "ab_runs"
     ab_ckpt_dir = ab_runs / "checkpoints"
     for c_idx in range(4):
@@ -610,24 +597,13 @@ def test_summarize_benchmark_runs_produces_raw_and_nested_cv_gam_leaderboards_an
             noise_scale=0.3,
         )
 
-    ab_gam_dir = tmp_path / "exported_ab_gam"
     ab_report = summarize_benchmark_runs(
         ab_runs,
         tmp_path / "ab_summary",
-        fit_gam_models=True,
-        export_gam_dir=ab_gam_dir,
-        parent_gam_dir=parent_gam_dir,
-        gam_config=gam_cfg,
         min_complex_mutations=3,
     )
-    assert len(ab_report.rows) == 3
-    ab_exported = ab_gam_dir / "C-pre" / "ab_bind.json"
-    assert ab_exported.is_file()
-    reloaded_ab = load_gam_artifact("C-pre", "ab_ag", gam_dir=ab_gam_dir)
-    assert reloaded_ab is not None
-    assert reloaded_ab.split == "ab_bind"
-    assert reloaded_ab.training_metadata["parent_split"] == "skempi_all"
-    assert reloaded_ab.training_metadata["shrink_alpha"] is not None
+    assert len(ab_report.rows) == 1
+    assert ab_report.rows[0].scoring_head == "raw"
 
 
 def test_benchmarks_reexports_and_runner_edge_cases(
@@ -690,26 +666,14 @@ def test_benchmarks_reexports_and_runner_edge_cases(
         noise_scale=0.1,
     )
 
-    no_gam_report = summarize_benchmark_runs(
+    direct_report = summarize_benchmark_runs(
         direct_runs,
-        tmp_path / "no_gam_out",
-        fit_gam_models=False,
-        export_gam_dir=tmp_path / "unused_gam_export",
+        tmp_path / "direct_out",
     )
-    assert len(no_gam_report.rows) == 1
-    assert no_gam_report.rows[0].scoring_head == "raw"
-    assert no_gam_report.exported_gam_paths == ()
+    assert len(direct_report.rows) == 1
+    assert direct_report.rows[0].scoring_head == "raw"
 
-    # < 2 clusters skips GAM cleanly even when fit_gam_models=True
-    one_cluster_report = summarize_benchmark_runs(
-        direct_runs,
-        tmp_path / "one_cluster_out",
-        fit_gam_models=True,
-    )
-    assert len(one_cluster_report.rows) == 1
-    assert one_cluster_report.rows[0].scoring_head == "raw"
-
-    # Multi-cluster with censored row: censored row excluded from CV fold, stays in predictions.csv
+    # Multi-cluster with censored row: censored row stays in predictions.csv
     cens_runs = tmp_path / "cens_runs"
     for c_idx in range(3):
         p = _write_synthetic_checkpoint(
@@ -736,27 +700,18 @@ def test_benchmarks_reexports_and_runner_edge_cases(
     cens_report = summarize_benchmark_runs(
         cens_runs,
         tmp_path / "cens_out",
-        fit_gam_models=True,
-        gam_config=GamFitConfig(n_knots=3, outer_folds=2, inner_folds=2),
         min_complex_mutations=3,
     )
-    assert len(cens_report.rows) == 3
+    assert len(cens_report.rows) == 1
     with cens_report.predictions_csv_path.open("r", encoding="utf-8", newline="") as handle:
         pred_rows = list(csv.DictReader(handle))
     cens_pred_rows = [r for r in pred_rows if r["is_censored"] == "True"]
     assert len(cens_pred_rows) == 1
-    assert cens_pred_rows[0]["gam_outer_fold"] == ""
-    assert cens_pred_rows[0]["ddg_gam_interface"] != ""
+    assert cens_pred_rows[0]["ddg_raw"] != ""
 
     # Error validation guards
     with pytest.raises(ValidationError):
         summarize_benchmark_runs(tmp_path / "missing_runs", tmp_path / "out")
-    with pytest.raises(ValidationError):
-        summarize_benchmark_runs(
-            cens_runs,
-            tmp_path / "out_bad_parent",
-            parent_gam_dir=tmp_path / "missing_parent",
-        )
     file_target = tmp_path / "not_a_dir.txt"
     file_target.write_text("x", encoding="utf-8")
     with pytest.raises(ValidationError):
@@ -957,7 +912,6 @@ def test_summarize_benchmark_runs_computes_per_split_pareto_frontier(
     report = summarize_benchmark_runs(
         runs_dir,
         tmp_path / "multi_split_summary",
-        fit_gam_models=False,
         min_complex_mutations=3,
     )
 
@@ -1043,7 +997,6 @@ def test_cross_dataset_pdb_id_case_shares_complex_key_and_metrics_group(
     report = summarize_benchmark_runs(
         out_dir,
         tmp_path / "summary",
-        fit_gam_models=False,
         min_complex_mutations=3,
     )
     assert len(report.rows) == 1

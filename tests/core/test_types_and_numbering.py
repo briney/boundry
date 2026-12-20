@@ -158,14 +158,13 @@ def test_core_types_hashability_and_json_serialization(tmp_path: Path):
     result = DdGResult(
         mutation_set=ms,
         ddg_raw=-1.25,
-        ddg_gam=-0.95,
         ddg_stability_raw=0.4,
         ddg_std=0.3,
         ddg_sem=0.1,
         ddg_median=-1.2,
         per_frame_ddg=[-1.1, -1.4],
-        per_term_interface_deltas={"fa_atr": -2.0, "fa_rep": 0.75},
-        per_term_stability_deltas={"fa_dun": 0.4},
+        per_term_interface_deltas={"fa_ljatr": -2.0, "fa_ljrep": 0.75},
+        per_term_stability_deltas={"dunbrack_rot": 0.4},
     )
     ddg_payload = result.to_dict()
     assert json.loads(json.dumps(ddg_payload)) == ddg_payload

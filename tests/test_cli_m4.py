@@ -38,9 +38,12 @@ EXPECTED_M4_PUBLIC_EXPORTS: tuple[str, ...] = (
     "ProposalGenerator",
     "RoundHistory",
     "RoundSummary",
+    "RuntimeMode",
     "build_oracle_arrow_schema",
+    "canonical_protocol_id",
     "check_optimize",
     "check_oracle_shard",
+    "detect_score_input_kind",
     "load_oracle_manifest",
     "optimize_interface",
     "run_oracle_shard",
@@ -81,7 +84,6 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
         "boundry score",
         "boundry optimize",
         "ProposalGenerator",
-        "boundry oracle-dataset",
         "fa_ljatr",
         "fa_ljrep",
         "fa_lk",
@@ -92,8 +94,9 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
         assert token in res.stdout, f"Missing {token!r} in `boundry manual workflows`"
 
     for topic, expected_tokens in (
-        ("overview", ("workflows", "boundry optimize", "boundry oracle-dataset")),
-        ("cli", ("workflows", "boundry optimize", "boundry oracle-dataset")),
+        ("overview", ("workflows", "boundry optimize", "boundry doctor", "boundry score")),
+        ("cli", ("workflows", "boundry optimize", "boundry doctor", "boundry score")),
+        ("protocols", ("fast", "default", "accurate", "fa_lk")),
         (
             "schemas",
             (
@@ -113,14 +116,14 @@ def test_manual_workflows_emits_plain_markdown_without_ansi_and_covers_modes_2_a
         assert not BOX_DRAWING_RE.search(topic_res.stdout)
         assert "#SBATCH" not in topic_res.stdout
         assert "fa_atr" not in topic_res.stdout
-        if topic == "schemas":
-            assert "fa_sol" not in topic_res.stdout
+        assert "fa_sol" not in topic_res.stdout
         for token in expected_tokens:
             assert token in topic_res.stdout, f"Missing {token!r} in `boundry manual {topic}`"
 
 
-def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
+def test_cli_optimize_check_and_run_json_stream_hygiene(
     mini_interface_pdb: Path,
+    mini_interface_with_hetatm_pdb: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -158,8 +161,6 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
                 "single_frame",
                 "--max-min-iter",
                 "5",
-                "--gam",
-                "auto",
                 "--output-dir",
                 str(out_dir),
                 "--device",
@@ -198,8 +199,6 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
                 "single_frame",
                 "--max-min-iter",
                 "5",
-                "--gam",
-                "none",
                 "--device",
                 "cpu",
                 "--check",
@@ -209,7 +208,7 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
         assert "H:3" in res_check_human.stdout
         assert not ANSI_RE.search(res_check_human.stdout)
 
-    # 2. Subprocess run without --check with --gam auto --json: strict stdout/stderr hygiene
+    # 2. Subprocess run without --check: strict stdout/stderr hygiene
     sub_run = _run_cli(
         "optimize",
         str(mini_interface_pdb),
@@ -229,8 +228,6 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
         "single_frame",
         "--max-min-iter",
         "5",
-        "--gam",
-        "auto",
         "--no-require-improvement",
         "--output-dir",
         str(out_dir),
@@ -241,9 +238,6 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
     assert sub_run.returncode == 0, sub_run.stderr
     assert not ANSI_RE.search(sub_run.stdout)
     assert "WARNING:" not in sub_run.stdout
-    assert "no calibrated gam" not in sub_run.stdout.lower()
-    assert "WARNING:" in sub_run.stderr
-    assert sub_run.stderr.count("No calibrated GAM artifact found") == 1
 
     payload = json.loads(sub_run.stdout)
     assert payload["scoring_metric"] == "ddg_raw"
@@ -260,9 +254,10 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
     assert summary_path.is_file()
     history_table = pq.read_table(parquet_path)
     assert history_table.num_rows == 1
+    assert len(history_table.column_names) == 14
     assert json.loads(summary_path.read_text(encoding="utf-8"))["scoring_metric"] == "ddg_raw"
 
-    # 3. CliRunner with a root stdout handler still isolates missing-GAM warnings to stderr
+    # 3. CliRunner with a root stdout handler still isolates boundry warnings to stderr
     root_logger = logging.getLogger()
 
     class _DynamicRootStdoutHandler(logging.Handler):
@@ -275,11 +270,11 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
     root_logger.addHandler(root_stdout_handler)
     root_logger.setLevel(logging.INFO)
     try:
-        cli_auto = runner.invoke(
+        cli_warn = runner.invoke(
             app,
             [
                 "optimize",
-                str(mini_interface_pdb),
+                str(mini_interface_with_hetatm_pdb),
                 "--paratope",
                 "H",
                 "--antigen",
@@ -296,8 +291,8 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
                 "single_frame",
                 "--max-min-iter",
                 "5",
-                "--gam",
-                "auto",
+                "--hetatm-policy",
+                "warn_and_strip",
                 "--no-require-improvement",
                 "--device",
                 "cpu",
@@ -308,16 +303,16 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
         root_logger.removeHandler(root_stdout_handler)
         root_logger.setLevel(prev_root_level)
 
-    assert cli_auto.exit_code == 0, cli_auto.stderr
-    assert "WARNING:" not in cli_auto.stdout
-    assert cli_auto.stderr.count("No calibrated GAM artifact found") == 1
-    no_outdir_payload = json.loads(cli_auto.stdout)
+    assert cli_warn.exit_code == 0, cli_warn.stderr
+    assert "WARNING:" not in cli_warn.stdout
+    assert "WARNING:" in cli_warn.stderr
+    no_outdir_payload = json.loads(cli_warn.stdout)
     assert no_outdir_payload["scoring_metric"] == "ddg_raw"
     assert no_outdir_payload["best_lead"]["structure_path"] is None
     assert no_outdir_payload["round_history_parquet_path"] is None
     assert no_outdir_payload["summary_json_path"] is None
 
-    # 4. --gam none without --json emits clean human summary and zero warnings
+    # 4. Human-readable summary emits clean stdout and zero warnings
     res_human = runner.invoke(
         app,
         [
@@ -339,8 +334,6 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
             "single_frame",
             "--max-min-iter",
             "5",
-            "--gam",
-            "none",
             "--no-require-improvement",
             "--device",
             "cpu",
@@ -352,7 +345,7 @@ def test_cli_optimize_check_and_run_json_stream_hygiene_with_auto_gam_fallback(
     assert not ANSI_RE.search(res_human.stdout)
 
 
-def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
+def test_cli_score_manifest_check_and_run_json_produces_readable_parquet(
     mini_interface_pdb: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -380,7 +373,7 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
     runner = CliRunner()
 
     def _forbid_tmol(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("boundry oracle-dataset --check must not invoke tmol scoring kernels.")
+        raise AssertionError("boundry score <manifest> --check must not invoke tmol scoring kernels.")
 
     # 1. --check runs CPU preflight without invoking tmol
     with monkeypatch.context() as m:
@@ -390,9 +383,9 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
         res_check = runner.invoke(
             app,
             [
-                "oracle-dataset",
+                "score",
                 str(manifest_path),
-                "--output-dir",
+                "--output",
                 str(out_dir),
                 "--protocol",
                 "single_frame",
@@ -400,8 +393,6 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
                 "1",
                 "--max-min-iter",
                 "5",
-                "--gam",
-                "none",
                 "--device",
                 "cpu",
                 "--check",
@@ -418,11 +409,11 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
         assert preflight["protocol_id"] == "single_frame"
         assert preflight["num_frames"] == 1
 
-    # 2. Full run with --gam none --json produces readable shard Parquet with exact Arrow schema
+    # 2. Full run with --json produces readable shard Parquet with exact 16-col Arrow schema
     sub_run = _run_cli(
-        "oracle-dataset",
+        "score",
         str(manifest_path),
-        "--output-dir",
+        "--output",
         str(out_dir),
         "--protocol",
         "single_frame",
@@ -430,15 +421,12 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
         "1",
         "--max-min-iter",
         "5",
-        "--gam",
-        "none",
         "--device",
         "cpu",
         "--json",
     )
     assert sub_run.returncode == 0, sub_run.stderr
     assert "WARNING:" not in sub_run.stderr
-    assert "gam" not in sub_run.stderr.lower()
     assert not ANSI_RE.search(sub_run.stdout)
     summary = json.loads(sub_run.stdout)
     assert summary["completed_complexes"] == 1
@@ -451,47 +439,20 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
     assert summary["shard_parquet_path"] == str(shard_parquet)
     table = pq.read_table(shard_parquet)
     assert table.num_rows == 1
+    assert len(ORACLE_COLUMN_NAMES) == 16
     assert tuple(table.column_names) == ORACLE_COLUMN_NAMES
     assert table.schema.equals(build_oracle_arrow_schema(), check_metadata=False)
     row = table.to_pylist()[0]
     assert row["complex_id"] == "mini_c1"
     assert row["mutations"] == "H:3:ALA->TRP"
-    assert row["ddg_gam"] is None
 
-    # 3. --gam auto --json routes missing-GAM warning strictly to stderr while stdout stays JSON
-    auto_out_dir = tmp_path / "oracle_auto_out"
-    sub_auto = _run_cli(
-        "oracle-dataset",
-        str(manifest_path),
-        "--output-dir",
-        str(auto_out_dir),
-        "--protocol",
-        "single_frame",
-        "--num-frames",
-        "1",
-        "--max-min-iter",
-        "5",
-        "--gam",
-        "auto",
-        "--device",
-        "cpu",
-        "--json",
-    )
-    assert sub_auto.returncode == 0, sub_auto.stderr
-    assert "WARNING:" not in sub_auto.stdout
-    assert "WARNING:" in sub_auto.stderr
-    assert sub_auto.stderr.count("No calibrated GAM artifact found") == 1
-    auto_summary = json.loads(sub_auto.stdout)
-    assert auto_summary["completed_complexes"] == 1
-    assert auto_summary["total_rows_written"] == 1
-
-    # 4. Human-readable output (resuming on existing output_dir) exits cleanly with zero ANSI
+    # 3. Human-readable output (resuming on existing output dir) exits cleanly with zero ANSI
     res_human = runner.invoke(
         app,
         [
-            "oracle-dataset",
+            "score",
             str(manifest_path),
-            "--output-dir",
+            "--output",
             str(out_dir),
             "--protocol",
             "single_frame",
@@ -499,8 +460,6 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
             "1",
             "--max-min-iter",
             "5",
-            "--gam",
-            "none",
             "--device",
             "cpu",
         ],
@@ -510,7 +469,7 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
     assert "skipped_complexes: 1" in res_human.stdout
     assert not ANSI_RE.search(res_human.stdout)
 
-    # 5. Saturation policy respects --allowed-aas and liability flags (--allow-* default vs --exclude-*)
+    # 4. Saturation policy respects --allowed-aas and liability flags (--allow-* default vs --exclude-*)
     sat_manifest = tmp_path / "sat_manifest.json"
     sat_manifest.write_text(
         json.dumps(
@@ -530,16 +489,14 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
     res_sat_default = runner.invoke(
         app,
         [
-            "oracle-dataset",
+            "score",
             str(sat_manifest),
-            "--output-dir",
+            "--output",
             str(tmp_path / "sat_out"),
             "--protocol",
             "single_frame",
             "--allowed-aas",
             "A,C,W",
-            "--gam",
-            "none",
             "--check",
             "--json",
         ],
@@ -550,17 +507,15 @@ def test_cli_oracle_dataset_check_and_run_json_produces_readable_parquet(
     res_sat_filter = runner.invoke(
         app,
         [
-            "oracle-dataset",
+            "score",
             str(sat_manifest),
-            "--output-dir",
+            "--output",
             str(tmp_path / "sat_out"),
             "--protocol",
             "single_frame",
             "--allowed-aas",
             "A,C,W",
             "--exclude-unpaired-cys",
-            "--gam",
-            "none",
             "--check",
             "--json",
         ],
@@ -626,9 +581,9 @@ def test_cli_m4_exit_codes_and_public_exports(
     res_missing_manifest = runner.invoke(
         app,
         [
-            "oracle-dataset",
+            "score",
             str(tmp_path / "does_not_exist.json"),
-            "--output-dir",
+            "--output",
             str(tmp_path / "out"),
             "--device",
             "cpu",
@@ -672,11 +627,11 @@ def test_cli_m4_exit_codes_and_public_exports(
     )
     assert res_bad_opt_flag.exit_code == 2
 
-    res_bad_oracle_flag = runner.invoke(
+    res_bad_score_flag = runner.invoke(
         app,
-        ["oracle-dataset", str(tmp_path / "m.json"), "--not-a-real-flag"],
+        ["score", str(tmp_path / "m.json"), "--not-a-real-flag"],
     )
-    assert res_bad_oracle_flag.exit_code == 2
+    assert res_bad_score_flag.exit_code == 2
 
     res_bad_rounds = runner.invoke(
         app,
@@ -738,16 +693,14 @@ def test_cli_m4_exit_codes_and_public_exports(
     res_oracle_cuda = runner.invoke(
         app,
         [
-            "oracle-dataset",
+            "score",
             str(manifest_path),
-            "--output-dir",
+            "--output",
             str(tmp_path / "cuda_oracle_out"),
             "--protocol",
             "single_frame",
             "--num-frames",
             "1",
-            "--gam",
-            "none",
             "--device",
             "cuda",
             "--json",
@@ -780,7 +733,7 @@ def test_cli_m4_exit_codes_and_public_exports(
         "builtins.__import__ = block\n"
         "import boundry\n"
         "assert 'pyarrow' not in sys.modules\n"
-        "assert len(boundry.ORACLE_COLUMN_NAMES) == 17\n"
+        "assert len(boundry.ORACLE_COLUMN_NAMES) == 16\n"
         "from boundry.core.errors import RuntimeEnvironmentError\n"
         "try:\n"
         "    boundry.build_oracle_arrow_schema()\n"
@@ -884,8 +837,6 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
             "single_frame",
             "--max-min-iter",
             "5",
-            "--gam",
-            "none",
             "--no-require-improvement",
             "--output-dir",
             str(out_dir),

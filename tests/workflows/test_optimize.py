@@ -3,9 +3,7 @@ from __future__ import annotations
 import builtins
 import csv
 import json
-import logging
 import sys
-import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,7 +28,6 @@ from boundry.core.types import (
     parse_mutation_set,
 )
 from boundry.ensembles.base import EnsembleResult
-from boundry.scoring.gam import GamModel, SplineFeatureModel
 from boundry.scoring.phase2 import (
     Phase2Config,
     Phase2Stats,
@@ -96,14 +93,12 @@ def _make_ddg_result(
     ddg_sem: float = 0.0,
     ddg_std: float | None = None,
     ddg_median: float | None = None,
-    ddg_gam: float | None = None,
 ) -> DdGResult:
     std_val = ddg_sem if ddg_std is None else ddg_std
     med_val = ddg_raw if ddg_median is None else ddg_median
     return DdGResult(
         mutation_set=mut_set,
         ddg_raw=ddg_raw,
-        ddg_gam=ddg_gam,
         ddg_stability_raw=ddg_stability_raw,
         ddg_std=std_val,
         ddg_sem=ddg_sem,
@@ -312,7 +307,6 @@ def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_
         protocol="single_frame",
         phase2_config=Phase2Config(max_min_iter=5),
         output_dir=out_dir,
-        gam="none",
         device="cpu",
     )
     result = optimize_interface(spec, cfg, proposal_generator=proposer)
@@ -398,6 +392,7 @@ def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_
     assert result.summary_json_path.is_file()
 
     pq_table = pq.read_table(result.round_history_parquet_path)
+    assert len(pq_table.column_names) == 14
     pq_rows = pq_table.to_pylist()
     assert len(pq_rows) == len(result.history.records)
     for pq_row, rec in zip(pq_rows, result.history.records, strict=True):
@@ -407,7 +402,6 @@ def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_
         assert pq_row["incremental_mutations"] == rec.incremental_mutations
         assert pq_row["cumulative_mutations"] == rec.cumulative_mutations
         assert pq_row["ddg_raw"] == pytest.approx(rec.ddg_raw)
-        assert pq_row["ddg_gam"] is None
         assert pq_row["ranking_score"] == pytest.approx(rec.ranking_score)
         assert pq_row["passed_stability"] is rec.passed_stability
         assert pq_row["selected_for_beam"] is rec.selected_for_beam
@@ -448,7 +442,6 @@ def test_optimize_interface_standalone_saturation_and_two_stage_epistasis_reuses
         protocol="single_frame",
         phase2_config=Phase2Config(max_min_iter=5),
         output_dir=tmp_path / "standalone_out",
-        gam="none",
         device="cpu",
     )
 
@@ -580,7 +573,6 @@ def test_optimize_interface_reanchor_and_early_stop_on_no_improvement(
         protocol="single_frame",
         phase2_config=Phase2Config(max_min_iter=5),
         output_dir=tmp_path / "reanchor_out",
-        gam="none",
         device="cpu",
     )
     res_reanchor = optimize_interface(
@@ -622,7 +614,6 @@ def test_optimize_interface_reanchor_and_early_stop_on_no_improvement(
         improvement_margin=0.0,
         protocol="single_frame",
         phase2_config=Phase2Config(max_min_iter=5),
-        gam="none",
         device="cpu",
     )
     res_stop = optimize_interface(spec, cfg_stop, proposal_generator=SingleStepProposer())
@@ -705,7 +696,6 @@ def test_optimize_interface_two_stage_epistasis_scores_pairs_and_filters_liabili
             exclude_n_glycan_motif=True,
         ),
         protocol="single_frame",
-        gam="none",
         device="cpu",
     )
     result = optimize_interface(spec, cfg)
@@ -726,9 +716,8 @@ def test_optimize_interface_two_stage_epistasis_scores_pairs_and_filters_liabili
     assert len(result.best_lead.cumulative_mutations.mutations) == 2
 
 
-def test_optimize_interface_gam_fallback_warns_once_and_gam_model_sets_scoring_metric(
+def test_optimize_interface_default_raw_scoring_metric_without_output_dir(
     mini_interface_pdb: Path,
-    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import boundry.workflows.optimize as optimize_module
@@ -763,76 +752,24 @@ def test_optimize_interface_gam_fallback_warns_once_and_gam_model_sets_scoring_m
 
     monkeypatch.setattr(optimize_module, "score_phase2_ensemble", _mock_score)
 
-    caplog.clear()
-    with (
-        caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"),
-        warnings.catch_warnings(record=True) as py_warnings,
-    ):
-        warnings.simplefilter("always")
-        res_auto = optimize_interface(
-            spec,
-            OptimizeConfig(
-                rounds=2,
-                beam_width=1,
-                protocol="single_frame",
-                phase2_config=Phase2Config(max_min_iter=5),
-                gam="auto",
-                device="cpu",
-            ),
-            proposal_generator=TwoRoundProposer(),
-        )
-
-    assert res_auto.scoring_metric == "ddg_raw"
-    assert res_auto.best_lead.round_idx == 2
-    assert res_auto.round_history_parquet_path is None
-    assert res_auto.round_history_csv_path is None
-    assert res_auto.summary_json_path is None
-    gam_warnings = [
-        rec
-        for rec in caplog.records
-        if rec.name == "boundry.scoring.gam" and rec.levelno == logging.WARNING
-    ]
-    assert len(gam_warnings) == 1
-    assert [w for w in py_warnings if "boundry" in str(getattr(w, "filename", ""))] == []
-
-    # Explicit GamModel activates ddg_gam scoring_metric and emits zero warnings.
-    gam_model = GamModel(
-        schema_version="1.0",
-        protocol_id="single_frame",
-        split="ab_bind",
-        feature_set="interface_only",
-        intercept=-0.5,
-        features=(
-            SplineFeatureModel(
-                name="fa_ljatr",
-                source="interface",
-                knots=(-5.0, 5.0),
-                clamp_min=-5.0,
-                clamp_max=5.0,
-                basis_means=(0.0,),
-                coef=(2.0,),
-            ),
+    res = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=2,
+            beam_width=1,
+            protocol="single_frame",
+            phase2_config=Phase2Config(max_min_iter=5),
+            device="cpu",
         ),
+        proposal_generator=TwoRoundProposer(),
     )
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="boundry.scoring.gam"):
-        res_gam = optimize_interface(
-            spec,
-            OptimizeConfig(
-                rounds=1,
-                beam_width=1,
-                protocol="single_frame",
-                phase2_config=Phase2Config(max_min_iter=5),
-                gam=gam_model,
-                device="cpu",
-            ),
-            proposal_generator=TwoRoundProposer(),
-        )
 
-    assert res_gam.scoring_metric == "ddg_gam"
-    assert res_gam.best_lead.ddg_gam == pytest.approx(-2.5)
-    assert res_gam.best_lead.cumulative_ddg == pytest.approx(-2.5)
-    assert [rec for rec in caplog.records if rec.name == "boundry.scoring.gam"] == []
+    assert res.scoring_metric == "ddg_raw"
+    assert res.best_lead.round_idx == 2
+    assert res.best_lead.cumulative_ddg == pytest.approx(-2.0)
+    assert res.round_history_parquet_path is None
+    assert res.round_history_csv_path is None
+    assert res.summary_json_path is None
 
 
 def test_optimize_interface_lazy_pyarrow_missing_raises_runtime_error(
@@ -884,9 +821,9 @@ def test_optimize_interface_lazy_pyarrow_missing_raises_runtime_error(
             OptimizeConfig(
                 rounds=1,
                 beam_width=1,
+                protocol="single_frame",
                 output_dir=tmp_path / "no_pyarrow_out",
                 phase2_config=Phase2Config(max_min_iter=5),
-                gam="none",
                 device="cpu",
             ),
             proposal_generator=OneProposer(),
@@ -978,9 +915,9 @@ def test_optimize_interface_medoid_frame_materialization(
             rounds=1,
             beam_width=1,
             lead_materialization="medoid_frame",
+            protocol="single_frame",
             output_dir=out_dir,
             phase2_config=Phase2Config(max_min_iter=5),
-            gam="none",
             device="cpu",
         ),
         proposal_generator=OneProposer(),
@@ -1066,7 +1003,6 @@ def test_optimize_interface_rejects_duplicate_target_residue_in_programmatic_pro
                 rounds=1,
                 beam_width=1,
                 protocol="single_frame",
-                gam="none",
                 device="cpu",
             ),
             proposal_generator=DuplicateResidueProposer(),
@@ -1117,7 +1053,6 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
             output_dir=None,
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
-            gam="none",
             device="cpu",
         ),
         proposal_generator=MultiRoundProposer(),
@@ -1174,7 +1109,6 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
             output_dir=None,
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
-            gam="none",
             device="cpu",
         ),
         proposal_generator=MultiRoundProposer(),
@@ -1221,7 +1155,6 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
             output_dir=None,
             protocol="single_frame",
             phase2_config=Phase2Config(max_min_iter=5),
-            gam="none",
             device="cpu",
         ),
         proposal_generator=MultiRoundProposer(),

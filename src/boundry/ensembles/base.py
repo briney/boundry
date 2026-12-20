@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -126,8 +127,8 @@ class OpenMMMdConfig:
     temperature_kelvin: float = 300.0
     friction_per_ps: float = 1.0
     timestep_fs: float | None = None
-    equilibration_steps: int = 500_000
-    production_steps: int = 5_000_000
+    equilibration_steps: int | None = None
+    production_steps: int | None = None
     active_region_radius_angstrom: float = 12.0
     restraint_k_kcal_mol_a2: float = 5.0
     restraint_flat_bottom_angstrom: float = 0.5
@@ -158,15 +159,19 @@ class OpenMMMdConfig:
                 "timestep_fs",
                 _validate_float(self.timestep_fs, "timestep_fs", strictly_positive=True),
             )
+        default_eq_steps = 200_000 if self.solvent == "gbn2" else 100_000
+        default_prod_steps = 1_000_000 if self.solvent == "gbn2" else 500_000
+        eq_steps = default_eq_steps if self.equilibration_steps is None else self.equilibration_steps
+        prod_steps = default_prod_steps if self.production_steps is None else self.production_steps
         object.__setattr__(
             self,
             "equilibration_steps",
-            _validate_int(self.equilibration_steps, "equilibration_steps", min_val=0),
+            _validate_int(eq_steps, "equilibration_steps", min_val=0),
         )
         object.__setattr__(
             self,
             "production_steps",
-            _validate_int(self.production_steps, "production_steps", min_val=1),
+            _validate_int(prod_steps, "production_steps", min_val=1),
         )
         object.__setattr__(
             self,
@@ -479,6 +484,11 @@ _CONFIG_CLASSES = (
     OpenMMMdFastRelaxConfig,
 )
 
+RuntimeMode = Literal["fast", "default", "accurate"]
+VALID_RUNTIME_MODES: tuple[RuntimeMode, ...] = ("fast", "default", "accurate")
+
+_SAFE_PROTOCOL_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+
 _PRESET_ALIASES: tuple[str, ...] = (
     "single_frame",
     "openmm_md",
@@ -504,7 +514,11 @@ def _preset_from_alias(alias: str) -> ProtocolConfig:
     if key in ("openmm_md", "a-gbn2"):
         return OpenMMMdConfig(solvent="gbn2")
     if key == "a-tip3p":
-        return OpenMMMdConfig(solvent="tip3pfb")
+        return OpenMMMdConfig(
+            solvent="tip3pfb",
+            equilibration_steps=100_000,
+            production_steps=500_000,
+        )
     if key == "tmol_backrub":
         return TmolBackrubConfig()
     if key == "b-35k":
@@ -520,7 +534,13 @@ def _preset_from_alias(alias: str) -> ProtocolConfig:
     if key in ("openmm_md_fastrelax", "d-gbn2"):
         return OpenMMMdFastRelaxConfig(md_config=OpenMMMdConfig(solvent="gbn2"))
     if key == "d-tip3p":
-        return OpenMMMdFastRelaxConfig(md_config=OpenMMMdConfig(solvent="tip3pfb"))
+        return OpenMMMdFastRelaxConfig(
+            md_config=OpenMMMdConfig(
+                solvent="tip3pfb",
+                equilibration_steps=100_000,
+                production_steps=500_000,
+            )
+        )
     raise ValidationError(
         f"Unknown ensemble protocol '{alias}'.",
         hint=f"Supported protocols and presets: {', '.join(_PRESET_ALIASES)}.",
@@ -556,6 +576,58 @@ def parse_protocol_config(
         updated_md = replace(cfg.md_config, **overrides)
         return replace(cfg, md_config=updated_md)
     return replace(cfg, **overrides)
+
+
+def _canonical_id_from_config(cfg: ProtocolConfig) -> str:
+    if isinstance(cfg, SingleFrameConfig):
+        return "single_frame"
+    if isinstance(cfg, OpenMMMdConfig):
+        return "A-gbn2" if cfg.solvent == "gbn2" else "A-tip3p"
+    if isinstance(cfg, TmolBackrubConfig):
+        if cfg.sampler == "mala":
+            return "B-mala"
+        if cfg.num_steps == 35_000:
+            return "B-35k"
+        if cfg.num_steps == 10_000:
+            return "B-short"
+        return "tmol_backrub"
+    if isinstance(cfg, TmolFastRelaxConfig):
+        return "C-pre" if cfg.mode == "pre" else "C-post"
+    if isinstance(cfg, OpenMMMdFastRelaxConfig):
+        return "D-gbn2" if cfg.md_config.solvent == "gbn2" else "D-tip3p"
+    raise TypeError(f"Unsupported protocol config type: {type(cfg).__name__}.")
+
+
+def canonical_protocol_id(protocol: ProtocolConfig | str) -> str:
+    """Map a ProtocolConfig or preset/custom protocol name to its canonical identifier."""
+    if isinstance(protocol, _CONFIG_CLASSES):
+        return _canonical_id_from_config(protocol)
+    if not isinstance(protocol, str):
+        raise TypeError(
+            f"protocol must be a ProtocolConfig or str, got {type(protocol).__name__}."
+        )
+    cleaned = protocol.strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValidationError(
+            f"Invalid protocol_id {protocol!r}.",
+            hint=(
+                "Use a known protocol preset (e.g., 'A-gbn2', 'B-35k', 'C-pre', 'D-gbn2') "
+                "or a safe alphanumeric/hyphen/underscore identifier."
+            ),
+        )
+    try:
+        parsed_cfg = parse_protocol_config(cleaned)
+    except ValidationError:
+        if _SAFE_PROTOCOL_ID_RE.fullmatch(cleaned) is None:
+            raise ValidationError(
+                f"Invalid protocol_id {protocol!r}.",
+                hint=(
+                    "Use a non-empty alphanumeric/hyphen/underscore identifier for protocol_id "
+                    "without '/', '\\', or '..'."
+                ),
+            ) from None
+        return cleaned
+    return _canonical_id_from_config(parsed_cfg)
 
 
 def _partner_heavy_coords_and_blocks(

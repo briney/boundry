@@ -1,8 +1,8 @@
 # Boundry JSON, CSV, and Parquet/Arrow Schemas
 
-When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receives any warnings or structured error JSON.
+When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receives any warnings or structured error JSON. All energy fields are reported directly in raw `tmol` `beta2016` Rosetta Energy Units (REU); as an empirical rule of thumb when comparing against experimental `kcal/mol` on antibody-antigen benchmarks, `1 REU ~ 0.43 kcal/mol`.
 
-## `RuntimeInfo` (`boundry runtime --json`)
+## `RuntimeInfo` (`boundry doctor --json`)
 
 ```json
 {
@@ -22,7 +22,7 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 - `sm_arch`: CUDA SM architecture string (e.g., `"sm_89"`), or `null` on CPU.
 - `has_tmol_cuda`: Whether the active `tmol` installation includes compiled CUDA kernels.
 
-## `PreflightReport` (`boundry score --check --json`)
+## `PreflightReport` (`boundry score <structure> --check --json`)
 
 ```json
 {
@@ -36,9 +36,9 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 }
 ```
 
-## `DdGResult` List (`boundry score --json`)
+## `DdGResult` List (`boundry score <structure> --json`)
 
-`boundry score --json` emits a JSON array of `DdGResult` objects in input order:
+`boundry score <structure> --json` emits a JSON array of `DdGResult` objects in input order:
 
 ```json
 [
@@ -57,7 +57,6 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
       ]
     },
     "ddg_raw": -1.42,
-    "ddg_gam": null,
     "ddg_stability_raw": 0.35,
     "ddg_std": 0.0,
     "ddg_sem": 0.0,
@@ -76,7 +75,6 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 ```
 
 - `ddg_raw`: Mean interface binding ddG in REU (`dG_bind(mut) - dG_bind(wt)`). Negative values indicate predicted affinity improvement.
-- `ddg_gam`: Calibrated ddG prediction when a GAM model is resolved via `--gam`, or `null` when disabled (`--gam none`) or when no packaged GAM exists for the protocol/split.
 - `ddg_stability_raw`: Mean unbound monomer stability delta in REU (`E_unbound(mut) - E_unbound(wt)`).
 - `per_term_interface_deltas`: Per-term mean interface deltas excluding strictly intra-molecular/1-body terms and `constraint`.
 - `per_term_stability_deltas`: Per-term mean unbound stability deltas across all score types excluding `constraint`.
@@ -143,7 +141,6 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
     "incremental_ddg": -1.42,
     "ranking_score": -1.42,
     "ddg_raw": -1.42,
-    "ddg_gam": null,
     "ddg_stability_raw": 0.35,
     "ddg_std": 0.0,
     "ddg_sem": 0.0,
@@ -165,11 +162,11 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 ```
 
 - `BeamLead.structure_path`: Path to the materialized PDB when `--output-dir` is set (or the Round-0 input structure when `round_idx == 0`), or `null` for unpersisted mutated leads when `--output-dir` is omitted.
-- `scoring_metric`: `"ddg_gam"` when a GAM model is active, else `"ddg_raw"`.
-- `round_history.parquet` / `round_history.csv` (`CandidateRecord` columns):
-  `round_idx`, `parent_lead_id`, `incremental_mutations`, `cumulative_mutations`, `ddg_raw`, `ddg_gam`, `ddg_stability_raw`, `ddg_std`, `ddg_sem`, `ddg_median`, `incremental_objective`, `cumulative_ddg`, `ranking_score`, `passed_stability`, `selected_for_beam`.
+- `scoring_metric`: Always `"ddg_raw"` (raw `tmol` `beta2016` REU).
+- `round_history.parquet` / `round_history.csv` (14 `CandidateRecord` columns):
+  `round_idx`, `parent_lead_id`, `incremental_mutations`, `cumulative_mutations`, `ddg_raw`, `ddg_stability_raw`, `ddg_std`, `ddg_sem`, `ddg_median`, `incremental_objective`, `cumulative_ddg`, `ranking_score`, `passed_stability`, `selected_for_beam`.
 
-## `OracleShardPreflight` (`boundry oracle-dataset --check --json`)
+## `OracleShardPreflight` (`boundry score <manifest> --check --json`)
 
 ```json
 {
@@ -177,14 +174,14 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
   "total_complexes": 40,
   "shard_complexes": 10,
   "estimated_shard_mutations": 3800,
-  "protocol_id": "C-pre",
-  "num_frames": 10,
+  "protocol_id": "default",
+  "num_frames": 30,
   "shard_index": 0,
   "num_shards": 4
 }
 ```
 
-## `OracleShardSummary` (`boundry oracle-dataset --json` / `shard_<i>_summary.json`)
+## `OracleShardSummary` (`boundry score <manifest> --json` / `shard_<i>_summary.json`)
 
 ```json
 {
@@ -202,21 +199,20 @@ When `--json` is passed, `stdout` receives strict UTF-8 JSON and `stderr` receiv
 }
 ```
 
-## Mode 3 Oracle Parquet/Arrow Schema (`build_oracle_arrow_schema` / `ORACLE_COLUMN_NAMES`)
+## Parquet/Arrow Schema (`build_oracle_arrow_schema` / `ORACLE_COLUMN_NAMES`)
 
-Each `parts/part_<complex_id>.parquet` and consolidated `shard_<shard_index>_of_<num_shards>.parquet` file uses schema version `"1.0"` with 17 canonical Arrow columns:
+Each `parts/part_<complex_id>.parquet`, consolidated `shard_<shard_index>_of_<num_shards>.parquet`, and single-structure `--output results.parquet` file uses schema version `"2.0"` with 16 non-null canonical Arrow columns:
 
 - `complex_id`: `string` (non-null)
 - `structure_path`: `string` (non-null)
 - `paratope_chains`: `list<string>` (non-null)
 - `antigen_chains`: `list<string>` (non-null)
 - `protocol_id`: `string` (non-null)
-- `num_frames`: `int32` (non-null)
+- `num_frames`: `int32` (non-null; exact frames scored for this row)
 - `mutations`: `string` (non-null)
 - `mutation_list`: `list<string>` (non-null)
 - `num_mutations`: `int32` (non-null)
 - `ddg_raw`: `float64` (non-null)
-- `ddg_gam`: `float64` (nullable)
 - `ddg_stability_raw`: `float64` (non-null)
 - `ddg_std`: `float64` (non-null)
 - `ddg_sem`: `float64` (non-null)
@@ -259,13 +255,9 @@ Each `parts/part_<complex_id>.parquet` and consolidated `shard_<shard_index>_of_
 
 `summary.json` and `boundry benchmark summarize --json` emit:
 
-- `rows`: All `ProtocolLeaderboardRow` entries across splits, protocols, frame counts, and scoring heads (`raw`, `gam_interface`, `gam_interface_stability`), with `overall` metrics, `stratified` (`overall`, `single_point`, `multi_point`, `small_to_large`, `affinity_improving`), `throughput`, and `on_pareto_frontier`.
+- `rows`: All `ProtocolLeaderboardRow` entries across splits, protocols, and frame counts (`scoring_head == "raw"`), with `overall` metrics, `stratified` (`overall`, `single_point`, `multi_point`, `small_to_large`, `affinity_improving`), `throughput`, and `on_pareto_frontier`.
 - `pareto_rows`: Per-split non-dominated rows minimizing `warm_100_seconds_per_mutation` and maximizing `per_complex_mean_pearson_r`.
-- `leaderboard_md_path`, `leaderboard_csv_path`, `predictions_csv_path`, `summary_json_path`, `exported_gam_paths`.
-
-## `GamModel` JSON Artifact (`--gam <path>` / `--export-gam-dir`)
-
-Each exported GAM JSON file (`schema_version: "1.0"`) stores `protocol_id`, `split`, `feature_set` (`"interface_only"` or `"interface_plus_stability"`), `intercept`, per-term spline `features` (`name`, `source`, `knots`, `clamp_min`, `clamp_max`, `basis_means`, `coef`, `monotone_increasing`), and `training_metadata` (`n_observations`, `n_clusters`, `ridge_alpha`, `shrink_alpha`, `parent_protocol_id`, `parent_split`, `outer_folds`, `oof_rmse`).
+- `leaderboard_md_path`, `leaderboard_csv_path`, `predictions_csv_path`, `summary_json_path`.
 
 ## `BoundryError` (`stderr` with `--json`)
 
@@ -283,9 +275,11 @@ Each exported GAM JSON file (`schema_version: "1.0"`) stores `protocol_id`, `spl
 
 ## CSV Outputs
 
-- **`boundry score --output results.csv`**:
-  `mutations,label,ddg_raw,ddg_gam,ddg_stability_raw,ddg_std,ddg_sem,ddg_median,n_frames,per_frame_ddg,per_term_interface_deltas,per_term_stability_deltas`
+- **`boundry score <structure> --output results.csv`**:
+  `mutations,label,ddg_raw,ddg_stability_raw,ddg_std,ddg_sem,ddg_median,n_frames,per_frame_ddg,per_term_interface_deltas,per_term_stability_deltas`
+- **`boundry score <manifest> --output results.csv`**:
+  `complex_id,structure_path,paratope_chains,antigen_chains,protocol_id,num_frames,mutations,mutation_list,num_mutations,ddg_raw,ddg_stability_raw,ddg_std,ddg_sem,ddg_median,per_term_interface_deltas,per_term_stability_deltas`
 - **`leaderboard.csv`**:
   `split,protocol_label,num_frames,scoring_head,on_pareto_frontier,num_mutations,num_complexes,num_evaluated_complexes,per_complex_mean_pearson_r,per_complex_mean_spearman_rho,global_pearson_r,global_spearman_rho,mae,rmse,stabilizing_auroc,precision_at_top_10pct,total_phase1_seconds,total_phase2_seconds,cold_seconds_per_mutation,warm_100_seconds_per_mutation,warm_1000_seconds_per_mutation`
 - **`predictions.csv`**:
-  `split,protocol_label,protocol_id,num_frames,complex_key,entry_id,pdb_id,cluster_id,ddg_exp,is_censored,is_single_point,is_multi_point,is_small_to_large,is_affinity_improving,ddg_raw,ddg_stability_raw,ddg_std,ddg_sem,ddg_median,ddg_gam_interface,ddg_gam_interface_stability,gam_outer_fold`
+  `split,protocol_label,protocol_id,num_frames,complex_key,entry_id,pdb_id,cluster_id,ddg_exp,is_censored,is_single_point,is_multi_point,is_small_to_large,is_affinity_improving,ddg_raw,ddg_stability_raw,ddg_std,ddg_sem,ddg_median`

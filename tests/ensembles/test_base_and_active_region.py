@@ -186,22 +186,35 @@ def _atom(
     )
 
 
+def _backbone_residue(
+    x: float,
+    chain: str,
+    resseq: int,
+    res_name: str = "ALA",
+) -> list[struc.Atom]:
+    return [
+        _atom([x, -1.2, 0.0], chain, resseq, res_name, atom_name="N", element="N"),
+        _atom([x, 0.0, 0.0], chain, resseq, res_name, atom_name="CA", element="C"),
+        _atom([x, 1.2, 0.0], chain, resseq, res_name, atom_name="C", element="C"),
+    ]
+
+
 def test_resolve_interface_active_region_12a_and_explicit_residues(
     tmp_path: Path,
     mini_interface_with_hetatm_pdb: Path,
 ):
     # 1. Synthetic PDB verifying exact 12.0 A heavy-atom contact across polymer + HETATM.
     atoms = [
-        # Paratope H:1 (at origin) and H:2 (distal at x=50)
-        _atom([0.0, 0.0, 0.0], "H", 1, "ALA", atom_name="CA", element="C"),
-        _atom([50.0, 0.0, 0.0], "H", 2, "ALA", atom_name="CA", element="C"),
+        # Paratope H:1 (at x=0) and H:2 (distal at x=50)
+        *_backbone_residue(0.0, "H", 1),
+        *_backbone_residue(50.0, "H", 2),
         # Antigen A:1 at 10.0 A (IN), A:2 at 12.01 A (OUT), A:3 at exact 12.0 A (IN),
-        # A:4 with H at 11.5 A and heavy C at 12.5 A (OUT -> heavy atoms only),
+        # A:4 with H at 11.5 A and heavy N/CA/C at 12.5 A (OUT -> heavy atoms only),
         # A:301 NAG HETATM at 11.5 A (IN with HetatmPolicy.PRESERVE).
-        _atom([10.0, 0.0, 0.0], "A", 1, "ALA", atom_name="CA", element="C"),
-        _atom([12.01, 0.0, 0.0], "A", 2, "ALA", atom_name="CA", element="C"),
-        _atom([12.0, 0.0, 0.0], "A", 3, "ALA", atom_name="CA", element="C"),
-        _atom([12.5, 0.0, 0.0], "A", 4, "ALA", atom_name="CA", element="C"),
+        *_backbone_residue(10.0, "A", 1),
+        *_backbone_residue(12.01, "A", 2),
+        *_backbone_residue(12.0, "A", 3),
+        *_backbone_residue(12.5, "A", 4),
         _atom([11.5, 0.0, 0.0], "A", 4, "ALA", atom_name="HA", element="H"),
         _atom([11.5, 0.0, 0.0], "A", 301, "NAG", atom_name="C1", element="C", hetero=True),
     ]
