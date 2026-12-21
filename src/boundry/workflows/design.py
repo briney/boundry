@@ -17,6 +17,7 @@ import numpy as np
 import tmol
 import torch
 from biotite.structure.error import BadStructureError
+from biotite.structure.io import pdbx
 from biotite.structure.io.pdb import PDBFile
 
 from boundry.core.errors import InterfaceChainBreakError, ValidationError
@@ -748,7 +749,7 @@ def pose_to_atom_array_preserving_numbering(
         rid = prepared.numbering_map.to_residue_id(b_idx)
         offset = int(offsets[b_idx])
         is_hetero = not bool(prepared.is_polymer[b_idx])
-        res_name = str(bt.name3).strip().upper()
+        res_name = prepared.block_types[b_idx] if is_hetero else str(bt.name3).strip().upper()
 
         virtual_names = frozenset(getattr(bt.properties, "virtual", ()) or ())
 
@@ -820,6 +821,50 @@ def _write_pdb_atomically(atom_array: struc.AtomArray, output_path: Path) -> Pat
     except BadStructureError as exc:
         tmp_path.unlink(missing_ok=True)
         raise _pdb_export_validation_error(output_path, exc) from exc
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return output_path
+
+
+def _cif_export_validation_error(output_path: Path, exc: Exception) -> ValidationError:
+    return ValidationError(
+        f"Cannot write mmCIF file '{output_path}': {exc}",
+        hint=(
+            "Verify that structure annotations and coordinates are finite and valid "
+            "for mmCIF serialization."
+        ),
+    )
+
+
+def _write_cif_atomically(atom_array: struc.AtomArray, output_path: Path) -> Path:
+    if atom_array.array_length() > 0 and not bool(np.all(np.isfinite(atom_array.coord))):
+        raise ValidationError(
+            f"Cannot write mmCIF file '{output_path}': coordinates contain non-finite values.",
+            hint="Ensure all atomic coordinates are finite before mmCIF export.",
+        )
+    cif_file = pdbx.CIFFile()
+    try:
+        pdbx.set_structure(cif_file, atom_array)
+    except (BadStructureError, ValueError) as exc:
+        raise _cif_export_validation_error(output_path, exc) from exc
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.stem}.",
+        suffix=".tmp",
+        dir=output_path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            cif_file.write(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, output_path)
+    except (BadStructureError, ValueError) as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise _cif_export_validation_error(output_path, exc) from exc
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -933,6 +978,7 @@ def materialize_lead_pdb(
             heavy_block_idx=atom_block_idx[0, heavy_mask_0],
             target_block_indices=target_block_indices,
             radius_angstrom=config.shell_radius,
+            covalent_links=prepared.covalent_links,
         )
 
         n_blocks = int(start_ps.max_n_blocks)
@@ -1014,4 +1060,6 @@ def materialize_lead_pdb(
         final_ps = start_ps
 
     atom_array = pose_to_atom_array_preserving_numbering(final_ps, prepared)
+    if out_path.suffix.lower() in {".cif", ".mmcif"}:
+        return _write_cif_atomically(atom_array, out_path)
     return _write_pdb_atomically(atom_array, out_path)

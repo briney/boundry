@@ -3,15 +3,20 @@ from __future__ import annotations
 import builtins
 import csv
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import biotite.structure as struc
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
 import torch
+from biotite.structure import info as struc_info
+from biotite.structure.io import pdbx
+from biotite.structure.io.pdb import PDBFile
 
 from boundry.core.errors import (
     RuntimeEnvironmentError,
@@ -22,6 +27,7 @@ from boundry.core.prep import _residue_spans, prepare_complex
 from boundry.core.types import (
     ComplexSpec,
     DdGResult,
+    HetatmPolicy,
     Mutation,
     MutationSet,
     ResidueId,
@@ -1250,5 +1256,293 @@ def test_optimize_interface_preserves_round0_artificial_cut_indices_across_round
     assert len(seen_cut_rids_by_call) == 2
     assert seen_cut_rids_by_call[0] == expected_cut_rids
     assert seen_cut_rids_by_call[1] == expected_cut_rids
+
+
+def _rotation_aligning_vectors(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    a = np.asarray(src, dtype=np.float64)
+    b = np.asarray(dst, dtype=np.float64)
+    a = a / np.linalg.norm(a)
+    b = b / np.linalg.norm(b)
+    v = np.cross(a, b)
+    c = float(np.dot(a, b))
+    s = float(np.linalg.norm(v))
+    if s < 1e-10:
+        if c > 0.0:
+            return np.eye(3, dtype=np.float64)
+        axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(a[0])) > 0.9:
+            axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        u = np.cross(a, axis)
+        u = u / np.linalg.norm(u)
+        return 2.0 * np.outer(u, u) - np.eye(3, dtype=np.float64)
+    vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+
+
+def _make_peptide_chain_with_asns(
+    chain: str,
+    asn_positions: set[int],
+    n_residues: int,
+    *,
+    offset: tuple[float, float, float],
+) -> struc.AtomArray:
+    unit_pair = (
+        (
+            ("N", (0.000, 0.000, 0.000), "N"),
+            ("CA", (1.458, 0.000, 0.000), "C"),
+            ("C", (2.009, 1.420, 0.000), "C"),
+            ("O", (1.540, 2.278, -0.748), "O"),
+            ("CB", (1.980, -0.754, -1.207), "C"),
+        ),
+        (
+            ("N", (3.007, 1.662, 0.843), "N"),
+            ("CA", (3.624, 2.980, 0.942), "C"),
+            ("C", (5.143, 2.875, 0.976), "C"),
+            ("O", (5.702, 2.041, 1.688), "O"),
+            ("CB", (3.115, 3.717, 2.182), "C"),
+        ),
+    )
+    dv = np.array([5.807, 3.727, 0.202], dtype=np.float64)
+    off = np.asarray(offset, dtype=np.float64)
+    atoms: list[struc.Atom] = []
+    for idx in range(n_residues):
+        resseq = idx + 1
+        is_asn = resseq in asn_positions
+        rname = "ASN" if is_asn else "ALA"
+        base_coords: dict[str, np.ndarray] = {}
+        for aname, xyz, elem in unit_pair[idx % 2]:
+            pt = off + np.asarray(xyz, dtype=np.float64) + (idx // 2) * dv
+            base_coords[aname] = pt
+            atoms.append(
+                struc.Atom(
+                    pt,
+                    chain_id=chain,
+                    res_id=resseq,
+                    ins_code="",
+                    res_name=rname,
+                    atom_name=aname,
+                    element=elem,
+                    hetero=False,
+                )
+            )
+        if is_asn:
+            ca = base_coords["CA"]
+            cb = base_coords["CB"]
+            sc_dir = cb - ca
+            sc_dir = sc_dir / np.linalg.norm(sc_dir)
+            perp = np.cross(sc_dir, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            if np.linalg.norm(perp) < 1e-6:
+                perp = np.cross(sc_dir, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+            perp /= np.linalg.norm(perp)
+            cg = cb + sc_dir * 1.52
+            od1 = cg + sc_dir * 0.60 - perp * 1.08
+            nd2 = cg + sc_dir * 0.65 + perp * 1.15
+            for aname, pt, elem in (("CG", cg, "C"), ("OD1", od1, "O"), ("ND2", nd2, "N")):
+                atoms.append(
+                    struc.Atom(
+                        pt,
+                        chain_id=chain,
+                        res_id=resseq,
+                        ins_code="",
+                        res_name="ASN",
+                        atom_name=aname,
+                        element=elem,
+                        hetero=False,
+                    )
+                )
+    return struc.array(atoms)
+
+
+def _place_linked_nag(
+    chain: str,
+    resseq: int,
+    anchor_xyz: np.ndarray,
+    direction: np.ndarray,
+) -> struc.AtomArray:
+    sugar = struc_info.residue("NAG").copy()
+    sugar = sugar[~np.isin(sugar.element, ("H", "D"))]
+    coords = np.asarray(sugar.coord, dtype=np.float64)
+    c_idx = int(np.flatnonzero(sugar.atom_name == "C1")[0])
+    o_idx = int(np.flatnonzero(sugar.atom_name == "O1")[0])
+    rot = _rotation_aligning_vectors(coords[c_idx] - coords[o_idx], direction)
+    dir_unit = np.asarray(direction, dtype=np.float64)
+    dir_unit = dir_unit / np.linalg.norm(dir_unit)
+    rotated = (coords - coords[c_idx]) @ rot.T + (np.asarray(anchor_xyz, dtype=np.float64) + dir_unit * 1.44)
+    sugar.coord = rotated.astype(np.float32)
+    sugar = sugar[sugar.atom_name != "O1"]
+    sugar.chain_id[:] = chain
+    sugar.res_id[:] = resseq
+    sugar.ins_code[:] = ""
+    sugar.res_name[:] = "NAG"
+    sugar.hetero[:] = True
+    return sugar
+
+
+def test_optimize_auto_switches_to_cif_for_multichar_chains_and_4char_ligands(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    # Part A: mmCIF complex with paratope=("HL",), antigen=("A",), covalent glycan NAG on
+    # chain "AA" bonded to glycosylated paratope ASN HL:2, plus a CA metal ion on A adjacent
+    # to designable position HL:3.
+    chain_hl = _make_peptide_chain_with_asns("HL", {2}, 3, offset=(0.0, 0.0, 5.2))
+    chain_a = _make_peptide_chain_with_asns("A", set(), 3, offset=(0.0, 0.0, 0.0))
+    nd2_hl2 = np.asarray(
+        chain_hl.coord[(chain_hl.res_id == 2) & (chain_hl.atom_name == "ND2")][0],
+        dtype=np.float64,
+    )
+    cg_hl2 = np.asarray(
+        chain_hl.coord[(chain_hl.res_id == 2) & (chain_hl.atom_name == "CG")][0],
+        dtype=np.float64,
+    )
+    nag_aa = _place_linked_nag("AA", 101, anchor_xyz=nd2_hl2, direction=nd2_hl2 - cg_hl2)
+    hl3_cb = np.asarray(
+        chain_hl.coord[(chain_hl.res_id == 3) & (chain_hl.atom_name == "CB")][0],
+        dtype=np.float64,
+    )
+    ca_ion = struc.array(
+        [
+            struc.Atom(
+                (hl3_cb + np.array([0.0, 0.0, -2.8], dtype=np.float64)).astype(np.float32),
+                chain_id="A",
+                res_id=401,
+                ins_code="",
+                res_name="CA",
+                atom_name="CA",
+                element="CA",
+                hetero=True,
+            )
+        ]
+    )
+
+    cif_path = tmp_path / "hl_aa_glycan_ca.cif"
+    cif_file = pdbx.CIFFile()
+    pdbx.set_structure(cif_file, struc.concatenate([chain_hl, chain_a, ca_ion, nag_aa]))
+    cif_file.write(cif_path)
+
+    spec = ComplexSpec(
+        structure_path=cif_path,
+        paratope_chains=("HL",),
+        antigen_chains=("A",),
+        crop_mode="chains",
+    )
+    opt_dir = tmp_path / "opt_multichar_out"
+    cfg = OptimizeConfig(
+        allowed_amino_acids=("ALA", "VAL", "TYR"),
+        rounds=2,
+        beam_width=1,
+        require_improvement=False,
+        mode="fast",
+        hetatm_policy=HetatmPolicy.PRESERVE,
+        output_dir=opt_dir,
+        phase2_config=Phase2Config(max_min_iter=5, seed=0),
+        device="cpu",
+    )
+
+    # Spy on group_mutations_by_shell during check_optimize to confirm covalent_links wiring.
+    seen_covalent_links: list[tuple[Any, ...]] = []
+    orig_group = optimize_module.group_mutations_by_shell
+
+    def _spy_group(*args: Any, **kwargs: Any) -> Any:
+        seen_covalent_links.append(tuple(kwargs.get("covalent_links", ())))
+        return orig_group(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(optimize_module, "group_mutations_by_shell", _spy_group)
+        report = check_optimize(spec, cfg)
+
+    assert "HL:2" not in report.designable_positions
+    assert "HL:3" in report.designable_positions
+    assert len(seen_covalent_links) == 1
+    assert any(link.link_type == "glycosidic" for link in seen_covalent_links[0])
+
+    result = optimize_interface(spec, cfg)
+    assert result.halted_early is False
+    assert len(result.history.rounds) == 2
+
+    r1_cif = opt_dir / "round_1" / "lead_1.cif"
+    r1_pdb = opt_dir / "round_1" / "lead_1.pdb"
+    r2_cif = opt_dir / "round_2" / "lead_1.cif"
+    r2_pdb = opt_dir / "round_2" / "lead_1.pdb"
+    assert r1_cif.is_file() and not r1_pdb.exists()
+    assert r2_cif.is_file() and not r2_pdb.exists()
+    assert result.history.rounds[0].selected_leads[0].structure_path == r1_cif
+    assert result.best_lead.structure_path == r2_cif
+
+    reloaded_best = prepare_complex(
+        ComplexSpec(
+            structure_path=r2_cif,
+            paratope_chains=("HL",),
+            antigen_chains=("A",),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert ResidueId("AA", 101) in reloaded_best.numbering_map
+    assert reloaded_best.block_types[reloaded_best.numbering_map.to_index(ResidueId("AA", 101))] == "NAG"
+    assert reloaded_best.block_types[reloaded_best.numbering_map.to_index(ResidueId("A", 401))] == "CA"
+    assert any(link.link_type == "glycosidic" for link in reloaded_best.covalent_links)
+    for mut in result.best_lead.cumulative_mutations.mutations:
+        assert (
+            reloaded_best.block_types[reloaded_best.numbering_map.to_index(mut.residue_id)]
+            == mut.mut_block
+        )
+
+    # Part B: 1-character chains ("H", "A") with a 4-char ligand ("CYC6") must also auto-switch
+    # lead export to .cif (not .pdb).
+    base_arr = PDBFile.read(mini_interface_pdb).get_structure(model=1)
+    angles = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
+    center = np.array([-3.0, 5.0, 0.0], dtype=np.float64)
+    cyc_atoms = [
+        struc.Atom(
+            center
+            + np.array(
+                [1.54 * math.cos(float(ang)), 1.54 * math.sin(float(ang)), 0.2 * (1 if i % 2 else -1)],
+                dtype=np.float64,
+            ),
+            chain_id="A",
+            res_id=402,
+            ins_code="",
+            res_name="CYC6",
+            atom_name=f"C{i + 1}",
+            element="C",
+            hetero=True,
+        )
+        for i, ang in enumerate(angles)
+    ]
+    lig4_cif = tmp_path / "single_char_4char_lig.cif"
+    lig4_file = pdbx.CIFFile()
+    pdbx.set_structure(lig4_file, struc.concatenate([base_arr, struc.array(cyc_atoms)]))
+    lig4_file.write(lig4_cif)
+
+    lig4_out = tmp_path / "opt_4char_out"
+    res_4char = optimize_interface(
+        ComplexSpec(structure_path=lig4_cif, paratope_chains=("H",), antigen_chains=("A",)),
+        OptimizeConfig(
+            designable_positions=("H:3",),
+            allowed_amino_acids=("ALA", "TRP"),
+            rounds=1,
+            beam_width=1,
+            require_improvement=False,
+            protocol="single_frame",
+            hetatm_policy=HetatmPolicy.PRESERVE,
+            output_dir=lig4_out,
+            phase2_config=Phase2Config(max_min_iter=3, seed=0),
+            device="cpu",
+        ),
+    )
+    expected_4char_cif = lig4_out / "round_1" / "lead_1.cif"
+    assert res_4char.best_lead.structure_path == expected_4char_cif
+    assert expected_4char_cif.is_file()
+    assert not (lig4_out / "round_1" / "lead_1.pdb").exists()
+    reloaded_4char = prepare_complex(
+        ComplexSpec(structure_path=expected_4char_cif, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert reloaded_4char.block_types[reloaded_4char.numbering_map.to_index(ResidueId("A", 402))] == "CYC6"
+    assert reloaded_4char.block_types[reloaded_4char.numbering_map.to_index(ResidueId("H", 3))] == "TRP"
+
 
 
