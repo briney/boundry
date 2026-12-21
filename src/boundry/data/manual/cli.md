@@ -94,16 +94,16 @@ boundry score MANIFEST \
 - `--max-min-iter`: Maximum Phase-2 Cartesian L-BFGS iterations (default `200`).
 - `--max-poses-per-batch`: Positive integer override for `PoseStack` batch size.
 - `--cache-dir`: Optional directory for content-addressed `EnsembleCache` storage of Phase-1 wild-type `PoseStack` ensembles.
-- `--hetatm-policy`: `strict` (default), `warn_and_strip`, or `preserve`.
+- `--hetatm-policy`: `strict` (default, fails on non-water HETATMs within `5.0 A` of the opposing partner), `warn_and_strip`, or `preserve`. Under `preserve`: covalently linked `N`-/`O`-glycans (with automatic transitive partner inheritance across separate wwPDB oligosaccharide chain IDs), free reducing `GLYCAM_06j-1` oligosaccharides, and the 17 end-to-end supported monatomic structural metal/halide ions (`CA`, `CD`, `CO`, `CU`, `FE`, `FE2`, `HG`, `K`, `MG`, `MN`, `NA`, `NI`, `ZN`, `CL`, `BR`, `F`, `IOD`) are supported across all modes and protocols including `--mode accurate` and OpenMM MD; arbitrary non-GLYCAM organic ligands/cofactors are supported in pure-`tmol` modes (`--mode fast`, `--mode default`, `B`, `C`, `single_frame`) and fail fast during OpenMM preflight (Issue `#12` follow-up).
 - `--allow-interface-breaks`: Allow polymer chain breaks within the `8.0 A` active shell around a target mutation.
 - `--device`: Compute device (`cpu`, `cuda`, `cuda:<index>`).
 - `--seed`: Optional integer random seed override for Phase-1 sampling and Phase-2 packing/perturbation.
-- `--check`: Run fast CPU preflight validation without invoking `tmol` scoring kernels (validates OpenMM availability for `--mode accurate` / OpenMM protocols).
+- `--check`: Run fast CPU preflight validation without invoking `tmol` scoring kernels (validates OpenMM availability and, under `--hetatm-policy preserve`, pure-Python GLYCAM/ion support for `--mode accurate` / OpenMM protocols).
 - `--json`: Emit strict JSON to `stdout` (and structured `BoundryError` JSON to `stderr` on failure).
 
 ### Single-Structure Flags
 
-- `--paratope` / `--antigen`: Required comma-separated chain IDs (e.g., `--paratope H,L --antigen A`). Must not overlap. Rejected for manifest inputs.
+- `--paratope` / `--antigen`: Required comma-separated chain IDs (e.g., `--paratope H,L --antigen A`). Must not overlap. Separate-chain covalent `N`-/`O`-glycans attached to `--paratope` or `--antigen` inherit their host partner automatically (non-covalent free glycans or ligands on separate chains must be listed in `--paratope`/`--antigen` or cropped with `--crop-mode chains`). Rejected for manifest inputs.
 - `--mutations`: Inline mutation spec(s) or path to a newline-delimited mutation file (may be repeated). Mutually exclusive with `--scan`.
 - `--scan`: Single-structure saturation scan (`paratope_saturation` or `interface_saturation`). Mutually exclusive with `--mutations`.
 - `--positions` / `--design-radius`: Optional explicit residue IDs (requires `--scan`) and heavy-atom interface cutoff in Angstroms (default `6.0`) for saturation scanning.
@@ -147,6 +147,9 @@ boundry score complex.pdb --paratope H,L --antigen A --mutations mutations.txt -
 
 # Giant viral homotrimer cropped to 25 A around the antibody paratope
 boundry score trimer.cif --paratope H,L --antigen A,B,C --crop-radius 25.0 --mutations mutations.txt --mode accurate --json
+
+# Glycosylated or metal-stabilized complex (preserves separate-chain covalent glycans & structural ions)
+boundry score glycosylated.cif --paratope H,L --antigen A --hetatm-policy preserve --mutations H:G112W --mode accurate --json
 
 # Single structure paratope saturation scan
 boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation --mode fast --output scan.parquet --json
@@ -210,7 +213,7 @@ boundry optimize STRUCTURE \
 - Liability filters: `--exclude-unpaired-cys/--allow-unpaired-cys` (default exclude), `--exclude-n-glycan-motif/--allow-n-glycan-motif` (default exclude), `--exclude-pro-in-helix/--allow-pro-in-helix` (default allow).
 - `--mode` / `--funnel-fraction` / `--no-funnel` / `--protocol` / `--num-frames`: Same scoring-mode resolution as `boundry score` (defaults to `--mode default`). Under `--mode accurate`, Stage-2 promoted finalists rank ahead of unpromoted Stage-1 candidates without shifting physical REU scores.
 - `--crop-mode` / `--crop-radius`: Optional Round-0 structure cropping (`chains` default, `domains`, or `none`); passing `--crop-radius 25.0` implies `--crop-mode domains` for giant multi-domain antigens.
-- `--output-dir`: Persists materialized lead PDBs, `round_history.parquet`, `round_history.csv`, and `summary.json` (when omitted, returned mutated leads report `structure_path: null`).
+- `--output-dir`: Persists materialized lead structures (`lead_<rank>.pdb`, or `lead_<rank>.cif` automatically when any preserved chain ID has length `> 1` or residue name has length `> 3`), `round_history.parquet`, `round_history.csv`, and `summary.json` (when omitted, returned mutated leads report `structure_path: null`).
 
 ## `boundry benchmark`
 

@@ -31,6 +31,7 @@ from boundry.scoring.phase2 import (
     settle_pose_stack,
 )
 from boundry.scoring.restraints import CaPairRestraints
+from boundry.scoring.shell import expand_glycosidic_components
 
 _CHI_JUMP_PROB: float = 0.15
 _MIN_AXIS_NORM: float = 1e-8
@@ -134,6 +135,23 @@ def enumerate_backrub_segments(
         for k in range(n_blocks)
     ]
 
+    glycosidic_hosts = {
+        b_idx
+        for link in prepared.covalent_links
+        if link.link_type == "glycosidic"
+        for b_idx in (link.block_a, link.block_b)
+        if 0 <= b_idx < n_blocks and bool(prepared.is_polymer[b_idx])
+    }
+    attached_glycan_blocks: dict[int, frozenset[int]] = {}
+    for host in glycosidic_hosts:
+        sugars = frozenset(
+            g
+            for g in expand_glycosidic_components((host,), prepared.covalent_links)
+            if g != host and 0 <= g < n_blocks and not bool(prepared.is_polymer[g])
+        )
+        if sugars:
+            attached_glycan_blocks[host] = sugars
+
     segments: list[BackrubSegment] = []
     for i in range(n_blocks):
         if not is_eligible[i]:
@@ -152,6 +170,20 @@ def enumerate_backrub_segments(
                 break
             if j - i < min_s:
                 continue
+
+            incomplete_interior_glycan = False
+            interior_glycans: list[int] = []
+            if attached_glycan_blocks:
+                for k in range(i + 1, j):
+                    sugars = attached_glycan_blocks.get(k)
+                    if sugars is None:
+                        continue
+                    if not sugars.issubset(active_set):
+                        incomplete_interior_glycan = True
+                        break
+                    interior_glycans.extend(sugars)
+            if incomplete_interior_glycan:
+                break
 
             bt_j = block_types_rt[j]
             assert bt_j is not None
@@ -172,6 +204,12 @@ def enumerate_backrub_segments(
                 assert bt_k is not None
                 off_k = int(offset0[k])
                 moved_mask[off_k : off_k + bt_k.n_atoms] = True
+
+            for g in interior_glycans:
+                bt_g = block_types_rt[g]
+                if bt_g is not None:
+                    off_g = int(offset0[g])
+                    moved_mask[off_g : off_g + bt_g.n_atoms] = True
 
             off_j = int(offset0[j])
             for atom_name in ("N", "H"):

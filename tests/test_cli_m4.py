@@ -17,6 +17,8 @@ from typer.testing import CliRunner
 
 import boundry
 from boundry.cli import app
+from boundry.core.prep import prepare_complex
+from boundry.core.types import ComplexSpec, ResidueId
 from boundry.manual import AVAILABLE_TOPICS
 from boundry.workflows.oracle import ORACLE_COLUMN_NAMES, build_oracle_arrow_schema
 
@@ -751,7 +753,7 @@ def test_cli_m4_exit_codes_and_public_exports(
     assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
 
-def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
+def test_cli_optimize_supports_multichar_chain_ids_via_cif_materialization(
     mini_interface_pdb: Path,
     tmp_path: Path,
 ) -> None:
@@ -764,7 +766,7 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
 
     runner = CliRunner()
 
-    # 1. --check with rounds > 1 must fail fast with exit 3 and JSON on stderr.
+    # 1. --check with rounds > 1 succeeds for multi-character chains (auto-.cif export).
     res_r2 = runner.invoke(
         app,
         [
@@ -782,13 +784,12 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
             "--json",
         ],
     )
-    assert res_r2.exit_code == 3
-    assert res_r2.stdout == ""
-    err_r2 = json.loads(res_r2.stderr)
-    assert err_r2["error_code"] == "VALIDATION_ERROR"
-    assert err_r2["exit_code"] == 3
+    assert res_r2.exit_code == 0, res_r2.stderr
+    assert res_r2.stderr == ""
+    check_r2 = json.loads(res_r2.stdout)
+    assert any(pos.startswith("HL:") for pos in check_r2["designable_positions"])
 
-    # 2. --check with rounds == 1 and --output-dir must also fail fast with exit 3.
+    # 2. --check with rounds == 1 and --output-dir also succeeds cleanly.
     out_dir = tmp_path / "opt_hl_out"
     res_r1_out = runner.invoke(
         app,
@@ -809,13 +810,10 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
             "--json",
         ],
     )
-    assert res_r1_out.exit_code == 3
-    assert res_r1_out.stdout == ""
-    err_r1_out = json.loads(res_r1_out.stderr)
-    assert err_r1_out["error_code"] == "VALIDATION_ERROR"
-    assert err_r1_out["exit_code"] == 3
+    assert res_r1_out.exit_code == 0, res_r1_out.stderr
+    assert res_r1_out.stderr == ""
 
-    # 3. Full run with --output-dir must return exit 3 JSON on stderr (never unhandled BadStructureError).
+    # 3. Full run with --output-dir succeeds and materializes round_1/lead_1.cif (not .pdb).
     res_run = runner.invoke(
         app,
         [
@@ -845,13 +843,24 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
             "--json",
         ],
     )
-    assert res_run.exit_code == 3
-    assert res_run.stdout == ""
-    err_run = json.loads(res_run.stderr)
-    assert err_run["error_code"] == "VALIDATION_ERROR"
-    assert err_run["exit_code"] == 3
+    assert res_run.exit_code == 0, res_run.stderr
+    assert res_run.stderr == ""
+    payload = json.loads(res_run.stdout)
+    expected_cif = out_dir / "round_1" / "lead_1.cif"
+    assert payload["best_lead"]["structure_path"] == str(expected_cif)
+    assert expected_cif.is_file()
+    assert not (out_dir / "round_1" / "lead_1.pdb").exists()
 
-    # 4. --check with rounds == 1 and no --output-dir (no PDB export) succeeds.
+    reloaded = prepare_complex(
+        ComplexSpec(
+            structure_path=expected_cif,
+            paratope_chains=("HL",),
+            antigen_chains=("A",),
+        )
+    )
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("HL", 3))] == "TRP"
+
+    # 4. --check with rounds == 1 and no --output-dir succeeds as before.
     res_r1_no_out = runner.invoke(
         app,
         [

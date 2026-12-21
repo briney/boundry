@@ -15,7 +15,7 @@ import pytest
 
 import boundry.workflows.oracle as oracle_module
 from boundry.core.errors import RuntimeEnvironmentError, ValidationError
-from boundry.core.types import ComplexSpec, ResidueId, parse_mutation_set
+from boundry.core.types import ComplexSpec, HetatmPolicy, ResidueId, parse_mutation_set
 from boundry.ensembles.base import SingleFrameConfig
 from boundry.scoring.phase2 import Phase2Config
 from boundry.workflows.design import LiabilityFilterConfig
@@ -852,3 +852,145 @@ def test_run_oracle_shard_unlinks_stale_consolidated_shard_when_no_parts_written
     assert empty_summary.part_paths == ()
     assert empty_summary.shard_parquet_path is None
     assert not stale_shard_path.exists()
+
+
+def test_oracle_accurate_mode_preflight_rejects_unmatched_organic_ligand_before_stage1(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import math
+
+    import biotite.structure as struc
+    import numpy as np
+    import torch
+    from biotite.structure.io.pdb import PDBFile
+
+    from boundry.core.prep import prepare_complex
+    from boundry.workflows.score import PreparedScoringPlan, resolve_scoring_mode
+
+    # Build a complex with an unmatched organic benzene ligand (BEN) within 5 A of chain H.
+    base_arr = PDBFile.read(mini_interface_pdb).get_structure(model=1)
+    angles = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
+    center = np.array([6.5, 5.5, 4.0], dtype=np.float64)
+    ben_atoms = [
+        struc.Atom(
+            center + np.array([1.39 * math.cos(float(ang)), 1.39 * math.sin(float(ang)), 0.0]),
+            chain_id="A",
+            res_id=501,
+            ins_code="",
+            res_name="BEN",
+            atom_name=f"C{i + 1}",
+            element="C",
+            hetero=True,
+        )
+        for i, ang in enumerate(angles)
+    ]
+    ben_pdb = tmp_path / "mini_with_ben.pdb"
+    pf = PDBFile()
+    pf.set_structure(struc.concatenate([base_arr, struc.array(ben_atoms)]))
+    pf.write(ben_pdb)
+
+    # Keep test pure-Python / runnable even without OpenMM extras installed.
+    monkeypatch.setattr(oracle_module, "_require_openmm_runtime", lambda *_a, **_kw: None)
+
+    stage1_called = False
+
+    def _forbid_stage1(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal stage1_called
+        stage1_called = True
+        raise AssertionError("Stage 1 ensemble generation must not run before OpenMM preflight!")
+
+    monkeypatch.setattr(oracle_module, "_generate_from_prepared", _forbid_stage1)
+
+    # 1) Direct PreparedScoringPlan.__init__ fails fast when plan.requires_openmm is True.
+    prepared_ben = prepare_complex(
+        ComplexSpec(structure_path=ben_pdb, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    with pytest.raises(ValidationError, match="BEN"):
+        PreparedScoringPlan(
+            prepared=prepared_ben,
+            plan=resolve_scoring_mode(mode="accurate"),
+            base_phase2=Phase2Config(max_min_iter=5),
+            device=torch.device("cpu"),
+        )
+
+    # 2) check_oracle_shard (saturation policy) fails fast with ValidationError naming BEN.
+    sat_manifest = tmp_path / "sat_ben_manifest.json"
+    sat_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c_ben_sat",
+                    "structure_path": str(ben_pdb),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "paratope_saturation",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="BEN"):
+        check_oracle_shard(
+            OracleConfig(
+                manifest_path=sat_manifest,
+                output_dir=tmp_path / "out_check",
+                mode="accurate",
+                hetatm_policy=HetatmPolicy.PRESERVE,
+                on_complex_error="raise",
+                device="cpu",
+            )
+        )
+
+    # 3) run_oracle_shard (on_complex_error="raise") fails fast BEFORE Stage 1 runs.
+    explicit_manifest = tmp_path / "exp_ben_manifest.json"
+    explicit_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c_ben_exp",
+                    "structure_path": str(ben_pdb),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "explicit",
+                    "mutations": ["H:A3W"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="BEN"):
+        run_oracle_shard(
+            OracleConfig(
+                manifest_path=explicit_manifest,
+                output_dir=tmp_path / "out_raise",
+                mode="accurate",
+                hetatm_policy=HetatmPolicy.PRESERVE,
+                on_complex_error="raise",
+                phase2_config=Phase2Config(max_min_iter=5),
+                device="cpu",
+            )
+        )
+    assert stage1_called is False
+
+    # 4) run_oracle_shard (on_complex_error="record") records failure BEFORE Stage 1 runs.
+    out_record = tmp_path / "out_record"
+    summary = run_oracle_shard(
+        OracleConfig(
+            manifest_path=explicit_manifest,
+            output_dir=out_record,
+            mode="accurate",
+            hetatm_policy=HetatmPolicy.PRESERVE,
+            on_complex_error="record",
+            phase2_config=Phase2Config(max_min_iter=5),
+            device="cpu",
+        )
+    )
+    assert stage1_called is False
+    assert summary.completed_complexes == 0
+    assert summary.failed_complexes == 1
+    errors_lines = (out_record / "errors_shard_0.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(errors_lines) == 1
+    assert "BEN" in errors_lines[0]

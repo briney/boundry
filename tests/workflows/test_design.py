@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import biotite.structure as struc
@@ -960,3 +961,181 @@ def test_materialize_lead_pdb_converts_bad_structure_error_to_validation_error(
     with pytest.raises(ValidationError) as coord_exc:
         _write_pdb_atomically(out_of_range, tmp_path / "bad_coords.pdb")
     assert "(-1000, 10000)" in coord_exc.value.hint
+
+
+def test_materialize_lead_cif_preserves_chloride_and_4char_ligand_names(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    arr = PDBFile.read(mini_interface_pdb).get_structure(model=1)
+    arr.chain_id = np.where(arr.chain_id == "H", "HL", arr.chain_id)
+
+    # Add chloride ion CL and a 4-char organic ligand CYC6 on 2-char chain "AA".
+    cl_atom = struc.Atom(
+        [5.0, 2.0, -2.0],
+        chain_id="AA",
+        res_id=301,
+        ins_code="",
+        res_name="CL",
+        atom_name="CL",
+        element="CL",
+        hetero=True,
+    )
+    angles = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
+    center = np.array([-3.0, 5.0, 0.0], dtype=np.float64)
+    cyc_atoms = [
+        struc.Atom(
+            center
+            + np.array(
+                [1.54 * math.cos(float(ang)), 1.54 * math.sin(float(ang)), 0.2 * (1 if i % 2 else -1)],
+                dtype=np.float64,
+            ),
+            chain_id="AA",
+            res_id=302,
+            ins_code="",
+            res_name="CYC6",
+            atom_name=f"C{i + 1}",
+            element="C",
+            hetero=True,
+        )
+        for i, ang in enumerate(angles)
+    ]
+    full_arr = struc.concatenate([arr, struc.array([cl_atom, *cyc_atoms])])
+    src_cif = tmp_path / "src_cl_cyc6.cif"
+    src_cif_file = pdbx.CIFFile()
+    pdbx.set_structure(src_cif_file, full_arr)
+    src_cif_file.write(src_cif)
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=src_cif,
+            paratope_chains=("HL",),
+            antigen_chains=("A", "AA"),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+
+    # 1) Direct regression: even when tmol's internal block type reports name3=="1CL" (or truncated
+    # 3-char "CYC"), pose_to_atom_array_preserving_numbering preserves prepared.block_types[b_idx]
+    # ("CL" and "CYC6") for non-polymer blocks while still emitting bt.name3 for polymers.
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    base_ps = build_pose_stack_from_prepared(prepared, coords, torch.device("cpu"))
+    cl_idx = prepared.numbering_map.to_index(ResidueId("AA", 301))
+    cyc_idx = prepared.numbering_map.to_index(ResidueId("AA", 302))
+    cl_bt_idx = int(base_ps.block_type_ind64[0, cl_idx].item())
+    cyc_bt_idx = int(base_ps.block_type_ind64[0, cyc_idx].item())
+
+    wrapped_bts = list(base_ps.packed_block_types.active_block_types)
+    orig_cl_bt = wrapped_bts[cl_bt_idx]
+    orig_cyc_bt = wrapped_bts[cyc_bt_idx]
+    wrapped_bts[cl_bt_idx] = SimpleNamespace(
+        name3="1CL",
+        atoms=orig_cl_bt.atoms,
+        properties=orig_cl_bt.properties,
+    )
+    wrapped_bts[cyc_bt_idx] = SimpleNamespace(
+        name3="CYC",
+        atoms=orig_cyc_bt.atoms,
+        properties=orig_cyc_bt.properties,
+    )
+    fake_ps = SimpleNamespace(
+        n_poses=1,
+        max_n_blocks=base_ps.max_n_blocks,
+        packed_block_types=SimpleNamespace(
+            chem_db=base_ps.packed_block_types.chem_db,
+            active_block_types=wrapped_bts,
+        ),
+        coords=base_ps.coords,
+        block_type_ind64=base_ps.block_type_ind64,
+        block_coord_offset64=base_ps.block_coord_offset64,
+    )
+    preserved_arr = pose_to_atom_array_preserving_numbering(fake_ps, prepared)
+    cl_mask = (preserved_arr.chain_id == "AA") & (preserved_arr.res_id == 301)
+    cyc_mask = (preserved_arr.chain_id == "AA") & (preserved_arr.res_id == 302)
+    assert set(preserved_arr.res_name[cl_mask].tolist()) == {"CL"}
+    assert set(preserved_arr.res_name[cyc_mask].tolist()) == {"CYC6"}
+
+    # 2) Full materialize_lead_pdb(..., output_path=.../lead.cif) writes valid mmCIF atomically
+    # and reloads cleanly via prepare_complex preserving "CL", "CYC6", multi-char chains, and mutation.
+    out_cif = materialize_lead_pdb(
+        prepared,
+        parse_mutation_set("HL:A3W"),
+        tmp_path / "lead.cif",
+        mode="parent_backbone_relax",
+        phase2_config=Phase2Config(max_min_iter=3, seed=0),
+        device="cpu",
+    )
+    assert out_cif == tmp_path / "lead.cif"
+    assert out_cif.is_file()
+    assert not list(tmp_path.glob("*.tmp"))
+    cif_text = out_cif.read_text(encoding="utf-8")
+    assert cif_text.startswith("data_")
+    assert "_atom_site." in cif_text
+
+    reloaded = prepare_complex(
+        ComplexSpec(
+            structure_path=out_cif,
+            paratope_chains=("HL",),
+            antigen_chains=("A", "AA"),
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert reloaded.numbering_map.residue_ids == prepared.numbering_map.residue_ids
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("AA", 301))] == "CL"
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("AA", 302))] == "CYC6"
+    assert reloaded.block_types[reloaded.numbering_map.to_index(ResidueId("HL", 3))] == "TRP"
+
+    # Also verify .mmcif suffix routes to mmCIF export cleanly.
+    out_mmcif = materialize_lead_pdb(
+        prepared,
+        None,
+        tmp_path / "lead_wt.mmcif",
+        mode="parent_backbone_relax",
+        device="cpu",
+    )
+    assert out_mmcif.is_file()
+    assert "_atom_site." in out_mmcif.read_text(encoding="utf-8")
+
+
+def test_materialize_lead_pdb_passes_covalent_links_to_resolve_shell(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    import boundry.workflows.design as design_module
+    from boundry.core.types import CovalentLink
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=mini_interface_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+        )
+    )
+    h1_idx = prepared.numbering_map.to_index(ResidueId("H", 1))
+    a8_idx = prepared.numbering_map.to_index(ResidueId("A", 8))
+    linked_prepared = dc_replace(
+        prepared,
+        covalent_links=(CovalentLink(h1_idx, "OG", a8_idx, "C1", "glycosidic"),),
+    )
+
+    seen_links: list[tuple[CovalentLink, ...]] = []
+    orig_resolve = design_module.resolve_shell
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> frozenset[int]:
+        seen_links.append(tuple(kwargs.get("covalent_links", ())))
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(design_module, "resolve_shell", _spy_resolve)
+    materialize_lead_pdb(
+        linked_prepared,
+        parse_mutation_set("H:A3W"),
+        tmp_path / "lead_linked.pdb",
+        mode="parent_backbone_relax",
+        phase2_config=Phase2Config(max_min_iter=2, seed=0),
+        device="cpu",
+    )
+    assert seen_links == [linked_prepared.covalent_links]
+

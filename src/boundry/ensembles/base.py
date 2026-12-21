@@ -16,6 +16,7 @@ import torch
 from boundry.core.errors import ValidationError
 from boundry.core.prep import PreparedComplex, _heavy_atom_mask, _residue_spans
 from boundry.core.types import ResidueId
+from boundry.scoring.shell import expand_glycosidic_components
 
 if TYPE_CHECKING:
     from boundry.core.cache import EnsembleCache
@@ -729,7 +730,10 @@ def resolve_interface_active_region(
 
     selected_para = torch.unique(para_blocks[para_hit]).tolist()
     selected_anti = torch.unique(anti_blocks[anti_hit]).tolist()
-    return frozenset(selected_para) | frozenset(selected_anti)
+    return expand_glycosidic_components(
+        frozenset(selected_para) | frozenset(selected_anti),
+        prepared.covalent_links,
+    )
 
 
 def normalize_active_region(

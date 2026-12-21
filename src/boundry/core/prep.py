@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
+from collections import deque
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
+from typing import Literal
 
 import biotite
 import biotite.structure as struc
@@ -36,15 +39,18 @@ logger = logging.getLogger(__name__)
 
 _WATER_NAMES = frozenset({"HOH", "WAT", "DOD", "SOL", "H2O", "TIP3", "TIP4", "TIP5"})
 _DISULFIDE_CUTOFF_ANGSTROM = 2.3
-_GLYCOSIDIC_CUTOFF_ANGSTROM = 1.8
+_GLYCOSIDIC_CUTOFF_ANGSTROM = 1.85
+_LEAVING_H_CUTOFF_ANGSTROM = 1.25
 _PEPTIDE_CN_BREAK_ANGSTROM = 1.8
 _PEPTIDE_CACA_BREAK_ANGSTROM = 4.5
+_KETOSE_RESNAMES = frozenset({"SIA", "SLB"})
+_KETOSE_MARKER_ATOMS = frozenset({"C1", "O1A", "O1B", "C2", "O6"})
 _GLYCOSIDIC_DONORS: dict[str, tuple[str, ...]] = {
     "ASN": ("ND2",),
     "SER": ("OG",),
     "THR": ("OG1", "OG"),
 }
-_SUGAR_LINK_OXYGENS = ("O2", "O3", "O4", "O6")
+_SUGAR_LINK_OXYGENS = ("O1", "O2", "O3", "O4", "O6", "O7", "O8", "O9")
 _AA_3TO1: dict[str, str] = {three: one for one, three in AA_1TO3.items()}
 _PROTEIN_MAINCHAIN_ATOMS: tuple[str, ...] = ("N", "CA", "C")
 _NA_MAINCHAIN_ATOMS: tuple[str, ...] = ("O5'", "C5'", "C4'", "C3'", "O3'")
@@ -104,6 +110,73 @@ def _emit_warning(warnings_list: list[str], message: str) -> None:
 
 def _residue_spans(atom_array: struc.AtomArray) -> np.ndarray:
     return residue_starts(atom_array, add_exclusive_stop=True)
+
+
+def _block_metadata(
+    atom_array: struc.AtomArray,
+) -> tuple[np.ndarray, tuple[str, ...], np.ndarray]:
+    starts = _residue_spans(atom_array)
+    n_blocks = len(starts) - 1
+    block_types = tuple(
+        str(atom_array.res_name[int(starts[b])]).strip().upper()
+        for b in range(n_blocks)
+    )
+    is_polymer = np.array(
+        [
+            not bool(np.any(atom_array.hetero[int(starts[b]) : int(starts[b + 1])]))
+            for b in range(n_blocks)
+        ],
+        dtype=bool,
+    )
+    return starts, block_types, is_polymer
+
+
+def _is_ketose_sugar_block(
+    atom_array: struc.AtomArray,
+    s: int,
+    e: int,
+    res_name: str,
+) -> bool:
+    if res_name in _KETOSE_RESNAMES:
+        return True
+    return _KETOSE_MARKER_ATOMS.issubset(atom_array.atom_name[s:e].tolist())
+
+
+def _glycosidic_components(
+    links: tuple[CovalentLink, ...],
+    *,
+    index_map: dict[int, int] | None = None,
+) -> list[list[int]]:
+    adj: dict[int, list[int]] = {}
+    for link in links:
+        if link.link_type != "glycosidic":
+            continue
+        if index_map is not None:
+            if link.block_a not in index_map or link.block_b not in index_map:
+                continue
+            a, b = index_map[link.block_a], index_map[link.block_b]
+        else:
+            a, b = link.block_a, link.block_b
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+
+    components: list[list[int]] = []
+    visited: set[int] = set()
+    for start_node in adj:
+        if start_node in visited:
+            continue
+        comp: list[int] = []
+        queue: deque[int] = deque([start_node])
+        visited.add(start_node)
+        while queue:
+            curr = queue.popleft()
+            comp.append(curr)
+            for nbr in adj[curr]:
+                if nbr not in visited:
+                    visited.add(nbr)
+                    queue.append(nbr)
+        components.append(comp)
+    return components
 
 
 def _validate_finite_real(
@@ -179,6 +252,36 @@ def _clean_string_annotations(atom_array: struc.AtomArray) -> struc.AtomArray:
     return cleaned
 
 
+def _normalize_charge_annotation(atom_array: struc.AtomArray) -> None:
+    """Ensure ``atom_array`` carries an integer ``charge`` annotation (absent/missing -> 0)."""
+    n_atoms = atom_array.array_length()
+    if "charge" not in atom_array.get_annotation_categories():
+        atom_array.set_annotation("charge", np.zeros(n_atoms, dtype=np.int64))
+        return
+    raw = atom_array.get_annotation("charge")
+    if isinstance(raw, np.ma.MaskedArray):
+        raw = raw.filled(0)
+    raw_arr = np.asarray(raw)
+    if np.issubdtype(raw_arr.dtype, np.integer):
+        normalized = raw_arr.astype(np.int64, copy=False)
+    elif np.issubdtype(raw_arr.dtype, np.floating):
+        normalized = np.where(np.isfinite(raw_arr), np.rint(raw_arr), 0).astype(np.int64)
+    else:
+        parsed = np.zeros(n_atoms, dtype=np.int64)
+        for idx, val in enumerate(raw_arr.tolist()):
+            if val is None:
+                continue
+            token = str(val).strip()
+            if not token or token in {"?", "."}:
+                continue
+            try:
+                parsed[idx] = int(token)
+            except ValueError:
+                parsed[idx] = 0
+        normalized = parsed
+    atom_array.set_annotation("charge", normalized)
+
+
 def _load_structure(path: Path) -> struc.AtomArray:
     if not path.exists() or not path.is_file():
         raise ValidationError(
@@ -196,23 +299,60 @@ def _load_structure(path: Path) -> struc.AtomArray:
     try:
         if suffix == ".pdb":
             pdb_file = PDBFile.read(path)
-            loaded = pdb_file.get_structure(model=1, altloc="occupancy")
+            try:
+                loaded = pdb_file.get_structure(
+                    model=1,
+                    altloc="occupancy",
+                    extra_fields=["charge"],
+                )
+            except (biotite.InvalidFileError, ValueError):
+                loaded = pdb_file.get_structure(model=1, altloc="occupancy")
         elif suffix in {".cif", ".mmcif", ".pdbx"}:
             cif_file = pdbx.CIFFile.read(path)
-            loaded = pdbx.get_structure(
-                cif_file,
-                model=1,
-                altloc="occupancy",
-                use_author_fields=True,
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Missing 'pdbx_formal_charge'.*",
+                    category=UserWarning,
+                )
+                try:
+                    loaded = pdbx.get_structure(
+                        cif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                        extra_fields=["charge"],
+                    )
+                except (biotite.InvalidFileError, biotite.DeserializationError, ValueError):
+                    loaded = pdbx.get_structure(
+                        cif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                    )
         else:
             bcif_file = pdbx.BinaryCIFFile.read(path)
-            loaded = pdbx.get_structure(
-                bcif_file,
-                model=1,
-                altloc="occupancy",
-                use_author_fields=True,
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Missing 'pdbx_formal_charge'.*",
+                    category=UserWarning,
+                )
+                try:
+                    loaded = pdbx.get_structure(
+                        bcif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                        extra_fields=["charge"],
+                    )
+                except (biotite.InvalidFileError, biotite.DeserializationError, ValueError):
+                    loaded = pdbx.get_structure(
+                        bcif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                    )
     except (
         biotite.InvalidFileError,
         biotite.DeserializationError,
@@ -235,7 +375,9 @@ def _load_structure(path: Path) -> struc.AtomArray:
             f"Structure '{path}' contains zero atoms.",
             hint="Verify that model 1 of the structure file contains ATOM/HETATM coordinates.",
         )
-    return _clean_string_annotations(atom_array)
+    cleaned = _clean_string_annotations(atom_array)
+    _normalize_charge_annotation(cleaned)
+    return cleaned
 
 
 def _validate_partner_chains(
@@ -384,8 +526,8 @@ def _is_peptide_connected(
 def _apply_cropping(
     atom_array: struc.AtomArray,
     spec: ComplexSpec,
-    paratope_set: set[str],
-    antigen_set: set[str],
+    block_partners: dict[int, Literal["paratope", "antigen"]],
+    covalent_links: tuple[CovalentLink, ...],
 ) -> tuple[struc.AtomArray, frozenset[ResidueId]]:
     crop_radius = (
         _validate_finite_real(
@@ -401,7 +543,13 @@ def _apply_cropping(
     if spec.crop_mode == "none":
         return atom_array, frozenset()
 
-    partner_mask = np.isin(atom_array.chain_id, tuple(paratope_set | antigen_set))
+    starts = _residue_spans(atom_array)
+    n_blocks_all = len(starts) - 1
+    kept_old_blocks = [b for b in range(n_blocks_all) if b in block_partners]
+    partner_mask = np.zeros(atom_array.array_length(), dtype=bool)
+    for b in kept_old_blocks:
+        partner_mask[int(starts[b]) : int(starts[b + 1])] = True
+
     if spec.crop_mode == "chains":
         return atom_array[partner_mask], frozenset()
 
@@ -413,19 +561,26 @@ def _apply_cropping(
             )
         radius = crop_radius
         cropped = atom_array[partner_mask]
-        paratope_atoms = cropped[np.isin(cropped.chain_id, tuple(paratope_set))]
+        c_starts = _residue_spans(cropped)
+        n_blocks = len(c_starts) - 1
+        old_to_new = {old_b: new_b for new_b, old_b in enumerate(kept_old_blocks)}
+        cropped_partners = [block_partners[old_b] for old_b in kept_old_blocks]
+
+        paratope_atom_mask = np.zeros(cropped.array_length(), dtype=bool)
+        for idx in range(n_blocks):
+            if cropped_partners[idx] == "paratope":
+                paratope_atom_mask[int(c_starts[idx]) : int(c_starts[idx + 1])] = True
+        paratope_atoms = cropped[paratope_atom_mask]
         paratope_heavy = paratope_atoms[_heavy_atom_mask(paratope_atoms)]
         paratope_coords = np.asarray(
             paratope_heavy.coord if paratope_heavy.array_length() > 0 else paratope_atoms.coord,
             dtype=np.float64,
         )
 
-        starts = _residue_spans(cropped)
-        n_blocks = len(starts) - 1
-        chain_ids = [str(cropped.chain_id[int(starts[idx])]) for idx in range(n_blocks)]
+        chain_ids = [str(cropped.chain_id[int(c_starts[idx])]) for idx in range(n_blocks)]
         is_poly = np.array(
             [
-                not bool(np.any(cropped.hetero[int(starts[idx]) : int(starts[idx + 1])]))
+                not bool(np.any(cropped.hetero[int(c_starts[idx]) : int(c_starts[idx + 1])]))
                 for idx in range(n_blocks)
             ],
             dtype=bool,
@@ -433,8 +588,8 @@ def _apply_cropping(
         dists = np.empty((n_blocks,), dtype=np.float64)
         keep_block = np.zeros((n_blocks,), dtype=bool)
         for idx in range(n_blocks):
-            s, e = int(starts[idx]), int(starts[idx + 1])
-            if chain_ids[idx] in paratope_set:
+            s, e = int(c_starts[idx]), int(c_starts[idx + 1])
+            if cropped_partners[idx] == "paratope":
                 dists[idx] = 0.0
                 keep_block[idx] = True
                 continue
@@ -449,20 +604,20 @@ def _apply_cropping(
         antigen_runs: list[tuple[int, int]] = []
         b = 0
         while b < n_blocks:
-            if not (is_poly[b] and chain_ids[b] in antigen_set):
+            if not (is_poly[b] and cropped_partners[b] == "antigen"):
                 b += 1
                 continue
             end = b
             while (
                 end + 1 < n_blocks
                 and is_poly[end + 1]
-                and chain_ids[end + 1] in antigen_set
+                and cropped_partners[end + 1] == "antigen"
                 and _is_peptide_connected(
                     cropped,
-                    int(starts[end]),
-                    int(starts[end + 1]),
-                    int(starts[end + 1]),
-                    int(starts[end + 2]),
+                    int(c_starts[end]),
+                    int(c_starts[end + 1]),
+                    int(c_starts[end + 1]),
+                    int(c_starts[end + 2]),
                 )
             ):
                 end += 1
@@ -488,38 +643,63 @@ def _apply_cropping(
                 ):
                     keep_block[g_start : g_end + 1] = True
 
+        def _pad_single_islands(r_start: int, r_end: int) -> None:
+            if r_end <= r_start:
+                return
+            for pos in range(r_start, r_end + 1):
+                if not keep_block[pos]:
+                    continue
+                left_kept = pos > r_start and bool(keep_block[pos - 1])
+                right_kept = pos < r_end and bool(keep_block[pos + 1])
+                if not left_kept and not right_kept:
+                    if pos == r_end:
+                        nbr = pos - 1
+                    elif pos == r_start:
+                        nbr = pos + 1
+                    else:
+                        nbr = pos - 1 if dists[pos - 1] <= dists[pos + 1] else pos + 1
+                    keep_block[nbr] = True
+
+        # Initial polymer stitch -> pad -> stitch pass across intact antigen runs.
+        for r_start, r_end in antigen_runs:
+            _stitch_short_gaps(r_start, r_end)
+            _pad_single_islands(r_start, r_end)
+            _stitch_short_gaps(r_start, r_end)
+
+        # Build glycosidic connected components for atomic covalent-tree retention.
+        glyc_components = _glycosidic_components(covalent_links, index_map=old_to_new)
+
+        # Expand keep_block atomically across any glycosidic component with >= 1 kept block,
+        # then re-pad/re-stitch antigen polymer runs until fixed point so neither severed
+        # glycosidic bonds nor 1-residue rescued host polymer islands remain.
+        while glyc_components:
+            rescued_any = False
+            rescued_antigen_polymer = False
+            for comp in glyc_components:
+                if any(bool(keep_block[node]) for node in comp):
+                    for node in comp:
+                        if not keep_block[node]:
+                            keep_block[node] = True
+                            rescued_any = True
+                            if is_poly[node] and cropped_partners[node] == "antigen":
+                                rescued_antigen_polymer = True
+            if not rescued_any or not rescued_antigen_polymer:
+                break
+            for r_start, r_end in antigen_runs:
+                _stitch_short_gaps(r_start, r_end)
+                _pad_single_islands(r_start, r_end)
+                _stitch_short_gaps(r_start, r_end)
+
         cut_rids: set[ResidueId] = set()
         for r_start, r_end in antigen_runs:
-            # 1) Stitch short internal dropped gaps (<= 2 residues) flanked by kept residues.
-            _stitch_short_gaps(r_start, r_end)
-
-            # 2) Pad remaining isolated 1-residue polymer islands inside multi-residue runs.
-            if r_end > r_start:
-                for pos in range(r_start, r_end + 1):
-                    if not keep_block[pos]:
-                        continue
-                    left_kept = pos > r_start and bool(keep_block[pos - 1])
-                    right_kept = pos < r_end and bool(keep_block[pos + 1])
-                    if not left_kept and not right_kept:
-                        if pos == r_end:
-                            nbr = pos - 1
-                        elif pos == r_start:
-                            nbr = pos + 1
-                        else:
-                            nbr = pos - 1 if dists[pos - 1] <= dists[pos + 1] else pos + 1
-                        keep_block[nbr] = True
-
-            # 3) Re-stitch any <= 2-residue gap newly narrowed by island padding (fixed point).
-            _stitch_short_gaps(r_start, r_end)
-
-            # 4) Record surviving polymer residues directly adjacent to a dropped in-run neighbor.
+            # Record surviving polymer residues directly adjacent to a dropped in-run neighbor.
             for pos in range(r_start, r_end + 1):
                 if not keep_block[pos]:
                     continue
                 left_cut = pos > r_start and not bool(keep_block[pos - 1])
                 right_cut = pos < r_end and not bool(keep_block[pos + 1])
                 if left_cut or right_cut:
-                    s_pos = int(starts[pos])
+                    s_pos = int(c_starts[pos])
                     cut_rids.add(
                         ResidueId(
                             chain=chain_ids[pos],
@@ -531,10 +711,13 @@ def _apply_cropping(
         keep_atoms = np.zeros(cropped.array_length(), dtype=bool)
         for idx in range(n_blocks):
             if keep_block[idx]:
-                keep_atoms[int(starts[idx]) : int(starts[idx + 1])] = True
+                keep_atoms[int(c_starts[idx]) : int(c_starts[idx + 1])] = True
 
         result = cropped[keep_atoms]
-        if not np.any(np.isin(result.chain_id, tuple(antigen_set))):
+        if not any(
+            bool(keep_block[idx]) and cropped_partners[idx] == "antigen"
+            for idx in range(n_blocks)
+        ):
             raise ValidationError(
                 f"Domain cropping with crop_radius_angstrom={radius} removed all antigen atoms.",
                 hint="Increase crop_radius_angstrom or use crop_mode='chains'.",
@@ -549,8 +732,7 @@ def _apply_cropping(
 
 def _enforce_hetatm_policy(
     atom_array: struc.AtomArray,
-    paratope_set: set[str],
-    antigen_set: set[str],
+    block_partners: dict[int, Literal["paratope", "antigen"]],
     hetatm_policy: HetatmPolicy,
     interface_hetatm_cutoff: float,
     warnings: list[str],
@@ -566,6 +748,16 @@ def _enforce_hetatm_policy(
 
     starts = _residue_spans(atom_array)
     n_blocks = len(starts) - 1
+    paratope_atom_mask = np.zeros(atom_array.array_length(), dtype=bool)
+    antigen_atom_mask = np.zeros(atom_array.array_length(), dtype=bool)
+    for b in range(n_blocks):
+        partner = block_partners.get(b)
+        if partner == "paratope":
+            paratope_atom_mask[int(starts[b]) : int(starts[b + 1])] = True
+        elif partner == "antigen":
+            antigen_atom_mask[int(starts[b]) : int(starts[b + 1])] = True
+    both_partners_atom_mask = paratope_atom_mask | antigen_atom_mask
+
     het_blocks: list[tuple[int, int, int, str, str, float, bool]] = []
     heavy_mask_all = _heavy_atom_mask(atom_array)
     all_indices = np.arange(atom_array.array_length())
@@ -580,12 +772,13 @@ def _enforce_hetatm_policy(
         icode = str(atom_array.ins_code[s])
         label = f"{chain}:{int(atom_array.res_id[s])}{icode}"
 
-        if chain in paratope_set:
-            opp_mask = np.isin(atom_array.chain_id, tuple(antigen_set))
-        elif chain in antigen_set:
-            opp_mask = np.isin(atom_array.chain_id, tuple(paratope_set))
+        partner = block_partners.get(b)
+        if partner == "paratope":
+            opp_mask = antigen_atom_mask
+        elif partner == "antigen":
+            opp_mask = paratope_atom_mask
         else:
-            opp_mask = np.isin(atom_array.chain_id, tuple(paratope_set | antigen_set))
+            opp_mask = both_partners_atom_mask
 
         opp_mask = opp_mask & ~((all_indices >= s) & (all_indices < e))
         opp_heavy = opp_mask & heavy_mask_all
@@ -635,8 +828,8 @@ def _enforce_hetatm_policy(
         )
 
     filtered = atom_array[keep_atoms]
-    if not np.any(np.isin(filtered.chain_id, tuple(paratope_set))) or not np.any(
-        np.isin(filtered.chain_id, tuple(antigen_set))
+    if not np.any(paratope_atom_mask & keep_atoms) or not np.any(
+        antigen_atom_mask & keep_atoms
     ):
         raise ValidationError(
             "No atoms remain for one or both partners after HETATM stripping.",
@@ -655,7 +848,9 @@ def _detect_covalent_links(
     links: list[CovalentLink] = []
 
     sg_entries: list[tuple[int, np.ndarray]] = []
-    sugar_c1_entries: list[tuple[int, np.ndarray]] = []
+    anomeric_entries: list[tuple[int, str, np.ndarray]] = []
+    is_ketose: list[bool] = [False] * n_blocks
+
     for b in range(n_blocks):
         s, e = int(starts[b]), int(starts[b + 1])
         if is_polymer[b]:
@@ -663,9 +858,12 @@ def _detect_covalent_links(
             if sg is not None:
                 sg_entries.append((b, sg))
         else:
-            c1 = _atom_coord(atom_array, s, e, "C1")
-            if c1 is not None:
-                sugar_c1_entries.append((b, c1))
+            ketose = _is_ketose_sugar_block(atom_array, s, e, block_types[b])
+            is_ketose[b] = ketose
+            anomeric_atom = "C2" if ketose else "C1"
+            anomeric_coord = _atom_coord(atom_array, s, e, anomeric_atom)
+            if anomeric_coord is not None:
+                anomeric_entries.append((b, anomeric_atom, anomeric_coord))
 
     for i in range(len(sg_entries)):
         b_i, coord_i = sg_entries[i]
@@ -682,35 +880,164 @@ def _detect_covalent_links(
                     )
                 )
 
-    if sugar_c1_entries:
+    if anomeric_entries:
+        donor_entries: list[tuple[int, str, np.ndarray]] = []
         for b_donor in range(n_blocks):
-            donor_names = (
-                _GLYCOSIDIC_DONORS.get(block_types[b_donor], ())
-                if is_polymer[b_donor]
-                else _SUGAR_LINK_OXYGENS
-            )
+            if is_polymer[b_donor]:
+                donor_names: tuple[str, ...] = _GLYCOSIDIC_DONORS.get(block_types[b_donor], ())
+            else:
+                ring_oxygen = "O6" if is_ketose[b_donor] else "O5"
+                donor_names = tuple(o for o in _SUGAR_LINK_OXYGENS if o != ring_oxygen)
             if not donor_names:
                 continue
             s, e = int(starts[b_donor]), int(starts[b_donor + 1])
             for donor_atom in donor_names:
                 donor_coord = _atom_coord(atom_array, s, e, donor_atom)
-                if donor_coord is None:
+                if donor_coord is not None:
+                    donor_entries.append((b_donor, donor_atom, donor_coord))
+
+        for b_sugar, anomeric_atom, anomeric_coord in anomeric_entries:
+            best_donor: int | None = None
+            best_atom = ""
+            best_dist = float("inf")
+            for b_donor, donor_atom, donor_coord in donor_entries:
+                if b_donor == b_sugar:
                     continue
-                for b_sugar, c1_coord in sugar_c1_entries:
-                    if b_donor == b_sugar:
-                        continue
-                    if float(np.linalg.norm(donor_coord - c1_coord)) <= _GLYCOSIDIC_CUTOFF_ANGSTROM:
-                        links.append(
-                            CovalentLink(
-                                block_a=b_donor,
-                                atom_a=donor_atom,
-                                block_b=b_sugar,
-                                atom_b="C1",
-                                link_type="glycosidic",
-                            )
-                        )
+                dist = float(np.linalg.norm(donor_coord - anomeric_coord))
+                if dist <= _GLYCOSIDIC_CUTOFF_ANGSTROM and dist < best_dist:
+                    best_dist = dist
+                    best_donor = b_donor
+                    best_atom = donor_atom
+            if best_donor is not None:
+                links.append(
+                    CovalentLink(
+                        block_a=best_donor,
+                        atom_a=best_atom,
+                        block_b=b_sugar,
+                        atom_b=anomeric_atom,
+                        link_type="glycosidic",
+                    )
+                )
 
     return tuple(links)
+
+
+def _strip_linked_sugar_leaving_atoms(
+    atom_array: struc.AtomArray,
+    starts: np.ndarray,
+    block_types: tuple[str, ...],
+    is_polymer: np.ndarray,
+    links: tuple[CovalentLink, ...],
+    warnings: list[str],
+) -> struc.AtomArray:
+    outgoing_donors = {
+        (link.block_a, link.atom_a)
+        for link in links
+        if link.link_type == "glycosidic"
+    }
+    keep_mask = np.ones(atom_array.array_length(), dtype=bool)
+    stripped_labels: list[str] = []
+    seen_children: set[int] = set()
+
+    for link in links:
+        if link.link_type != "glycosidic":
+            continue
+        b_child = link.block_b
+        if b_child in seen_children or is_polymer[b_child]:
+            continue
+        seen_children.add(b_child)
+
+        s, e = int(starts[b_child]), int(starts[b_child + 1])
+        leaving_o = (
+            "O2"
+            if _is_ketose_sugar_block(atom_array, s, e, block_types[b_child])
+            else "O1"
+        )
+        if (b_child, leaving_o) in outgoing_donors:
+            continue
+
+        names = atom_array.atom_name[s:e]
+        o_matches = np.flatnonzero(names == leaving_o)
+        if o_matches.size == 0:
+            continue
+
+        stripped_names: list[str] = []
+        for local_o in o_matches:
+            g_o = s + int(local_o)
+            keep_mask[g_o] = False
+            stripped_names.append(str(atom_array.atom_name[g_o]))
+            o_coord = np.asarray(atom_array.coord[g_o], dtype=np.float64)
+            for local_idx in range(e - s):
+                g_idx = s + local_idx
+                if not keep_mask[g_idx]:
+                    continue
+                if str(atom_array.element[g_idx]) not in ("H", "D"):
+                    continue
+                h_coord = np.asarray(atom_array.coord[g_idx], dtype=np.float64)
+                if float(np.linalg.norm(h_coord - o_coord)) <= _LEAVING_H_CUTOFF_ANGSTROM:
+                    keep_mask[g_idx] = False
+                    stripped_names.append(str(atom_array.atom_name[g_idx]))
+
+        chain = str(atom_array.chain_id[s])
+        resseq = int(atom_array.res_id[s])
+        icode = str(atom_array.ins_code[s])
+        stripped_labels.append(
+            f"{chain}:{resseq}{icode} ({block_types[b_child]}: {', '.join(stripped_names)})"
+        )
+
+    if not stripped_labels:
+        return atom_array
+
+    _emit_warning(
+        warnings,
+        f"Stripped residual glycosidic leaving atom(s) from {len(stripped_labels)} "
+        f"linked sugar block(s): {', '.join(stripped_labels)}.",
+    )
+    return atom_array[keep_mask]
+
+
+def _resolve_block_partners(
+    atom_array: struc.AtomArray,
+    starts: np.ndarray,
+    links: tuple[CovalentLink, ...],
+    paratope_set: set[str],
+    antigen_set: set[str],
+) -> dict[int, Literal["paratope", "antigen"]]:
+    n_blocks = len(starts) - 1
+    seeded: dict[int, Literal["paratope", "antigen"]] = {}
+    for b in range(n_blocks):
+        ch = str(atom_array.chain_id[int(starts[b])])
+        if ch in paratope_set:
+            seeded[b] = "paratope"
+        elif ch in antigen_set:
+            seeded[b] = "antigen"
+
+    resolved: dict[int, Literal["paratope", "antigen"]] = dict(seeded)
+    for component in _glycosidic_components(links):
+        partners_in_comp = {seeded[b] for b in component if b in seeded}
+        if len(partners_in_comp) > 1:
+            labels = []
+            for b in sorted(component):
+                s = int(starts[b])
+                ch = str(atom_array.chain_id[s])
+                resseq = int(atom_array.res_id[s])
+                icode = str(atom_array.ins_code[s])
+                res_name = str(atom_array.res_name[s])
+                labels.append(f"{ch}:{resseq}{icode} ({res_name})")
+            raise ValidationError(
+                "Inter-partner glycosidic covalent linkage bridges paratope and antigen "
+                f"blocks: {', '.join(labels)}.",
+                hint=(
+                    "Inter-partner glycosidic cross-links cannot undergo rigid-body unbinding; "
+                    "assign covalently linked blocks to the same partner or inspect the input structure."
+                ),
+            )
+        if len(partners_in_comp) == 1:
+            partner = next(iter(partners_in_comp))
+            for b in component:
+                resolved[b] = partner
+
+    return resolved
 
 
 def _detect_chain_breaks(
@@ -790,15 +1117,83 @@ def prepare_complex(
     paratope_set = set(paratope_chains)
     antigen_set = set(antigen_chains)
 
-    cropped, cut_rids = _apply_cropping(complete_array, spec, paratope_set, antigen_set)
-    cleaned = _enforce_hetatm_policy(
-        cropped,
-        paratope_set=paratope_set,
-        antigen_set=antigen_set,
-        hetatm_policy=policy,
-        interface_hetatm_cutoff=interface_hetatm_cutoff,
-        warnings=warnings,
+    pre_starts, pre_block_types, pre_is_polymer = _block_metadata(complete_array)
+    pre_links = _detect_covalent_links(
+        complete_array, pre_starts, pre_block_types, pre_is_polymer
     )
+    complete_array = _strip_linked_sugar_leaving_atoms(
+        complete_array,
+        pre_starts,
+        pre_block_types,
+        pre_is_polymer,
+        pre_links,
+        warnings,
+    )
+    pre_starts = _residue_spans(complete_array)
+    pre_partners = _resolve_block_partners(
+        complete_array,
+        pre_starts,
+        pre_links,
+        paratope_set,
+        antigen_set,
+    )
+
+    cropped, cut_rids = _apply_cropping(
+        complete_array,
+        spec,
+        pre_partners,
+        pre_links,
+    )
+    if spec.crop_mode == "none" and policy == HetatmPolicy.PRESERVE:
+        unpartitioned_hetatms: list[str] = []
+        unpartitioned_chains: list[str] = []
+        for b in range(len(pre_block_types)):
+            if not pre_is_polymer[b] and b not in pre_partners:
+                s = int(pre_starts[b])
+                ch = str(complete_array.chain_id[s])
+                resseq = int(complete_array.res_id[s])
+                icode = str(complete_array.ins_code[s])
+                unpartitioned_hetatms.append(f"{ch}:{resseq}{icode} ({pre_block_types[b]})")
+                if ch not in unpartitioned_chains:
+                    unpartitioned_chains.append(ch)
+        if unpartitioned_hetatms:
+            raise ValidationError(
+                "Unpartitioned non-polymer HETATM block(s) under crop_mode='none' and "
+                f"hetatm_policy='preserve' on chain(s) {unpartitioned_chains}: "
+                f"{', '.join(unpartitioned_hetatms)}.",
+                hint=(
+                    f"Include chain(s) {unpartitioned_chains} in paratope_chains / antigen_chains "
+                    "(--paratope / --antigen), or switch to crop_mode='chains' (--crop-mode chains)."
+                ),
+            )
+
+    if policy == HetatmPolicy.PRESERVE:
+        cleaned = _enforce_hetatm_policy(
+            cropped,
+            block_partners={},
+            hetatm_policy=policy,
+            interface_hetatm_cutoff=interface_hetatm_cutoff,
+            warnings=warnings,
+        )
+    else:
+        crop_starts, crop_block_types, crop_is_polymer = _block_metadata(cropped)
+        crop_links = _detect_covalent_links(
+            cropped, crop_starts, crop_block_types, crop_is_polymer
+        )
+        crop_partners = _resolve_block_partners(
+            cropped,
+            crop_starts,
+            crop_links,
+            paratope_set,
+            antigen_set,
+        )
+        cleaned = _enforce_hetatm_policy(
+            cropped,
+            block_partners=crop_partners,
+            hetatm_policy=policy,
+            interface_hetatm_cutoff=interface_hetatm_cutoff,
+            warnings=warnings,
+        )
 
     numbering_map = NumberingMap.from_atom_array(cleaned)
     block_types = numbering_map.block_types
@@ -809,14 +1204,20 @@ def prepare_complex(
         [not bool(np.any(cleaned.hetero[int(starts[b]) : int(starts[b + 1])])) for b in range(n_blocks)],
         dtype=bool,
     )
+    covalent_links = _detect_covalent_links(cleaned, starts, block_types, is_polymer)
+    final_partners = _resolve_block_partners(
+        cleaned,
+        starts,
+        covalent_links,
+        paratope_set,
+        antigen_set,
+    )
     paratope_indices = frozenset(
-        b for b in range(n_blocks) if numbering_map.to_residue_id(b).chain in paratope_set
+        b for b, partner in final_partners.items() if partner == "paratope"
     )
     antigen_indices = frozenset(
-        b for b in range(n_blocks) if numbering_map.to_residue_id(b).chain in antigen_set
+        b for b, partner in final_partners.items() if partner == "antigen"
     )
-
-    covalent_links = _detect_covalent_links(cleaned, starts, block_types, is_polymer)
     chain_breaks = _detect_chain_breaks(cleaned, starts, numbering_map, is_polymer, warnings)
     artificial_cuts = frozenset(
         numbering_map.to_index(rid) for rid in cut_rids if rid in numbering_map

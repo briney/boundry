@@ -46,7 +46,11 @@ from boundry.scoring.phase2 import (
     Phase2Stats,
     build_pose_stack_from_prepared,
 )
-from boundry.workflows.optimize import OptimizeConfig, optimize_interface
+from boundry.workflows.optimize import (
+    OptimizeConfig,
+    check_optimize,
+    optimize_interface,
+)
 from boundry.workflows.oracle import (
     ORACLE_COLUMN_NAMES,
     build_oracle_arrow_schema,
@@ -55,7 +59,9 @@ from boundry.workflows.oracle import (
 )
 from boundry.workflows.score import (
     PreparedScoringPlan,
+    check_mutations,
     combine_protocol_ddg_results,
+    generate_ensemble,
     resolve_scoring_mode,
     score_mutations,
 )
@@ -945,19 +951,23 @@ def test_review_regressions_hetatm_medoid_scan_preflight_and_single_file_errors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. combined_ensemble_for_medoid succeeds across distinct ligand chem_dbs (HetatmPolicy.PRESERVE)
+    # 1. combined_ensemble_for_medoid stacks shared cached ligand contexts (n_poses==2)
+    # and falls back cleanly across distinct prepare_ligands ChemicalDatabase instances (n_poses==1)
     het_spec = ComplexSpec(
         structure_path=mini_interface_with_hetatm_pdb,
         paratope_chains=("H",),
         antigen_chains=("A",),
     )
     het_prep = prepare_complex(het_spec, hetatm_policy=HetatmPolicy.PRESERVE)
+    het_prep_other = prepare_complex(het_spec, hetatm_policy=HetatmPolicy.PRESERVE)
     coords0 = torch.as_tensor(het_prep.atom_array.coord, dtype=torch.float32)
     coords1 = coords0.clone()
     coords1[:, 2] += 0.25
-    # Two independent pose_stack builds create distinct prepare_ligands ChemicalDatabase instances
     ps_lig_0 = build_pose_stack_from_prepared(het_prep, coords0, torch.device("cpu"))
-    ps_lig_1 = build_pose_stack_from_prepared(het_prep, coords1, torch.device("cpu"))
+    ps_lig_same_ctx = build_pose_stack_from_prepared(het_prep, coords1, torch.device("cpu"))
+    ps_lig_distinct_ctx = build_pose_stack_from_prepared(
+        het_prep_other, coords1, torch.device("cpu")
+    )
     runner_het = PreparedScoringPlan(
         prepared=het_prep,
         plan=resolve_scoring_mode(mode="fast"),
@@ -972,7 +982,18 @@ def test_review_regressions_hetatm_medoid_scan_preflight_and_single_file_errors(
         cache_hit=False,
     )
     runner_het._ensembles[1] = EnsembleResult(
-        pose_stack=ps_lig_1,
+        pose_stack=ps_lig_same_ctx,
+        frame_energies=(0.0,),
+        active_region_indices=frozenset(range(len(het_prep.numbering_map))),
+        cache_key=None,
+        cache_hit=False,
+    )
+    medoid_shared = runner_het.combined_ensemble_for_medoid()
+    assert medoid_shared is not None
+    assert medoid_shared.pose_stack.n_poses == 2
+
+    runner_het._ensembles[1] = EnsembleResult(
+        pose_stack=ps_lig_distinct_ctx,
         frame_energies=(0.0,),
         active_region_indices=frozenset(range(len(het_prep.numbering_map))),
         cache_key=None,
@@ -1089,4 +1110,143 @@ def test_review_regressions_hetatm_medoid_scan_preflight_and_single_file_errors(
     assert "c_missing" in err_log.read_text(encoding="utf-8")
     assert "WARNING:" in res_broken.stderr
     assert str(err_log) in res_broken.stderr
+
+
+def test_accurate_mode_check_and_score_fail_before_stage1_on_unmatched_organic_ligand(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        score_module, "detect_runtime", lambda _dev=None: _cpu_runtime_info(has_openmm=True)
+    )
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: object() if name == "pdbfixer" else orig_find_spec(name, package),
+    )
+
+    # Add an unmatched organic ligand HETATM (BEN benzene ring) on chain A near the interface.
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if line.strip() != "END"
+    ]
+    ben_lines = [
+        "HETATM  301  C1  BEN A 401       3.000   5.000   0.000  1.00  0.00           C  ",
+        "HETATM  302  C2  BEN A 401       4.390   5.000   0.000  1.00  0.00           C  ",
+        "HETATM  303  C3  BEN A 401       5.085   6.204   0.000  1.00  0.00           C  ",
+        "HETATM  304  C4  BEN A 401       4.390   7.408   0.000  1.00  0.00           C  ",
+        "HETATM  305  C5  BEN A 401       3.000   7.408   0.000  1.00  0.00           C  ",
+        "HETATM  306  C6  BEN A 401       2.305   6.204   0.000  1.00  0.00           C  ",
+    ]
+    lig_pdb = tmp_path / "mini_with_ben.pdb"
+    lig_pdb.write_text("\n".join([*base_lines, *ben_lines, "END", ""]), encoding="utf-8")
+
+    spec = ComplexSpec(
+        structure_path=lig_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+
+    # 1) check_mutations(..., mode="accurate") fails fast with actionable --mode default hint.
+    with pytest.raises(ValidationError) as exc_check:
+        check_mutations(
+            spec,
+            ["H:A3W"],
+            mode="accurate",
+            hetatm_policy=HetatmPolicy.PRESERVE,
+            device="cpu",
+        )
+    assert "BEN" in exc_check.value.message
+    assert "--mode default" in exc_check.value.hint
+
+    # 2) score_mutations(..., mode="accurate") fails BEFORE Stage 1 runs.
+    def _forbid_stage1(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Stage 1 / Phase 1 must not execute for unsupported OpenMM HETATMs.")
+
+    monkeypatch.setattr(score_module, "_generate_from_prepared", _forbid_stage1)
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _forbid_stage1)
+
+    with pytest.raises(ValidationError) as exc_score:
+        score_mutations(
+            spec,
+            ["H:A3W"],
+            mode="accurate",
+            hetatm_policy=HetatmPolicy.PRESERVE,
+            device="cpu",
+        )
+    assert "BEN" in exc_score.value.message
+    assert "--mode default" in exc_score.value.hint
+
+    # 3) generate_ensemble(..., protocol="A-gbn2") fails BEFORE _generate_from_prepared runs.
+    with pytest.raises(ValidationError) as exc_ens:
+        generate_ensemble(
+            spec,
+            protocol="A-gbn2",
+            hetatm_policy=HetatmPolicy.PRESERVE,
+            device="cpu",
+        )
+    assert "BEN" in exc_ens.value.message
+    assert "--mode default" in exc_ens.value.hint
+
+    # 4) check_optimize and optimize_interface(..., mode="accurate") fail BEFORE Round 1 runs.
+    opt_cfg = OptimizeConfig(
+        designable_positions=("H:3",),
+        rounds=1,
+        mode="accurate",
+        hetatm_policy=HetatmPolicy.PRESERVE,
+        device="cpu",
+    )
+    with pytest.raises(ValidationError) as exc_opt_chk:
+        check_optimize(spec, opt_cfg)
+    assert "BEN" in exc_opt_chk.value.message
+    assert "--mode default" in exc_opt_chk.value.hint
+
+    with pytest.raises(ValidationError) as exc_opt_run:
+        optimize_interface(spec, opt_cfg)
+    assert "BEN" in exc_opt_run.value.message
+    assert "--mode default" in exc_opt_run.value.hint
+
+
+def test_check_mutations_passes_covalent_links_to_shell_grouping(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from boundry.core.types import CovalentLink
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    prepared = prepare_complex(spec)
+    h1_idx = prepared.numbering_map.to_index(parse_mutation_set("H:S1A").mutations[0].residue_id)
+    a8_idx = len(prepared.numbering_map) - 1
+    linked_prepared = dc_replace(
+        prepared,
+        covalent_links=(CovalentLink(h1_idx, "OG", a8_idx, "C1", "glycosidic"),),
+    )
+
+    seen_links: list[tuple[CovalentLink, ...]] = []
+    orig_group = score_module.group_mutations_by_shell
+
+    def _spy_group(*args: Any, **kwargs: Any) -> Any:
+        seen_links.append(tuple(kwargs.get("covalent_links", ())))
+        return orig_group(*args, **kwargs)
+
+    monkeypatch.setattr(score_module, "group_mutations_by_shell", _spy_group)
+    report = check_mutations(
+        spec,
+        ["H:A3W"],
+        mode="fast",
+        device="cpu",
+        _prepared=linked_prepared,
+    )
+    assert report.num_unique_shells == 1
+    assert seen_links == [linked_prepared.covalent_links]
+
 

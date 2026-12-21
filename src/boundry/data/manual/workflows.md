@@ -6,9 +6,10 @@ Boundry supports three complementary, scheduler-agnostic workflows built on the 
 
 Passing a PDB or mmCIF structure to `boundry score` evaluates explicit single- or multi-site `MutationSet`s (`--mutations`) or full paratope/interface single-site saturation scans (`--scan`):
 
-- Runs fast CPU preflight validation via `--check` (`check_mutations`) before committing GPU time. For giant multi-domain or viral homotrimer antigens (`>1,000` residues), pass `--crop-radius 25.0` (implies `--crop-mode domains`) to trim distant ectodomains while preserving intact epitope segments and cut-flank MD restraints.
+- Runs fast CPU preflight validation via `--check` (`check_mutations`) before committing GPU time, including pure-Python OpenMM GLYCAM/ion validation under `--hetatm-policy preserve` when `--mode accurate` or OpenMM MD is selected. For giant multi-domain or viral homotrimer antigens (`>1,000` residues), pass `--crop-radius 25.0` (implies `--crop-mode domains`) to trim distant ectodomains while preserving intact epitope segments, atomically rescuing touched covalent glycan trees, and adding cut-flank MD restraints.
+- Under `--hetatm-policy preserve`, separate-chain covalent `N`-/`O`-glycans attached to `--paratope` or `--antigen` inherit their host partner automatically, while monatomic structural ions and `GLYCAM_06j-1` sugars run across all modes (`fast`, `default`, `accurate`) and arbitrary organic small-molecule ligands run in pure-`tmol` modes (`fast`, `default`).
 - Generates or loads the complex's Phase-1 wild-type `PoseStack` ensemble(s) once per complex (cached atomically under `--cache-dir` via `EnsembleCache`).
-- Partitions variants by their canonical `8.0 A` heavy-atom neighborhood shell (`group_mutations_by_shell`), executing the WT Phase-2 branch once per unique shell (a 19x WT compute reduction across full single-site saturation scans).
+- Partitions variants by their canonical `8.0 A` heavy-atom neighborhood shell (`group_mutations_by_shell`, expanding atomically over covalent `glycosidic` trees), executing the WT Phase-2 branch once per unique shell (a 19x WT compute reduction across full single-site saturation scans).
 - Returns `DdGResult` records in raw `tmol` `beta2016` REU containing `ddg_raw` (interface binding ddG), `ddg_stability_raw` (unbound monomer stability delta), ensemble uncertainty (`ddg_std`, `ddg_sem`, `ddg_median`), and per-term `beta2016` decompositions (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, `dunbrack_rot`, etc.).
 - Writes atomic `.json`, `.csv`, or canonical 16-column `.parquet` outputs when `--output` is supplied.
 
@@ -18,6 +19,10 @@ boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW,H:Y100
 
 boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation \
   --mode fast --cache-dir ./cache --output scan.parquet --json
+
+# Preserve separate-chain covalent N-/O-glycans and structural metal ions across all modes
+boundry score glycosylated.cif --paratope H,L --antigen A --hetatm-policy preserve \
+  --mutations H:G112W --mode accurate --cache-dir ./cache --json
 ```
 
 ## 2. Iterative Beam-Search Affinity Optimization (`boundry optimize` / `optimize_interface`)
@@ -26,7 +31,7 @@ boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation 
 
 ### Round Execution & Two-Stage Epistasis
 
-1. **Designable position selection**: Pass explicit residue IDs via `--positions` (e.g., `H:100A,H:101`) or omit `--positions` to auto-select canonical polymer paratope residues within `--design-radius` (default `6.0 A`) of `--antigen`, automatically excluding disulfide-bonded cysteines, covalently conjugated blocks, and (unless `--allow-interface-breaks` is passed) residues within `8.0 A` of a polymer chain break.
+1. **Designable position selection**: Pass explicit residue IDs via `--positions` (e.g., `H:100A,H:101`) or omit `--positions` to auto-select canonical polymer paratope residues within `--design-radius` (default `6.0 A`) of `--antigen` (including preserved epitope glycans and ions), automatically excluding non-polymer blocks, disulfide-bonded cysteines, covalently glycosylated `ASN`/`SER`/`THR` anchor residues, and (unless `--allow-interface-breaks` is passed) residues within `8.0 A` of a polymer chain break. Polymer residues contacting preserved glycans or non-bonded structural metal ions remain freely designable.
 2. **Proposal step**:
    - **Standalone beam search**: When `--mutations-per-round 1`, enumerates all allowed single-site non-WT mutations per active lead (sharing the lead's Phase-1 ensemble(s) and 19x WT shell amortization). When `--mutations-per-round >= 2`, runs a two-stage round on the SAME Phase-1 WT ensemble(s): Stage (i) scores all single-site mutations and retains the top `--top-k-singles` (default `15`) stability-passing singles (seeding distinct positions first); Stage (ii) generates and scores position-disjoint `2..m`-tuples (capped by `OptimizeConfig.max_combinations_per_lead`, default `256`) to capture epistasis directly.
    - **External proposers (`ProposalGenerator`)**: In Python, pass any object implementing `ProposalGenerator` to `optimize_interface(..., proposal_generator=...)` to plug in custom heuristics, language models, or RL/BayesOpt sequence generators without bundling neural models inside `boundry`.
@@ -41,10 +46,10 @@ boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation 
    - Composes cumulative mutations against Round-0 WT (handling multi-round same-site re-mutation and Round-0 WT reversion) and deduplicates convergent beam lineages by canonical cumulative mutation set so all `--beam-width` slots remain distinct sequences.
    - Under `--require-improvement` (default), requires `ddg_raw + ucb_lambda * ddg_sem < -improvement_margin` and halts early (`halted_early: true`, `halt_reason: "no_improving_candidates"`) if no candidate improves.
    - Pass `--reanchor-every N` to score winning cumulative `MutationSet`s directly against Round-0's WT ensemble(s) every `N` rounds and populate `BeamLead.reanchored_ddg`.
-5. **Lossless lead PDB materialization & lineage artifacts**:
-   - During scanning, only scalar `DdGResult` records are retained in memory; PDBs are materialized only for the top `--beam-width` round winners via `--lead-materialization parent_backbone_relax` (default, avoiding multi-round coordinate drift) or `medoid_frame` (SE(3)-invariant C-alpha distance-matrix medoid frame across the lead's ensemble).
-   - Lead PDB export preserves exact PDB/Chothia/IMGT/Kabat residue numbering (insertion codes such as `H:100A`, `H:100a`, negative residue numbers) and `HetatmPolicy.PRESERVE` non-polymer blocks without sequential CIF renumbering.
-   - When `--output-dir` is provided, Boundry atomically writes `<output-dir>/round_<r>/lead_<rank>.pdb`, `round_history.parquet`, `round_history.csv`, and `summary.json`. When `--output-dir` is omitted, intermediate multi-round PDBs live in an ephemeral temporary directory and returned mutated leads report `structure_path: null`.
+5. **Lossless lead PDB/mmCIF materialization & lineage artifacts**:
+   - During scanning, only scalar `DdGResult` records are retained in memory; lead structures are materialized only for the top `--beam-width` round winners via `--lead-materialization parent_backbone_relax` (default, avoiding multi-round coordinate drift) or `medoid_frame` (SE(3)-invariant C-alpha distance-matrix medoid frame across the lead's ensemble).
+   - Lead export preserves exact PDB/Chothia/IMGT/Kabat residue numbering (insertion codes such as `H:100A`, `H:100a`, negative residue numbers) and `HetatmPolicy.PRESERVE` non-polymer blocks (with original CCD names) without sequential CIF renumbering.
+   - When `--output-dir` is provided, Boundry atomically writes `<output-dir>/round_<r>/lead_<rank>.pdb` (or automatically `lead_<rank>.cif` when any preserved chain ID has length `> 1` or any residue name has length `> 3`), `round_history.parquet`, `round_history.csv`, and `summary.json`. When `--output-dir` is omitted, intermediate multi-round structures live in an ephemeral temporary directory and returned mutated leads report `structure_path: null`.
 
 ### Beam-Search CLI & `ProposalGenerator` Python Examples
 

@@ -37,6 +37,7 @@ from boundry.core.types import (
     ResidueId,
     parse_mutation_set,
 )
+from boundry.ensembles._glycam import validate_openmm_nonpolymers
 from boundry.ensembles.base import (
     VALID_RUNTIME_MODES,
     EnsembleResult,
@@ -572,6 +573,8 @@ class PreparedScoringPlan:
         generate_fn: Callable[..., EnsembleResult] | None = None,
         score_fn: Callable[..., tuple[list[DdGResult], Any]] | None = None,
     ) -> None:
+        if plan.requires_openmm and isinstance(prepared, PreparedComplex):
+            validate_openmm_nonpolymers(prepared)
         self.prepared = prepared
         self.plan = plan
         self.base_phase2 = base_phase2
@@ -870,6 +873,8 @@ def generate_ensemble(
         _require_openmm_runtime(runtime, caller="generate_ensemble")
 
     prepared = prepare_complex(complex_spec, hetatm_policy=hetatm_policy)
+    if isinstance(proto_cfg, (OpenMMMdConfig, OpenMMMdFastRelaxConfig)):
+        validate_openmm_nonpolymers(prepared)
     active_region = (
         resolve_interface_active_region(prepared, explicit_residues=active_residues)
         if active_residues is not None
@@ -925,6 +930,8 @@ def check_mutations(
         if _prepared is None
         else _prepared
     )
+    if plan.requires_openmm:
+        validate_openmm_nonpolymers(prepared)
     for mut_set in mutation_sets:
         validate_mutation_set(
             prepared,
@@ -941,6 +948,7 @@ def check_mutations(
         heavy_coords=heavy_coords,
         heavy_block_idx=heavy_block_idx,
         radius_angstrom=float(shell_radius),
+        covalent_links=prepared.covalent_links,
     )
 
     num_atoms = prepared.atom_array.array_length()
@@ -1017,6 +1025,8 @@ def score_mutations(
         if _prepared is None
         else _prepared
     )
+    if ensemble_pose_stack is None and plan is not None and plan.requires_openmm:
+        validate_openmm_nonpolymers(prepared)
     for mut_set in mutation_sets:
         validate_mutation_set(
             prepared,

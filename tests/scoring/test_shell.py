@@ -4,8 +4,15 @@ import torch
 
 from boundry.core.errors import ResidueNotFoundError, ValidationError
 from boundry.core.numbering import NumberingMap
-from boundry.core.types import AA_1TO3, MutationSet, ResidueId, parse_mutation_set
+from boundry.core.types import (
+    AA_1TO3,
+    CovalentLink,
+    MutationSet,
+    ResidueId,
+    parse_mutation_set,
+)
 from boundry.scoring import ShellGroup, group_mutations_by_shell, resolve_shell
+from boundry.scoring.shell import expand_glycosidic_components
 
 
 def _make_block_atom(
@@ -240,3 +247,82 @@ def test_resolve_shell_and_grouper_edge_cases_and_validation():
 
     with pytest.raises(ResidueNotFoundError):
         group_mutations_by_shell([parse_mutation_set("H:A99V")], nmap, coords, block_idx)
+
+
+def test_resolve_shell_and_grouping_expand_glycosidic_components_not_disulfides() -> None:
+    # Block 0 (target) within 8.0 A of block 1 (ASN host), which is glycosidically linked
+    # to block 2 (NAG1, 9.5 A) -> block 3 (MAN, 13.0 A), and block 1 also has a disulfide
+    # link to block 4 (CYS, 15.0 A).
+    atoms = [
+        _make_block_atom([0.0, 0.0, 0.0], "H", 1, "", "ALA"),
+        _make_block_atom([5.0, 0.0, 0.0], "A", 1, "", "ASN"),
+        _make_block_atom([9.5, 0.0, 0.0], "A", 301, "", "NAG", atom_name="C1", hetero=True),
+        _make_block_atom([13.0, 0.0, 0.0], "A", 302, "", "MAN", atom_name="C1", hetero=True),
+        _make_block_atom([15.0, 0.0, 0.0], "A", 2, "", "CYS"),
+    ]
+    nmap = NumberingMap.from_atom_array(struc.array(atoms))
+    heavy_coords = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [5.0, 0.0, 0.0],
+                [9.5, 0.0, 0.0],
+                [13.0, 0.0, 0.0],
+                [15.0, 0.0, 0.0],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    heavy_block_idx = torch.arange(5, dtype=torch.long)
+    links = (
+        CovalentLink(1, "ND2", 2, "C1", "glycosidic"),
+        CovalentLink(2, "O4", 3, "C1", "glycosidic"),
+        CovalentLink(1, "SG", 4, "SG", "disulfide"),
+    )
+
+    expanded = resolve_shell(
+        heavy_coords=heavy_coords,
+        heavy_block_idx=heavy_block_idx,
+        target_block_indices=[0],
+        radius_angstrom=8.0,
+        covalent_links=links,
+    )
+    assert expanded == frozenset({0, 1, 2, 3})
+
+    # Omitting covalent_links preserves legacy distance-only {0, 1} behavior.
+    legacy = resolve_shell(
+        heavy_coords=heavy_coords,
+        heavy_block_idx=heavy_block_idx,
+        target_block_indices=[0],
+        radius_angstrom=8.0,
+    )
+    assert legacy == frozenset({0, 1})
+
+    mut = parse_mutation_set("H:A1V")
+    grouped_expanded = group_mutations_by_shell(
+        mutation_sets=[mut],
+        numbering_map=nmap,
+        heavy_coords=heavy_coords,
+        heavy_block_idx=heavy_block_idx,
+        radius_angstrom=8.0,
+        covalent_links=links,
+    )
+    assert len(grouped_expanded) == 1
+    assert grouped_expanded[0].shell_indices == frozenset({0, 1, 2, 3})
+
+    grouped_legacy = group_mutations_by_shell(
+        mutation_sets=[mut],
+        numbering_map=nmap,
+        heavy_coords=heavy_coords,
+        heavy_block_idx=heavy_block_idx,
+        radius_angstrom=8.0,
+    )
+    assert len(grouped_legacy) == 1
+    assert grouped_legacy[0].shell_indices == frozenset({0, 1})
+
+    assert expand_glycosidic_components([1], links) == frozenset({1, 2, 3})
+    assert expand_glycosidic_components([3], links) == frozenset({1, 2, 3})
+    assert expand_glycosidic_components([0], links) == frozenset({0})
+    assert expand_glycosidic_components([], links) == frozenset()
+    assert expand_glycosidic_components([1], ()) == frozenset({1})
+

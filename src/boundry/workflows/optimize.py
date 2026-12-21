@@ -34,6 +34,7 @@ from boundry.core.types import (
     MutationSet,
     ResidueId,
 )
+from boundry.ensembles._glycam import validate_openmm_nonpolymers
 from boundry.ensembles.base import (
     EnsembleResult,
     ProtocolConfig,
@@ -746,25 +747,13 @@ def _resolve_plan_and_phase2_bases(
     return plan, base_phase2
 
 
-def _validate_lead_pdb_chain_ids(prepared: PreparedComplex, cfg: OptimizeConfig) -> None:
-    """Fail fast on multi-character chain IDs when lead PDB materialization will occur."""
-    if cfg.rounds <= 1 and cfg.output_dir is None:
-        return
-    bad_chains = sorted(
-        {
-            rid.chain
-            for rid in prepared.numbering_map.residue_ids
-            if len(rid.chain) > 1
-        }
-    )
-    if bad_chains:
-        raise ValidationError(
-            f"Cannot materialize lead PDB files for multi-character chain ID(s) {bad_chains}.",
-            hint=(
-                "PDB format only supports 1-character chain IDs. Rename multi-character mmCIF "
-                "chains to single characters, or run with rounds=1 and output_dir=None."
-            ),
-        )
+def _lead_structure_extension(prepared: PreparedComplex) -> Literal[".pdb", ".cif"]:
+    """Return '.cif' when any chain ID exceeds 1 char or any block type exceeds 3 chars."""
+    if any(len(rid.chain) > 1 for rid in prepared.numbering_map.residue_ids) or any(
+        len(bt) > 3 for bt in prepared.block_types
+    ):
+        return ".cif"
+    return ".pdb"
 
 
 def check_optimize(
@@ -790,7 +779,8 @@ def check_optimize(
             caller=f"mode='{plan.mode}'" if plan.mode else plan.protocol_id,
         )
     prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
-    _validate_lead_pdb_chain_ids(prepared, cfg)
+    if plan.requires_openmm:
+        validate_openmm_nonpolymers(prepared)
 
     positions = resolve_designable_positions(
         prepared,
@@ -823,6 +813,7 @@ def check_optimize(
             heavy_coords=heavy_coords,
             heavy_block_idx=heavy_block_idx,
             radius_angstrom=base_phase2.shell_radius,
+            covalent_links=prepared.covalent_links,
         )
         unique_shells = len(shell_groups)
     else:
@@ -1047,7 +1038,8 @@ def optimize_interface(
         )
 
     round0_prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
-    _validate_lead_pdb_chain_ids(round0_prepared, cfg)
+    if plan.requires_openmm:
+        validate_openmm_nonpolymers(round0_prepared)
     round0_cut_rids = frozenset(
         round0_prepared.numbering_map.to_residue_id(b_idx)
         for b_idx in round0_prepared.artificial_cut_block_indices
@@ -1424,14 +1416,18 @@ def optimize_interface(
                 lead_id = f"round_{round_idx}_lead_{rank}"
                 if should_materialize:
                     assert workdir is not None
-                    pdb_path = workdir / f"round_{round_idx}" / f"lead_{rank}.pdb"
                     parent_prepared = parent_prepared_by_id[cand.parent_lead.lead_id]
+                    lead_path = (
+                        workdir
+                        / f"round_{round_idx}"
+                        / f"lead_{rank}{_lead_structure_extension(parent_prepared)}"
+                    )
                     parent_phase2 = parent_phase2_by_id[cand.parent_lead.lead_id]
                     parent_ens = parent_ensemble_by_id.get(cand.parent_lead.lead_id)
                     materialize_lead_pdb(
                         parent_prepared,
                         cand.incremental_mutations,
-                        pdb_path,
+                        lead_path,
                         mode=cfg.lead_materialization,
                         ensemble_pose_stack=(
                             parent_ens.pose_stack if parent_ens is not None else None
@@ -1446,13 +1442,13 @@ def optimize_interface(
                         allow_interface_breaks=cfg.allow_interface_breaks,
                     )
                     lead_spec = ComplexSpec(
-                        structure_path=pdb_path,
+                        structure_path=lead_path,
                         paratope_chains=complex_spec.paratope_chains,
                         antigen_chains=complex_spec.antigen_chains,
                         crop_mode="none",
                         crop_radius_angstrom=None,
                     )
-                    structure_path: Path | None = pdb_path
+                    structure_path: Path | None = lead_path
                 else:
                     lead_spec = complex_spec
                     structure_path = None

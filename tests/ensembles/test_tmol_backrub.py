@@ -8,11 +8,17 @@ import numpy as np
 import pytest
 import tmol
 import torch
-from conftest import _CHAIN_A_LINES, _CHAIN_H_LINES
+from conftest import _CHAIN_A_LINES, _CHAIN_H_LINES, _HETATM_NAG_LINES
 
 from boundry.core.cache import EnsembleCache
 from boundry.core.prep import prepare_complex
-from boundry.core.types import ComplexSpec, HetatmPolicy, ResidueId, parse_mutation_set
+from boundry.core.types import (
+    ComplexSpec,
+    CovalentLink,
+    HetatmPolicy,
+    ResidueId,
+    parse_mutation_set,
+)
 from boundry.ensembles.base import (
     EnsembleGenerator,
     TmolBackrubConfig,
@@ -764,4 +770,167 @@ def test_tmol_backrub_mala_rejects_nonfinite_proposals_before_wpsm_and_uniform_g
             shifted_ps,
             frozenset(range(len(prepared.numbering_map))),
         )
+
+
+def _rotation_matrix_aligning(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Return a proper SO(3) rotation matrix carrying unit vector ``src`` onto ``dst``."""
+    u = src / np.linalg.norm(src)
+    v = dst / np.linalg.norm(dst)
+    cross = np.cross(u, v)
+    dot = float(np.dot(u, v))
+    sin_norm = float(np.linalg.norm(cross))
+    if sin_norm < 1e-8:
+        if dot > 0.0:
+            return np.eye(3, dtype=np.float64)
+        # 180-degree rotation around any axis orthogonal to u.
+        ortho = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = ortho - np.dot(ortho, u) * u
+        axis = axis / np.linalg.norm(axis)
+        return 2.0 * np.outer(axis, axis) - np.eye(3, dtype=np.float64)
+    k = cross / sin_norm
+    k_mat = np.array(
+        [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + sin_norm * k_mat + (1.0 - dot) * (k_mat @ k_mat)
+
+
+def _build_glycosylated_h4_pdb(path: Path) -> Path:
+    """Build mini interface PDB with ASN H:4 covalently N-glycosylated by NAG H:301."""
+    h_lines: list[str] = []
+    cg_coord = np.zeros(3, dtype=np.float64)
+    nd2_coord = np.zeros(3, dtype=np.float64)
+    for line in _CHAIN_H_LINES:
+        if not line.startswith("ATOM  "):
+            h_lines.append(line)
+            continue
+        resseq = int(line[22:26])
+        if resseq != 4:
+            h_lines.append(line)
+            continue
+        atom_name = line[12:16].strip()
+        element = line[76:78].strip()
+        if element == "H":
+            continue
+        if atom_name == "CG":
+            cg_coord = np.array(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+                dtype=np.float64,
+            )
+        if atom_name == "OD2":
+            nd2_coord = np.array(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+                dtype=np.float64,
+            )
+            line = f"{line[:12]} ND2 ASN{line[20:76]} N  "
+        else:
+            line = f"{line[:17]}ASN{line[20:]}"
+        h_lines.append(line)
+
+    # Orient right-handed D-NAG from _HETATM_NAG_LINES (without leaving O1/HO1) onto ASN H:4 ND2.
+    nag_parsed: list[tuple[str, str, np.ndarray]] = []
+    c1_orig = np.zeros(3, dtype=np.float64)
+    o1_orig = np.zeros(3, dtype=np.float64)
+    for line in _HETATM_NAG_LINES:
+        atom_name = line[12:16].strip()
+        element = line[76:78].strip()
+        xyz = np.array(
+            [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+            dtype=np.float64,
+        )
+        if atom_name == "C1":
+            c1_orig = xyz
+        elif atom_name == "O1":
+            o1_orig = xyz
+        if atom_name in {"O1", "HO1"}:
+            continue
+        nag_parsed.append((atom_name, element, xyz))
+
+    bond_dir = nd2_coord - cg_coord
+    bond_dir = bond_dir / np.linalg.norm(bond_dir)
+    rot = _rotation_matrix_aligning(c1_orig - o1_orig, bond_dir)
+    c1_target = nd2_coord + 1.45 * bond_dir
+
+    nag_lines: list[str] = []
+    for idx, (atom_name, element, xyz) in enumerate(nag_parsed, start=249):
+        new_xyz = c1_target + rot @ (xyz - c1_orig)
+        atom_field = f" {atom_name:<3s}" if len(atom_name) < 4 else f"{atom_name:<4s}"
+        nag_lines.append(
+            f"HETATM{idx:5d} {atom_field} NAG H 301    "
+            f"{new_xyz[0]:8.3f}{new_xyz[1]:8.3f}{new_xyz[2]:8.3f}"
+            f"  1.00  0.00          {element:>2s}  "
+        )
+
+    path.write_text("\n".join([*h_lines, *_CHAIN_A_LINES, *nag_lines, "END", ""]))
+    return path
+
+
+def test_backrub_corotates_interior_glycosylated_tree_without_shearing_bond(
+    tmp_path: Path,
+) -> None:
+    pdb_path = _build_glycosylated_h4_pdb(tmp_path / "glycan_backrub.pdb")
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    nmap = prepared.numbering_map
+    asn_idx = nmap.to_index(ResidueId("H", 4))
+    nag_idx = nmap.to_index(ResidueId("H", 301))
+    assert CovalentLink(asn_idx, "ND2", nag_idx, "C1", "glycosidic") in prepared.covalent_links
+
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+    pbt = pose_stack.packed_block_types
+
+    bt_asn = pbt.active_block_types[int(pose_stack.block_type_ind64[0, asn_idx].item())]
+    off_asn = int(pose_stack.block_coord_offset64[0, asn_idx].item())
+    nd2_atom = off_asn + int(bt_asn.atom_to_idx["ND2"])
+
+    bt_nag = pbt.active_block_types[int(pose_stack.block_type_ind64[0, nag_idx].item())]
+    off_nag = int(pose_stack.block_coord_offset64[0, nag_idx].item())
+    c1_atom = off_nag + int(bt_nag.atom_to_idx["C1"])
+
+    # 1) Full active_region including ASN + NAG -> segment moved_atom_mask covers both ASN and NAG,
+    #    and rotating by 0.2 rad preserves ASN:ND2 - NAG:C1 bond length within 1e-4 A.
+    all_blocks = frozenset(range(len(nmap)))
+    full_segs = enumerate_backrub_segments(prepared, pose_stack, all_blocks, min_sep=2, max_sep=6)
+    spanning = [s for s in full_segs if s.start_block < asn_idx < s.end_block]
+    assert len(spanning) > 0
+
+    seg = spanning[0]
+    assert bool(seg.moved_atom_mask[off_asn : off_asn + bt_asn.n_atoms].all().item())
+    assert bool(seg.moved_atom_mask[off_nag : off_nag + bt_nag.n_atoms].all().item())
+
+    orig_coords = pose_stack.coords.clone()
+    bond_before = float((orig_coords[0, nd2_atom] - orig_coords[0, c1_atom]).norm().item())
+    origins = orig_coords[:, seg.ca_i_atom, :]
+    axes = orig_coords[:, seg.ca_j_atom, :] - origins
+    angles = torch.tensor([0.2], dtype=torch.float32, device=device)
+    rotated = rotate_around_axes(
+        orig_coords, origins, axes, angles, seg.moved_atom_mask.unsqueeze(0)
+    )
+    bond_after = float((rotated[0, nd2_atom] - rotated[0, c1_atom]).norm().item())
+    assert abs(bond_after - bond_before) < 1e-4
+
+    nag_disp = (
+        rotated[0, off_nag : off_nag + bt_nag.n_atoms]
+        - orig_coords[0, off_nag : off_nag + bt_nag.n_atoms]
+    ).norm(dim=-1)
+    assert float(nag_disp.max().item()) > 0.05
+
+    # Segments with ASN as start or end pivot keep NAG stationary and preserve the glycosidic bond.
+    pivot_segs = [s for s in full_segs if s.start_block == asn_idx or s.end_block == asn_idx]
+    assert len(pivot_segs) > 0
+    for pseg in pivot_segs:
+        assert not bool(pseg.moved_atom_mask[off_nag : off_nag + bt_nag.n_atoms].any().item())
+
+    # 2) Explicit active_region including ASN but omitting NAG -> no segment spans ASN as interior k.
+    partial_active = all_blocks - {nag_idx}
+    partial_segs = enumerate_backrub_segments(
+        prepared, pose_stack, partial_active, min_sep=2, max_sep=6
+    )
+    assert not any(s.start_block < asn_idx < s.end_block for s in partial_segs)
+    assert len(partial_segs) > 0
+
 

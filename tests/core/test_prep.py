@@ -840,4 +840,490 @@ def test_prepare_complex_domain_crop_stitches_short_gaps_pads_single_islands_and
     )
 
 
+def test_separate_chain_branched_nglycan_inherits_antigen_in_chains_and_domains_modes(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+
+    # Paratope H:1..3 along X at z=0.0 (rightmost C atom of H:3 at x=8.8)
+    for resseq, x in [(1, 0.0), (2, 3.8), (3, 7.6)]:
+        res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", resseq, (x, 0.0, 0.0))
+        lines.extend(res_lines)
+
+    # Antigen A:1..6 along X at z=16.0 (intact 3.8 A CA-CA, 1.4 A C-N; all > 15 A from H)
+    # A:4 is glycosylated ASN with ND2 pointing toward H at (11.4, 0.0, 14.0).
+    for resseq in range(1, 7):
+        x = (resseq - 1) * 3.8
+        res_name = "ASN" if resseq == 4 else "ALA"
+        extra = [("ND2", (11.4, 0.0, 14.0), "N")] if resseq == 4 else None
+        res_lines, serial = _peptide_residue_lines(
+            serial, res_name, "A", resseq, (x, 0.0, 16.0), extra_atoms=extra
+        )
+        lines.extend(res_lines)
+
+    # Separate-chain branched N-glycan on chain D:
+    # A:4(ND2) -> D:1(NAG) -> D:2(NAG) -> D:3(BMA) -> D:4(MAN)
+    #                      \-> D:5(FUC) via D:1:O6
+    # Only D:4(MAN) lies within 4.0 A of H (~2.33 A from H:3 C); D:3 is ~4.94 A away.
+    glycan_atoms = [
+        ("C1", "NAG", "D", 1, (11.4, 0.0, 12.55), "C"),
+        ("O5", "NAG", "D", 1, (10.4, 0.8, 12.0), "O"),
+        ("O4", "NAG", "D", 1, (11.4, 0.0, 10.6), "O"),
+        ("O6", "NAG", "D", 1, (13.0, 1.5, 12.0), "O"),
+        ("C1", "NAG", "D", 2, (11.4, 0.0, 9.16), "C"),
+        ("O5", "NAG", "D", 2, (10.4, 0.8, 8.6), "O"),
+        ("O4", "NAG", "D", 2, (11.4, 0.0, 7.2), "O"),
+        ("C1", "BMA", "D", 3, (11.4, 0.0, 5.76), "C"),
+        ("O5", "BMA", "D", 3, (10.4, 0.8, 5.2), "O"),
+        ("O3", "BMA", "D", 3, (11.4, 0.0, 4.2), "O"),
+        ("C1", "MAN", "D", 4, (11.4, 0.0, 2.76), "C"),
+        ("O4", "MAN", "D", 4, (10.0, 0.0, 2.0), "O"),
+        ("C1", "FUC", "D", 5, (13.0, 2.94, 12.0), "C"),
+        ("O5", "FUC", "D", 5, (13.8, 3.6, 12.5), "O"),
+    ]
+    for aname, rname, ch, rseq, xyz, elem in glycan_atoms:
+        lines.append(_pdb_line(serial, aname, rname, ch, rseq, xyz, element=elem, hetero=True))
+        serial += 1
+
+    # Unrelated chain Z:1..2 with its own separate-chain glycan Y:1(NAG)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "Z", 1, (60.0, 0.0, 60.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "Z", 2, (63.8, 0.0, 60.0), extra_atoms=[("ND2", (63.8, 1.5, 60.0), "N")]
+    )
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "C1", "NAG", "Y", 1, (63.8, 2.95, 60.0), element="C", hetero=True))
+    serial += 1
+
+    pdb_path = tmp_path / "branched_nglycan.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    # 1) crop_mode="chains", PRESERVE keeps A + D in antigen_block_indices, drops Z + Y.
+    spec_chains = ComplexSpec(
+        structure_path=pdb_path,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+        crop_mode="chains",
+    )
+    preserved = prepare_complex(spec_chains, hetatm_policy=HetatmPolicy.PRESERVE)
+    kept_chains = set(preserved.atom_array.chain_id.tolist())
+    assert kept_chains == {"H", "A", "D"}
+    assert "Z" not in kept_chains
+    assert "Y" not in kept_chains
+
+    idx_a4 = preserved.numbering_map.to_index(ResidueId("A", 4))
+    idx_d1 = preserved.numbering_map.to_index(ResidueId("D", 1))
+    idx_d2 = preserved.numbering_map.to_index(ResidueId("D", 2))
+    idx_d3 = preserved.numbering_map.to_index(ResidueId("D", 3))
+    idx_d4 = preserved.numbering_map.to_index(ResidueId("D", 4))
+    idx_d5 = preserved.numbering_map.to_index(ResidueId("D", 5))
+    assert preserved.paratope_block_indices == frozenset({0, 1, 2})
+    assert preserved.antigen_block_indices == frozenset(range(3, 14))
+    assert {idx_d1, idx_d2, idx_d3, idx_d4, idx_d5}.issubset(preserved.antigen_block_indices)
+    expected_links = {
+        CovalentLink(idx_a4, "ND2", idx_d1, "C1", "glycosidic"),
+        CovalentLink(idx_d1, "O4", idx_d2, "C1", "glycosidic"),
+        CovalentLink(idx_d1, "O6", idx_d5, "C1", "glycosidic"),
+        CovalentLink(idx_d2, "O4", idx_d3, "C1", "glycosidic"),
+        CovalentLink(idx_d3, "O3", idx_d4, "C1", "glycosidic"),
+    }
+    assert set(preserved.covalent_links) == expected_links
+
+    # 2) crop_mode="chains", STRICT raises InterfaceHetatmError naming D:* sugar.
+    with pytest.raises(InterfaceHetatmError) as strict_exc:
+        prepare_complex(spec_chains, hetatm_policy=HetatmPolicy.STRICT)
+    assert "D:4" in strict_exc.value.message
+
+    # 2b) With a tighter cutoff (2.0 A < 2.33 A to H, but > 1.45 A from D:1 to host A:4),
+    #     transitive partner classification ensures D:1..5 are checked only against paratope H
+    #     (distal -> stripped cleanly under STRICT instead of falsely flagging D:1 against A:4).
+    distal_strict = prepare_complex(
+        spec_chains,
+        hetatm_policy=HetatmPolicy.STRICT,
+        interface_hetatm_cutoff=2.0,
+    )
+    assert set(distal_strict.atom_array.chain_id.tolist()) == {"H", "A"}
+    assert distal_strict.covalent_links == ()
+    assert any("distal non-water HETATM" in w and "D:1" in w for w in distal_strict.warnings)
+
+    # 3) crop_mode="chains", WARN_AND_STRIP strips D sugars cleanly with warning.
+    stripped = prepare_complex(spec_chains, hetatm_policy=HetatmPolicy.WARN_AND_STRIP)
+    assert set(stripped.atom_array.chain_id.tolist()) == {"H", "A"}
+    assert stripped.covalent_links == ()
+    assert any("D:4" in w for w in stripped.warnings)
+
+    # 4) crop_mode="domains" with radius touching only distal D:4(MAN) rescues entire
+    #    A:4 + D:1..5 tree and pads A:4 so it is not an isolated 1-residue polymer island.
+    spec_domains = ComplexSpec(
+        structure_path=pdb_path,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+        crop_mode="domains",
+        crop_radius_angstrom=4.0,
+    )
+    dom = prepare_complex(spec_domains, hetatm_policy=HetatmPolicy.PRESERVE)
+    kept_a = [rid.resseq for rid in dom.numbering_map.residue_ids if rid.chain == "A"]
+    kept_d = [rid.resseq for rid in dom.numbering_map.residue_ids if rid.chain == "D"]
+    assert kept_a == [3, 4]
+    assert kept_d == [1, 2, 3, 4, 5]
+    assert "Z" not in set(dom.atom_array.chain_id.tolist())
+    assert "Y" not in set(dom.atom_array.chain_id.tolist())
+    dom_a3 = dom.numbering_map.to_index(ResidueId("A", 3))
+    dom_a4 = dom.numbering_map.to_index(ResidueId("A", 4))
+    dom_d = {dom.numbering_map.to_index(ResidueId("D", r)) for r in range(1, 6)}
+    assert dom.antigen_block_indices == frozenset({dom_a3, dom_a4, *dom_d})
+    assert dom.artificial_cut_block_indices == frozenset({dom_a3, dom_a4})
+    assert len(dom.covalent_links) == 5
+
+
+def test_ketose_sialic_acid_c2_link_and_residual_leaving_o1_o2_stripping(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+
+    # Paratope H:1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+
+    # Antigen A:1..3 with ASN at A:2 (ND2 at (0.0, 0.0, 6.0))
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (-3.8, 0.0, 4.5))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "A", 2, (0.0, 0.0, 4.5), extra_atoms=[("ND2", (0.0, 0.0, 6.0), "N")]
+    )
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 3, (3.8, 0.0, 4.5))
+    lines.extend(res_lines)
+
+    # D:1(XYS): C1 at 1.83 A from A:2:ND2 (tests 1.85 A cutoff), residual O1 + HO1 (0.98 A),
+    # non-leaving H1 on C1 (2.49 A from O1), true donor O3 (1.44 A from D:2:C2),
+    # and decoy donor O4 (1.84 A from D:2:C2, also <= 1.85 A, must lose to O3).
+    sugar_atoms = [
+        ("C1", "XYS", "D", 1, (0.0, 0.0, 7.83), "C"),
+        ("O5", "XYS", "D", 1, (-1.0, 1.0, 8.5), "O"),
+        ("O1", "XYS", "D", 1, (1.40, 0.0, 7.83), "O"),
+        ("HO1", "XYS", "D", 1, (1.40, 0.98, 7.83), "H"),
+        ("H1", "XYS", "D", 1, (-1.09, 0.0, 7.83), "H"),
+        ("O3", "XYS", "D", 1, (0.0, 0.0, 10.50), "O"),
+        ("O4", "XYS", "D", 1, (1.84, 0.0, 11.94), "O"),
+        # D:2(SIA): ketose with carboxylate C1/O1A/O1B, anomeric C2 (1.44 A from D:1:O3),
+        # ring O6, and residual leaving O2 + HO2 (0.98 A from O2).
+        ("C1", "SIA", "D", 2, (0.0, 1.5, 11.94), "C"),
+        ("O1A", "SIA", "D", 2, (1.0, 2.2, 11.94), "O"),
+        ("O1B", "SIA", "D", 2, (-1.0, 2.2, 11.94), "O"),
+        ("C2", "SIA", "D", 2, (0.0, 0.0, 11.94), "C"),
+        ("O6", "SIA", "D", 2, (-1.2, 0.0, 12.60), "O"),
+        ("O2", "SIA", "D", 2, (0.0, -1.40, 11.94), "O"),
+        ("HO2", "SIA", "D", 2, (0.0, -2.38, 11.94), "H"),
+    ]
+    for aname, rname, ch, rseq, xyz, elem in sugar_atoms:
+        lines.append(_pdb_line(serial, aname, rname, ch, rseq, xyz, element=elem, hetero=True))
+        serial += 1
+
+    pdb_path = tmp_path / "ketose_leaving.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+
+    idx_a2 = prepared.numbering_map.to_index(ResidueId("A", 2))
+    idx_d1 = prepared.numbering_map.to_index(ResidueId("D", 1))
+    idx_d2 = prepared.numbering_map.to_index(ResidueId("D", 2))
+
+    assert prepared.covalent_links == (
+        CovalentLink(idx_a2, "ND2", idx_d1, "C1", "glycosidic"),
+        CovalentLink(idx_d1, "O3", idx_d2, "C2", "glycosidic"),
+    )
+    assert {idx_d1, idx_d2}.issubset(prepared.antigen_block_indices)
+
+    d1_atoms = set(
+        prepared.atom_array.atom_name[
+            (prepared.atom_array.chain_id == "D") & (prepared.atom_array.res_id == 1)
+        ].tolist()
+    )
+    d2_atoms = set(
+        prepared.atom_array.atom_name[
+            (prepared.atom_array.chain_id == "D") & (prepared.atom_array.res_id == 2)
+        ].tolist()
+    )
+    assert "O1" not in d1_atoms
+    assert "HO1" not in d1_atoms
+    assert "H1" in d1_atoms
+    assert "O2" not in d2_atoms
+    assert "HO2" not in d2_atoms
+    assert any("leaving" in w.lower() and "D:1" in w and "D:2" in w for w in prepared.warnings)
+
+    # Structural ketose detection (non-SIA/SLB resname KDN carrying C1/O1A/O1B/C2/O6)
+    # and exclusion of ketose ring oxygen O6 as a glycosidic donor (O8 still acts as donor).
+    kdn_lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    kdn_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "A", 1, (0.0, 0.0, 5.0), extra_atoms=[("ND2", (0.0, 0.0, 6.5), "N")]
+    )
+    kdn_lines.extend(res_lines)
+    # D:1(KDN): ketose detected structurally, C2 linked to A:1:ND2 (1.45 A); carries O6 (ring)
+    # and O8 (exocyclic). D:2(SLB): C2 is 1.44 A from D:1:O8, while decoy ring O6 of D:1 is
+    # placed 1.35 A from D:2:C2 to confirm ketose ring O6 is excluded as a donor!
+    kdn_atoms = [
+        ("C1", "KDN", "D", 1, (0.0, 1.5, 7.95), "C"),
+        ("O1A", "KDN", "D", 1, (1.0, 2.2, 7.95), "O"),
+        ("O1B", "KDN", "D", 1, (-1.0, 2.2, 7.95), "O"),
+        ("C2", "KDN", "D", 1, (0.0, 0.0, 7.95), "C"),
+        ("O6", "KDN", "D", 1, (1.35, 0.0, 11.44), "O"),
+        ("O8", "KDN", "D", 1, (0.0, 0.0, 10.00), "O"),
+        ("O2", "KDN", "D", 1, (0.0, -1.40, 7.95), "O"),
+        ("C2", "SLB", "D", 2, (0.0, 0.0, 11.44), "C"),
+        ("O6", "SLB", "D", 2, (-1.2, 0.0, 12.10), "O"),
+    ]
+    for aname, rname, ch, rseq, xyz, elem in kdn_atoms:
+        kdn_lines.append(_pdb_line(serial, aname, rname, ch, rseq, xyz, element=elem, hetero=True))
+        serial += 1
+
+    kdn_pdb = tmp_path / "structural_ketose_o6_excl.pdb"
+    kdn_pdb.write_text("".join(kdn_lines) + "END\n")
+    kdn_prep = prepare_complex(
+        ComplexSpec(
+            structure_path=kdn_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    kdn_a1 = kdn_prep.numbering_map.to_index(ResidueId("A", 1))
+    kdn_d1 = kdn_prep.numbering_map.to_index(ResidueId("D", 1))
+    kdn_d2 = kdn_prep.numbering_map.to_index(ResidueId("D", 2))
+    assert kdn_prep.covalent_links == (
+        CovalentLink(kdn_a1, "ND2", kdn_d1, "C2", "glycosidic"),
+        CovalentLink(kdn_d1, "O8", kdn_d2, "C2", "glycosidic"),
+    )
+    kdn_d1_atoms = set(
+        kdn_prep.atom_array.atom_name[
+            (kdn_prep.atom_array.chain_id == "D") & (kdn_prep.atom_array.res_id == 1)
+        ].tolist()
+    )
+    assert "O2" not in kdn_d1_atoms
+
+
+def test_inter_partner_glycosidic_link_raises_while_inter_partner_disulfide_succeeds(
+    tmp_path: Path,
+) -> None:
+    # 1a) Separate-chain sugar D:1 bridging paratope H:2(ASN:ND2) -> D:1(NAG) -> antigen A:301(MAN)
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 1, (-3.8, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "H", 2, (0.0, 0.0, 0.0), extra_atoms=[("ND2", (0.0, 0.0, 1.5), "N")]
+    )
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "C1", "NAG", "D", 1, (0.0, 0.0, 2.95), element="C", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "O4", "NAG", "D", 1, (0.0, 0.0, 5.00), element="O", hetero=True))
+    serial += 1
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (-3.8, 0.0, 9.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "SER", "A", 2, (0.0, 0.0, 9.0))
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "C1", "MAN", "A", 301, (0.0, 0.0, 6.44), element="C", hetero=True))
+    serial += 1
+
+    cross_glyc_pdb = tmp_path / "inter_partner_glyc.pdb"
+    cross_glyc_pdb.write_text("".join(lines) + "END\n")
+    with pytest.raises(ValidationError, match="glycosidic"):
+        prepare_complex(
+            ComplexSpec(
+                structure_path=cross_glyc_pdb,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+                crop_mode="chains",
+            ),
+            hetatm_policy=HetatmPolicy.PRESERVE,
+        )
+
+    # 1b) Direct inter-partner glycosidic bond: H:2(ASN:ND2) -> A:301(NAG:C1)
+    direct_lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "H", 2, (0.0, 0.0, 0.0), extra_atoms=[("ND2", (0.0, 0.0, 1.5), "N")]
+    )
+    direct_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 2, (0.0, 0.0, 6.0))
+    direct_lines.extend(res_lines)
+    direct_lines.append(
+        _pdb_line(serial, "C1", "NAG", "A", 301, (0.0, 0.0, 2.95), element="C", hetero=True)
+    )
+    direct_pdb = tmp_path / "direct_inter_partner_glyc.pdb"
+    direct_pdb.write_text("".join(direct_lines) + "END\n")
+    with pytest.raises(ValidationError, match="glycosidic"):
+        prepare_complex(
+            ComplexSpec(
+                structure_path=direct_pdb,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+                crop_mode="chains",
+            ),
+            hetatm_policy=HetatmPolicy.PRESERVE,
+        )
+
+    # 2) Protein-only H:2(CYS:SG) bonded to A:2(CYS:SG) (2.05 A disulfide) succeeds cleanly.
+    ss_lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 1, (-3.8, 0.0, 0.0))
+    ss_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "CYS", "H", 2, (0.0, 0.0, 0.0), extra_atoms=[("SG", (0.0, 0.0, 1.50), "S")]
+    )
+    ss_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (-3.8, 0.0, 5.0))
+    ss_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial, "CYS", "A", 2, (0.0, 0.0, 5.0), extra_atoms=[("SG", (0.0, 0.0, 3.55), "S")]
+    )
+    ss_lines.extend(res_lines)
+
+    ss_pdb = tmp_path / "inter_partner_disulfide.pdb"
+    ss_pdb.write_text("".join(ss_lines) + "END\n")
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=ss_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        )
+    )
+    assert prepared.covalent_links == (CovalentLink(1, "SG", 3, "SG", "disulfide"),)
+    assert prepared.paratope_block_indices == frozenset({0, 1})
+    assert prepared.antigen_block_indices == frozenset({2, 3})
+
+
+def test_unpartitioned_hetatm_in_crop_mode_none_preserve_raises_validation_error(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (0.0, 0.0, 4.5))
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "ZN", "ZN", "X", 901, (5.0, 0.0, 2.2), element="ZN", hetero=True))
+
+    pdb_path = tmp_path / "unpartitioned_zn.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    with pytest.raises(ValidationError) as exc_info:
+        prepare_complex(
+            ComplexSpec(
+                structure_path=pdb_path,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+                crop_mode="none",
+            ),
+            hetatm_policy=HetatmPolicy.PRESERVE,
+        )
+    combined = f"{exc_info.value.message} {exc_info.value.hint}"
+    assert "X" in combined
+    assert "crop_mode='chains'" in combined
+
+    # Switching to crop_mode="chains" drops the unpartitioned ZN cleanly.
+    cropped_ok = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert set(cropped_ok.atom_array.chain_id.tolist()) == {"H", "A"}
+
+    # Unassigned polymer chain under crop_mode="none" + PRESERVE retains backward compatibility.
+    poly_lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    poly_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (0.0, 0.0, 4.5))
+    poly_lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "U", 1, (30.0, 0.0, 0.0))
+    poly_lines.extend(res_lines)
+    poly_pdb = tmp_path / "unassigned_poly_none.pdb"
+    poly_pdb.write_text("".join(poly_lines) + "END\n")
+    poly_ok = prepare_complex(
+        ComplexSpec(
+            structure_path=poly_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="none",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert set(poly_ok.atom_array.chain_id.tolist()) == {"H", "A", "U"}
+    assert poly_ok.paratope_block_indices == frozenset({0})
+    assert poly_ok.antigen_block_indices == frozenset({1})
+
+
+def test_orphaned_separate_chain_glycan_dropped_when_incomplete_host_asn_stripped(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+
+    # Paratope H:1..2
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "H", 2, (3.8, 0.0, 0.0))
+    lines.extend(res_lines)
+
+    # Antigen A:1 (complete), A:2 (ASN missing mainchain C atom!), A:3 (complete)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (0.0, 0.0, 4.5))
+    lines.extend(res_lines)
+    lines.append(_pdb_line(serial, "N", "ASN", "A", 2, (2.6, 0.0, 4.5), element="N"))
+    serial += 1
+    lines.append(_pdb_line(serial, "CA", "ASN", "A", 2, (3.8, 0.0, 4.5), element="C"))
+    serial += 1
+    lines.append(_pdb_line(serial, "ND2", "ASN", "A", 2, (3.8, 0.0, 6.0), element="N"))
+    serial += 1
+    res_lines, serial = _peptide_residue_lines(serial, "VAL", "A", 3, (7.6, 0.0, 4.5))
+    lines.extend(res_lines)
+
+    # Separate-chain glycan D:1(NAG) -> D:2(NAG) bonded to incomplete A:2:ND2
+    lines.append(_pdb_line(serial, "C1", "NAG", "D", 1, (3.8, 0.0, 7.45), element="C", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "O4", "NAG", "D", 1, (3.8, 0.0, 9.00), element="O", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "C1", "NAG", "D", 2, (3.8, 0.0, 10.44), element="C", hetero=True))
+    serial += 1
+
+    pdb_path = tmp_path / "orphaned_glycan.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert prepared.block_types == ("TYR", "GLY", "ALA", "VAL")
+    assert "D" not in set(prepared.atom_array.chain_id.tolist())
+    assert prepared.paratope_block_indices == frozenset({0, 1})
+    assert prepared.antigen_block_indices == frozenset({2, 3})
+    assert prepared.covalent_links == ()
+    assert any("missing required mainchain atoms" in w for w in prepared.warnings)
+
+
+
 

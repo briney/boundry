@@ -11,7 +11,7 @@ import torch
 
 from boundry.core.errors import ResidueNotFoundError, ValidationError
 from boundry.core.prep import PreparedComplex, prepare_complex
-from boundry.core.types import ComplexSpec, HetatmPolicy, ResidueId
+from boundry.core.types import ComplexSpec, CovalentLink, HetatmPolicy, ResidueId
 from boundry.ensembles.base import (
     EnsembleGenerator,
     EnsembleResult,
@@ -340,3 +340,57 @@ def test_resolve_interface_active_region_12a_and_explicit_residues(
         normalize_active_region(prepared, [True], default_radius_angstrom=12.0)
     with pytest.raises(ValueError):
         normalize_active_region(prepared, [len(nmap)], default_radius_angstrom=12.0)
+
+
+def test_resolve_interface_active_region_expands_glycosidic_tree_atomically(
+    tmp_path: Path,
+) -> None:
+    from biotite.structure.io.pdb import PDBFile
+
+    # Glycosylated ASN (A:1) inside 12.0 A interface with NAG (A:301) and distal MAN (A:302) at 14.5 A,
+    # plus disulfide-linked CYS (A:2 inside 12.0 A -> A:3 distal at 15.0 A) that must NOT expand.
+    atoms = [
+        *_backbone_residue(0.0, "H", 1),
+        *_backbone_residue(10.0, "A", 1, "ASN"),
+        _atom([11.0, 0.0, 0.0], "A", 1, "ASN", atom_name="ND2", element="N"),
+        *_backbone_residue(10.5, "A", 2, "CYS"),
+        _atom([11.5, 5.0, 0.0], "A", 2, "CYS", atom_name="SG", element="S"),
+        *_backbone_residue(15.0, "A", 3, "CYS"),
+        _atom([13.5, 5.0, 0.0], "A", 3, "CYS", atom_name="SG", element="S"),
+        _atom([12.45, 0.0, 0.0], "A", 301, "NAG", atom_name="C1", element="C", hetero=True),
+        _atom([13.10, 0.0, 0.0], "A", 301, "NAG", atom_name="O4", element="O", hetero=True),
+        _atom([14.50, 0.0, 0.0], "A", 302, "MAN", atom_name="C1", element="C", hetero=True),
+    ]
+    pdb_path = tmp_path / "glycosylated_active_region.pdb"
+    pdb_file = PDBFile()
+    pdb_file.set_structure(struc.array(atoms))
+    pdb_file.write(pdb_path)
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    nmap = prepared.numbering_map
+    h1 = nmap.to_index(ResidueId("H", 1))
+    asn_a1 = nmap.to_index(ResidueId("A", 1))
+    cys_a2 = nmap.to_index(ResidueId("A", 2))
+    cys_a3 = nmap.to_index(ResidueId("A", 3))
+    nag = nmap.to_index(ResidueId("A", 301))
+    man = nmap.to_index(ResidueId("A", 302))
+
+    assert CovalentLink(asn_a1, "ND2", nag, "C1", "glycosidic") in prepared.covalent_links
+    assert CovalentLink(nag, "O4", man, "C1", "glycosidic") in prepared.covalent_links
+    assert CovalentLink(cys_a2, "SG", cys_a3, "SG", "disulfide") in prepared.covalent_links
+
+    active = resolve_interface_active_region(prepared, radius_angstrom=12.0)
+    assert active == frozenset({h1, asn_a1, cys_a2, nag, man})
+    assert cys_a3 not in active
+
+    # Explicit residues do not auto-expand glycosidic trees.
+    explicit = resolve_interface_active_region(
+        prepared,
+        radius_angstrom=12.0,
+        explicit_residues=[ResidueId("A", 1)],
+    )
+    assert explicit == frozenset({asn_a1})
+

@@ -1276,3 +1276,90 @@ def test_partition_entries_disambiguates_mixed_source_structure_paths(
     assert sorted_keys == ["1MNI_H_A__ab_bind", "1MNI_H_A__skempi_v2"]
     assert grouped["1MNI_H_A__skempi_v2"][0].structure_path == sk_dir / "1MNI.pdb"
     assert grouped["1MNI_H_A__ab_bind"][0].structure_path == ab_dir / "1MNI.pdb"
+
+
+def test_per_site_shell_forwards_covalent_links_to_shell_grouping(
+    tmp_path: Path,
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    import torch
+
+    from boundry.core.types import CovalentLink, parse_mutation_set
+    from boundry.scoring.phase2 import Phase2Config
+
+    pdb_file = tmp_path / "1MNI.pdb"
+    pdb_file.write_text(mini_interface_pdb.read_text(encoding="utf-8"), encoding="utf-8")
+    base_prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_file, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.WARN_AND_STRIP,
+    )
+    # Link in-shell block 3 (H:4) glycosidically to distal block 15 (A:8), which is >8.0 A from H:3.
+    linked_prepared = dataclasses.replace(
+        base_prepared,
+        covalent_links=(CovalentLink(3, "ND2", 15, "C1", "glycosidic"),),
+    )
+
+    captured_active_regions: list[frozenset[int] | None] = []
+    real_generate = runner_mod._generate_from_prepared
+
+    def spy_generate(
+        prep_arg: Any,
+        proto_cfg: Any,
+        device: Any,
+        *,
+        active_region: frozenset[int] | None = None,
+        cache: Any = None,
+    ) -> Any:
+        captured_active_regions.append(active_region)
+        return real_generate(
+            prep_arg,
+            proto_cfg,
+            device,
+            active_region=active_region,
+            cache=cache,
+        )
+
+    monkeypatch.setattr(runner_mod, "_generate_from_prepared", spy_generate)
+
+    entry = runner_mod.BenchmarkEntry(
+        entry_id="test:1MNI:H:3:ALA->TRP",
+        pdb_id="1MNI",
+        structure_path=pdb_file,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+        mutation_set=parse_mutation_set("H:A3W"),
+        ddg_exp=1.0,
+        temperature_kelvin=298.15,
+        replicate_count=1,
+        replicate_std=0.0,
+        is_censored=False,
+        censor_direction=None,
+        cluster_id="c0",
+        source_dataset="skempi_v2",
+        is_antibody=True,
+        is_homology_model=False,
+        delta_sidechain_volume_a3=139.2,
+        is_single_point=True,
+        is_multi_point=False,
+        is_small_to_large=True,
+        is_affinity_improving=False,
+    )
+    backrub_cfg = TmolBackrubConfig(num_frames=1, num_steps=2, settle_max_iter=2, seed=0)
+    results, _t1, _t2, _hit = runner_mod._score_complex_task(
+        prepared=linked_prepared,
+        complex_entries=[entry],
+        proto_cfg=backrub_cfg,
+        is_per_site=True,
+        base_p2_config=Phase2Config(max_min_iter=2, seed=0),
+        allow_interface_breaks=False,
+        device=torch.device("cpu"),
+        cache=None,
+    )
+    assert len(results) == 1
+    assert len(captured_active_regions) == 1
+    assert captured_active_regions[0] is not None
+    assert 3 in captured_active_regions[0]
+    assert 15 in captured_active_regions[0]
