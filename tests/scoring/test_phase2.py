@@ -13,6 +13,7 @@ import tmol
 import torch
 
 import boundry.scoring as scoring_pkg
+from boundry.core.cache import EnsembleCache
 from boundry.core.errors import (
     InterfaceChainBreakError,
     InterfaceHetatmError,
@@ -32,11 +33,14 @@ from boundry.scoring.phase2 import (
     _INTRA_ONLY_SCORE_TYPES,
     _PARAM_DB_BY_CHEMDB_ID,
     _PARAM_DB_BY_PBT_ID,
+    _POSE_BUILD_CONTEXT_BY_PREPARED,
     Phase2Config,
     Phase2Stats,
     _build_block_type_metadata,
     _coerce_device,
+    _get_or_build_pose_context,
     _map_pose_atoms_to_blocks,
+    _resolve_shell_groups_for_ensemble,
     build_pose_stack_from_prepared,
     score_phase2_ensemble,
     settle_pose_stack,
@@ -1091,16 +1095,18 @@ def test_param_db_chemdb_fallback_preserves_ligand_db_across_repacked_pbt(
     import attr
     from tmol.pose._packed_block_types import PackedBlockTypes
 
-    prepared = _prepare_mini_complex(
+    orig_prepared = _prepare_mini_complex(
         mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE
     )
+    orig_prepared_id = id(orig_prepared)
     device = torch.device("cpu")
-    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
-    orig_ps = build_pose_stack_from_prepared(prepared, coords, device)
+    coords = torch.as_tensor(orig_prepared.atom_array.coord, dtype=torch.float32)
+    orig_ps = build_pose_stack_from_prepared(orig_prepared, coords, device)
     orig_pbt = orig_ps.packed_block_types
     orig_pbt_id = id(orig_pbt)
     chem_db_id = id(orig_pbt.chem_db)
 
+    assert (orig_prepared_id, device) in _POSE_BUILD_CONTEXT_BY_PREPARED
     assert orig_pbt_id in _PARAM_DB_BY_PBT_ID
     assert chem_db_id in _PARAM_DB_BY_CHEMDB_ID
 
@@ -1112,16 +1118,20 @@ def test_param_db_chemdb_fallback_preserves_ligand_db_across_repacked_pbt(
         device=device,
     )
     repacked_ps = attr.evolve(orig_ps, packed_block_types=repacked_pbt)
-    del orig_ps, orig_pbt
+    del orig_ps, orig_pbt, orig_prepared
     gc.collect()
 
     repacked_pbt_id = id(repacked_pbt)
+    assert (orig_prepared_id, device) not in _POSE_BUILD_CONTEXT_BY_PREPARED
     assert orig_pbt_id not in _PARAM_DB_BY_PBT_ID
     assert repacked_pbt_id not in _PARAM_DB_BY_PBT_ID
     assert chem_db_id in _PARAM_DB_BY_CHEMDB_ID
 
+    scoring_prepared = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE
+    )
     results, stats = score_phase2_ensemble(
-        prepared=prepared,
+        prepared=scoring_prepared,
         ensemble_pose_stack=repacked_ps,
         mutation_sets=[parse_mutation_set("H:A3W")],
         config=Phase2Config(max_min_iter=10),
@@ -1478,6 +1488,189 @@ def test_phase2_and_cpre_cuda_oom_backoff_halves_batch_and_preserves_results(
         scaled_cpre = TmolFastRelaxGenerator(cpre_cfg).generate(prepared, device)
     assert scaled_cpre.pose_stack.n_poses == 4
     assert scaled_batches and all(b == 2 for b in scaled_batches)
+
+
+def test_multi_frame_custom_non_ccd_organic_ligand_distance_bond_fallback(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tmol.ligand import LigandPreparationError
+
+    # 6-atom non-CCD organic ligand (1-pentanol heavy atoms, res_name="ZQX" absent from CCD)
+    # on chain A inside the 8.0 A interface of H:3.
+    zqx_lines = [
+        "HETATM  301  C1  ZQX A 501       5.000   0.000   4.000  1.00  0.00           C  ",
+        "HETATM  302  C2  ZQX A 501       6.250  -0.883   4.000  1.00  0.00           C  ",
+        "HETATM  303  C3  ZQX A 501       7.500   0.000   4.000  1.00  0.00           C  ",
+        "HETATM  304  C4  ZQX A 501       8.750  -0.883   4.000  1.00  0.00           C  ",
+        "HETATM  305  C5  ZQX A 501      10.000   0.000   4.000  1.00  0.00           C  ",
+        "HETATM  306  O1  ZQX A 501      11.168  -0.826   4.000  1.00  0.00           O  ",
+    ]
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
+    ligand_pdb = tmp_path / "mini_with_zqx_ligand.pdb"
+    ligand_pdb.write_text("\n".join([*base_lines, *zqx_lines, "END", ""]), encoding="utf-8")
+
+    prepared = _prepare_mini_complex(ligand_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+    assert prepared.block_types[-1] == "ZQX"
+    assert not bool(prepared.is_polymer[-1])
+
+    device = torch.device("cpu")
+    coords_2frames = _two_frame_coords(prepared, seed=77)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords_2frames, device)
+    assert pose_stack.n_poses == 2
+
+    ctx1 = _get_or_build_pose_context(prepared, device)
+    ctx2 = _get_or_build_pose_context(prepared, device)
+    assert ctx1 is ctx2
+
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=15, seed=0),
+        device=device,
+    )
+    assert len(results) == 1
+    assert np.isfinite(results[0].ddg_raw)
+    assert np.isfinite(results[0].ddg_stability_raw)
+    assert stats.max_abs_exterior_drift == 0.0
+
+    # Verify LigandPreparationError is wrapped in ValidationError with actionable hint.
+    fresh_prepared = _prepare_mini_complex(ligand_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+
+    def _raise_lig_err(*_args, **_kwargs):
+        raise LigandPreparationError("ZQX: invalid valence")
+
+    monkeypatch.setattr(tmol.io, "build_context_from_atom_array", _raise_lig_err)
+    with pytest.raises(ValidationError) as exc_info:
+        _get_or_build_pose_context(fresh_prepared, device)
+    assert exc_info.value.exit_code == 3
+    assert "ZQX" in exc_info.value.message
+    assert "--hetatm-policy warn_and_strip" in exc_info.value.hint
+
+
+def test_cross_interface_calcium_bridge_allows_cdr_mutation_without_unbound_explosion(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    # Place antigen CA ion 2.25 A from paratope ASP H:4 OD2 (7.646, 6.844, 4.351) so default
+    # tmol metal perception would attach :metal_* cross-interface coordination bonds.
+    ca_line = "HETATM  300 CA    CA A 401       6.874   7.620   6.318  1.00  0.00          CA  "
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
+    ca_pdb = tmp_path / "mini_with_ca_bridge.pdb"
+    ca_pdb.write_text("\n".join([*base_lines, ca_line, "END", ""]), encoding="utf-8")
+
+    prepared = _prepare_mini_complex(ca_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+
+    # 1) Pose block types contain no ":metal_" variants and CA has no inter_residue_connections.
+    pbt = pose_stack.packed_block_types
+    assigned_bt_names = [
+        pbt.active_block_types[int(bt_idx)].name
+        for bt_idx in pose_stack.block_type_ind64[0].tolist()
+        if int(bt_idx) >= 0
+    ]
+    assert not any(":metal_" in name for name in assigned_bt_names)
+
+    ca_idx = len(prepared.numbering_map) - 1
+    assert prepared.block_types[ca_idx] == "CA"
+    ca_conns = pose_stack.inter_residue_connections[0, ca_idx, :, 0]
+    assert bool((ca_conns == -1).all().item())
+
+    # 2) Mutating coordinating CDR residue H:4 (ASP -> ALA) succeeds cleanly with no unbound explosion.
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[parse_mutation_set("H:D4A")],
+        config=Phase2Config(max_min_iter=15, seed=0),
+        device=device,
+    )
+    assert len(results) == 1
+    assert np.isfinite(results[0].ddg_raw)
+    assert np.isfinite(results[0].ddg_stability_raw)
+    assert abs(results[0].ddg_stability_raw) < 50.0
+    assert stats.max_abs_exterior_drift == 0.0
+
+    # 3) Store and reload pose_stack through EnsembleCache and verify warm cache hit + identical coords.
+    cache = EnsembleCache(tmp_path / "ca_cache")
+    key = cache.compute_key(prepared, {"tag": "ca_bridge"}, frozenset({3, ca_idx}))
+    cache.put(key, prepared, pose_stack, (-10.0,), metadata={"test": True})
+    loaded = cache.get(key, prepared, device)
+    assert loaded is not None
+    loaded_ps, loaded_energies = loaded
+    assert loaded_energies == (-10.0,)
+    assert torch.equal(loaded_ps.coords, pose_stack.coords)
+
+
+def test_resolve_shell_groups_for_ensemble_propagates_glycosidic_links_on_both_paths(
+    mini_interface_pdb: Path,
+) -> None:
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+    bt_meta = _build_block_type_metadata(pose_stack.packed_block_types, device)
+    atom_block_idx, is_heavy = _map_pose_atoms_to_blocks(pose_stack, bt_meta)
+
+    # Distal block 15 (A:8) is outside H:3's 8.0 A shell; link H:4 (index 3, inside shell)
+    # glycosidically to block 15 so both fast and per-frame paths must include block 15.
+    muts = [parse_mutation_set("H:A3W")]
+    base_groups = _resolve_shell_groups_for_ensemble(
+        ensemble_pose_stack=pose_stack,
+        prepared=prepared,
+        mutation_sets=muts,
+        atom_block_idx=atom_block_idx,
+        is_heavy=is_heavy,
+        shell_radius=8.0,
+    )
+    assert 3 in base_groups[0].shell_indices
+    assert 15 not in base_groups[0].shell_indices
+
+    linked_prepared = dataclasses.replace(
+        prepared,
+        covalent_links=(CovalentLink(3, "ND2", 15, "C1", "glycosidic"),),
+    )
+    fast_groups = _resolve_shell_groups_for_ensemble(
+        ensemble_pose_stack=pose_stack,
+        prepared=linked_prepared,
+        mutation_sets=muts,
+        atom_block_idx=atom_block_idx,
+        is_heavy=is_heavy,
+        shell_radius=8.0,
+    )
+    assert 15 in fast_groups[0].shell_indices
+
+    # Force per-frame tautomer-varying fallback path by making is_heavy differ across 2 frames.
+    two_frame_ps = SimpleNamespace(
+        n_poses=2,
+        coords=pose_stack.coords.expand(2, -1, -1).clone(),
+    )
+    atom_block_idx_2 = atom_block_idx.expand(2, -1).clone()
+    is_heavy_2 = is_heavy.expand(2, -1).clone()
+    first_heavy = int(torch.nonzero(is_heavy_2[1], as_tuple=False)[0].item())
+    is_heavy_2[1, first_heavy] = False
+    fallback_groups = _resolve_shell_groups_for_ensemble(
+        ensemble_pose_stack=two_frame_ps,
+        prepared=linked_prepared,
+        mutation_sets=muts,
+        atom_block_idx=atom_block_idx_2,
+        is_heavy=is_heavy_2,
+        shell_radius=8.0,
+    )
+    assert fallback_groups[0].shell_indices == fast_groups[0].shell_indices
+
+
 
 
 

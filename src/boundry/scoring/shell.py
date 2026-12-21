@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
 
 from boundry.core.errors import ValidationError
 from boundry.core.numbering import NumberingMap
-from boundry.core.types import MutationSet
+from boundry.core.types import CovalentLink, MutationSet
 
 
 @dataclass(frozen=True)
@@ -87,22 +88,64 @@ def _validate_shell_inputs(
     return coords, block_idx, float(radius_angstrom)
 
 
+def expand_glycosidic_components(
+    block_indices: Iterable[int],
+    covalent_links: Sequence[CovalentLink],
+) -> frozenset[int]:
+    """Expand block indices transitively over glycosidic CovalentLink edges only."""
+    seed = frozenset(int(idx) for idx in block_indices)
+    if not seed or not covalent_links:
+        return seed
+
+    adj: dict[int, list[int]] = {}
+    for link in covalent_links:
+        if link.link_type != "glycosidic":
+            continue
+        a = int(link.block_a)
+        b = int(link.block_b)
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+
+    if not adj:
+        return seed
+
+    visited = set(seed)
+    queue: deque[int] = deque(idx for idx in seed if idx in adj)
+    while queue:
+        curr = queue.popleft()
+        for nbr in adj[curr]:
+            if nbr not in visited:
+                visited.add(nbr)
+                queue.append(nbr)
+    return frozenset(visited)
+
+
 def _resolve_shell_validated(
     coords: torch.Tensor,
     block_idx: torch.Tensor,
     target_block_indices: Sequence[int],
     radius: float,
+    *,
+    covalent_links: Sequence[CovalentLink] = (),
 ) -> frozenset[int]:
     target_set = frozenset(int(idx) for idx in target_block_indices)
     if any(idx < 0 for idx in target_set):
         raise ValueError("target_block_indices must contain only non-negative block indices.")
     if not target_set or coords.shape[1] == 0:
-        return target_set
+        return (
+            expand_glycosidic_components(target_set, covalent_links)
+            if covalent_links
+            else target_set
+        )
 
     target_tensor = torch.tensor(sorted(target_set), dtype=torch.long, device=coords.device)
     target_mask = torch.isin(block_idx, target_tensor)
     if not bool(target_mask.any().item()):
-        return target_set
+        return (
+            expand_glycosidic_components(target_set, covalent_links)
+            if covalent_links
+            else target_set
+        )
 
     target_coords = coords[:, target_mask, :]
     # Exact Euclidean distance avoids matmul cancellation at cutoff boundaries on large coords.
@@ -113,7 +156,10 @@ def _resolve_shell_validated(
     )
     in_shell_atoms = (dists <= radius).any(dim=(0, 1))
     shell_blocks = torch.unique(block_idx[in_shell_atoms]).tolist()
-    return frozenset(shell_blocks) | target_set
+    shell = frozenset(shell_blocks) | target_set
+    if covalent_links:
+        return expand_glycosidic_components(shell, covalent_links)
+    return shell
 
 
 def resolve_shell(
@@ -121,6 +167,8 @@ def resolve_shell(
     heavy_block_idx: torch.Tensor,
     target_block_indices: Sequence[int],
     radius_angstrom: float = 8.0,
+    *,
+    covalent_links: Sequence[CovalentLink] = (),
 ) -> frozenset[int]:
     """Return block indices with any heavy atom within radius_angstrom across any frame."""
     coords, block_idx, radius = _validate_shell_inputs(
@@ -133,6 +181,7 @@ def resolve_shell(
         block_idx=block_idx,
         target_block_indices=target_block_indices,
         radius=radius,
+        covalent_links=covalent_links,
     )
 
 
@@ -142,6 +191,8 @@ def group_mutations_by_shell(
     heavy_coords: torch.Tensor,
     heavy_block_idx: torch.Tensor,
     radius_angstrom: float = 8.0,
+    *,
+    covalent_links: Sequence[CovalentLink] = (),
 ) -> list[ShellGroup]:
     """Group MutationSets sharing identical neighborhood shells in first-seen shell order."""
     coords, block_idx, radius = _validate_shell_inputs(
@@ -178,6 +229,7 @@ def group_mutations_by_shell(
                 block_idx=block_idx,
                 target_block_indices=target_indices,
                 radius=radius,
+                covalent_links=covalent_links,
             )
             shell_cache[target_key] = shell
         grouped.setdefault(shell, []).append(mutation_set)

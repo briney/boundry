@@ -17,11 +17,13 @@ import attr
 import biotite.structure as struc
 import numpy as np
 import tmol
+import tmol.io
 import torch
 from biotite.structure.segments import get_segment_starts
 from tmol.database import ParameterDatabase
 from tmol.database.chemical import DEPROTONATED_STATE
 from tmol.database.scoring import ScoringDatabase
+from tmol.ligand import LigandPreparationError
 from tmol.optimization._lbfgs_armijo import LBFGS_Armijo
 from tmol.optimization._minimizers import _run_min
 from tmol.pack._impose_rotamers import (
@@ -98,6 +100,7 @@ _INTRA_ONLY_SCORE_TYPES: frozenset[str] = frozenset(
 # PackedBlockTypes is unhashable (@attr.s with eq=True), so key by id() + weakref.finalize.
 _PARAM_DB_BY_PBT_ID: dict[int, Any] = {}
 _PARAM_DB_BY_CHEMDB_ID: dict[int, Any] = {}
+_POSE_BUILD_CONTEXT_BY_PREPARED: dict[tuple[int, torch.device], Any] = {}
 _ORIG_BIOTITE_GET_RESIDUE_STARTS = (
     struc.get_residue_starts
     if "extra_categories" in inspect.signature(struc.get_residue_starts).parameters
@@ -433,6 +436,93 @@ def _sanitize_polymer_protonation_mask(
     return keep
 
 
+def _populate_nonpolymer_bonds(
+    atom_array: struc.AtomArray,
+    is_polymer: np.ndarray,
+    covalent_links: tuple[CovalentLink, ...],
+) -> None:
+    """Populate intra-residue bonds (with distance fallback for non-CCD HETATMs) and covalent links."""
+    if atom_array.bonds is None or atom_array.bonds.get_bond_count() == 0:
+        atom_array.bonds = struc.connect_via_residue_names(atom_array, inter_residue=False)
+    bonds = atom_array.bonds
+    assert bonds is not None
+    starts = _residue_spans(atom_array)
+    n_blocks = min(len(starts) - 1, len(is_polymer))
+    existing_bonds = bonds.as_array()
+    for b_idx in range(n_blocks):
+        if bool(is_polymer[b_idx]):
+            continue
+        s, e = int(starts[b_idx]), int(starts[b_idx + 1])
+        if e - s <= 1:
+            continue
+        has_intra = bool(
+            existing_bonds.shape[0] > 0
+            and np.any(
+                (existing_bonds[:, 0] >= s)
+                & (existing_bonds[:, 0] < e)
+                & (existing_bonds[:, 1] >= s)
+                & (existing_bonds[:, 1] < e)
+            )
+        )
+        if not has_intra:
+            inferred = struc.connect_via_distances(
+                atom_array[s:e],
+                default_bond_type=struc.BondType.SINGLE,
+            )
+            for atom_i, atom_j, _ in inferred.as_array():
+                bonds.add_bond(
+                    s + int(atom_i),
+                    s + int(atom_j),
+                    struc.BondType.SINGLE,
+                )
+    _add_covalent_links_to_bond_list(atom_array, covalent_links)
+
+
+def _get_or_build_pose_context(
+    prepared: PreparedComplex,
+    target_device: torch.device,
+) -> Any:
+    """Return a cached deterministic tmol PoseBuildContext for ``(prepared, target_device)``."""
+    resolved_device = _coerce_device(target_device)
+    cache_key = (id(prepared), resolved_device)
+    cached = _POSE_BUILD_CONTEXT_BY_PREPARED.get(cache_key)
+    if cached is not None:
+        return cached
+
+    sample_array = prepared.atom_array.copy()
+    _ensure_biotite_get_residue_starts_compat()
+    keep_mask = _sanitize_polymer_protonation_mask(prepared, sample_array)
+    if not bool(np.all(keep_mask)):
+        sample_array = sample_array[keep_mask]
+    _populate_nonpolymer_bonds(sample_array, prepared.is_polymer, prepared.covalent_links)
+
+    try:
+        ctx = tmol.io.build_context_from_atom_array(
+            sample_array,
+            prepare_ligands=True,
+            ligand_seed=0,
+            device=resolved_device,
+        )
+    except LigandPreparationError as exc:
+        raise ValidationError(
+            f"Failed to prepare non-polymer HETATM ligand(s) in tmol: {exc}",
+            hint=(
+                "Verify ligand geometry and bond chemistry, or re-run with "
+                "--hetatm-policy warn_and_strip to exclude unsupported HETATMs."
+            ),
+        ) from exc
+    finally:
+        _ensure_biotite_get_residue_starts_compat()
+
+    _register_param_db(ctx.packed_block_types, ctx.parameter_database)
+    if cache_key not in _POSE_BUILD_CONTEXT_BY_PREPARED:
+        weakref.finalize(
+            prepared, _POSE_BUILD_CONTEXT_BY_PREPARED.pop, cache_key, None
+        )
+    _POSE_BUILD_CONTEXT_BY_PREPARED[cache_key] = ctx
+    return ctx
+
+
 def build_pose_stack_from_prepared(
     prepared: PreparedComplex,
     coords: torch.Tensor,
@@ -481,9 +571,8 @@ def build_pose_stack_from_prepared(
     if not bool(np.all(keep_mask)):
         base_array = base_array[keep_mask]
         coords_np = coords_np[:, keep_mask, :]
-    if needs_ligand_prep and base_array.bonds is None:
-        base_array.bonds = struc.connect_via_residue_names(base_array, inter_residue=False)
-        _add_covalent_links_to_bond_list(base_array, prepared.covalent_links)
+    if needs_ligand_prep:
+        _populate_nonpolymer_bonds(base_array, prepared.is_polymer, prepared.covalent_links)
 
     if coords_np.shape[0] == 1:
         frame_array = base_array.copy()
@@ -502,11 +591,12 @@ def build_pose_stack_from_prepared(
 
     try:
         if needs_ligand_prep:
-            pose_stack, build_context = tmol.pose_stack_from_atom_array(
+            build_context = _get_or_build_pose_context(prepared, target_device)
+            pose_stack = tmol.pose_stack_from_atom_array(
                 biotite_struct,
                 optimize_hydrogens=False,
-                prepare_ligands=True,
-                return_context=True,
+                context=build_context,
+                find_additional_metal_coordination=False,
                 device=target_device,
             )
             _register_param_db(
@@ -517,6 +607,7 @@ def build_pose_stack_from_prepared(
         return tmol.pose_stack_from_atom_array(
             biotite_struct,
             optimize_hydrogens=False,
+            find_additional_metal_coordination=False,
             device=target_device,
         )
     finally:
@@ -1665,6 +1756,7 @@ def _resolve_shell_groups_for_ensemble(
             heavy_coords=heavy_coords,
             heavy_block_idx=heavy_block_idx_0,
             radius_angstrom=shell_radius,
+            covalent_links=prepared.covalent_links,
         )
 
     per_frame_data = [
@@ -1690,6 +1782,7 @@ def _resolve_shell_groups_for_ensemble(
                     heavy_block_idx=f_block_idx,
                     target_block_indices=target_indices,
                     radius_angstrom=shell_radius,
+                    covalent_links=prepared.covalent_links,
                 )
             shell = frozenset(union_blocks)
             shell_cache[target_key] = shell
