@@ -199,7 +199,7 @@ def _write_prepared_pdb_for_pdbfixer(prepared: PreparedComplex, pdb_path: Path) 
 
 
 def _chain_break_flanking_blocks(prepared: PreparedComplex) -> frozenset[int]:
-    """Return the <= 3 polymer residues on each side of every internal chain break."""
+    """Return the <= 3 polymer residues on each side of internal chain breaks and artificial domain cuts."""
     n_blocks = len(prepared.numbering_map)
     flanking: set[int] = set()
     for brk in prepared.chain_break_after_indices:
@@ -226,6 +226,30 @@ def _chain_break_flanking_blocks(prepared: PreparedComplex) -> frozenset[int]:
             if offset > 0 and (idx - 1) in prepared.chain_break_after_indices:
                 break
             flanking.add(idx)
+
+    for cut_idx in prepared.artificial_cut_block_indices:
+        if not (0 <= cut_idx < n_blocks) or not bool(prepared.is_polymer[cut_idx]):
+            continue
+        cut_chain = prepared.numbering_map.to_residue_id(cut_idx).chain
+        for offset in range(3):
+            idx = cut_idx - offset
+            if idx < 0 or not bool(prepared.is_polymer[idx]):
+                break
+            if prepared.numbering_map.to_residue_id(idx).chain != cut_chain:
+                break
+            if offset > 0 and idx in prepared.chain_break_after_indices:
+                break
+            flanking.add(idx)
+        for offset in range(3):
+            idx = cut_idx + offset
+            if idx >= n_blocks or not bool(prepared.is_polymer[idx]):
+                break
+            if prepared.numbering_map.to_residue_id(idx).chain != cut_chain:
+                break
+            if offset > 0 and (idx - 1) in prepared.chain_break_after_indices:
+                break
+            flanking.add(idx)
+
     return frozenset(flanking)
 
 

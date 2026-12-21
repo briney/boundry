@@ -1173,3 +1173,78 @@ def test_optimize_interface_without_output_dir_clears_ephemeral_mutant_structure
             assert lead.complex_spec.structure_path.exists()
 
 
+def test_optimize_interface_preserves_round0_artificial_cut_indices_across_rounds(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.optimize as optimize_module
+
+    # Domain crop mini_interface_pdb so antigen C-terminal residues are trimmed and
+    # round0_prepared.artificial_cut_block_indices is non-empty.
+    spec = ComplexSpec(
+        structure_path=mini_interface_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+        crop_mode="domains",
+        crop_radius_angstrom=6.0,
+    )
+    round0_prep = prepare_complex(spec)
+    assert len(round0_prep.artificial_cut_block_indices) >= 1
+    expected_cut_rids = frozenset(
+        round0_prep.numbering_map.to_residue_id(b)
+        for b in round0_prep.artificial_cut_block_indices
+    )
+
+    seen_cut_rids_by_call: list[frozenset[ResidueId]] = []
+    orig_gen = optimize_module._generate_from_prepared
+
+    def _spy_gen(prepared, proto_cfg, device, *, active_region=None, cache=None):
+        seen_cut_rids_by_call.append(
+            frozenset(
+                prepared.numbering_map.to_residue_id(b)
+                for b in prepared.artificial_cut_block_indices
+            )
+        )
+        return orig_gen(prepared, proto_cfg, device, active_region=active_region, cache=cache)
+
+    class _TwoRoundProposer:
+        def propose(
+            self,
+            lead: BeamLead,
+            round_history: RoundHistory,
+        ) -> Sequence[MutationSet | str]:
+            return ["H:A3Y"] if lead.round_idx == 0 else ["H:S1T"]
+
+    monkeypatch.setattr(optimize_module, "_generate_from_prepared", _spy_gen)
+    monkeypatch.setattr(
+        optimize_module,
+        "score_phase2_ensemble",
+        lambda *args, **kwargs: (
+            [
+                _make_ddg_result(ms, ddg_raw=-1.0, ddg_stability_raw=0.1)
+                for ms in kwargs["mutation_sets"]
+            ],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        ),
+    )
+
+    res = optimize_interface(
+        spec,
+        OptimizeConfig(
+            rounds=2,
+            beam_width=1,
+            output_dir=tmp_path / "opt_crop_cuts",
+            protocol="single_frame",
+            phase2_config=Phase2Config(max_min_iter=5),
+            device="cpu",
+        ),
+        proposal_generator=_TwoRoundProposer(),
+    )
+    assert len(res.history.rounds) == 2
+    # Both Round 1 (WT) and Round 2 (materialized cropped lead) must preserve artificial cuts.
+    assert len(seen_cut_rids_by_call) == 2
+    assert seen_cut_rids_by_call[0] == expected_cut_rids
+    assert seen_cut_rids_by_call[1] == expected_cut_rids
+
+

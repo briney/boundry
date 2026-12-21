@@ -12,12 +12,21 @@ Boundry exposes three empirically calibrated runtime modes (`--mode fast | defau
 
 ### Two-Stage Funnel Details (`--mode accurate`)
 
-- When `M > 8` and `funnel_fraction < 1.0` (default `0.25`):
+- When `M > 16` and `funnel_fraction < 1.0` (default `0.25`):
   1. Boundry generates (or loads from `--cache-dir`) `B-short(15)` and `C-pre(15)` once, then deterministically subsamples 5 equispaced frames (`0, 3, 7, 10, 14`) from each for Stage 1 (`10` frames total).
-  2. Stage 1 ranks all `M` candidates and promotes the top `max(8, ceil(funnel_fraction * M))` candidates to Stage 2.
+  2. Stage 1 ranks all `M` candidates and promotes the top `max(16, ceil(funnel_fraction * M))` candidates to Stage 2.
   3. Stage 2 reuses the already-generated 15-frame `B-short(15)` and `C-pre(15)` ensembles, generates (or loads from `--cache-dir`) the 15-frame `D-gbn2(15)` OpenMM MD ensemble, and averages all `45` per-frame interface/stability deltas (`combine_protocol_ddg_results`).
+- Small targeted panels (`M <= 16`) automatically bypass Stage 1 and evaluate every candidate on all `45` frames so small mutational panels and homology models do not lose Stage-2 MD rescue to premature Stage-1 filtering.
 - Unpromoted Stage-1 candidates keep their physical 10-frame REU scores (`len(per_frame_ddg) == 10`); promoted Stage-2 candidates report their physical 45-frame REU scores (`len(per_frame_ddg) == 45`). Pass `--no-funnel` (or `--funnel-fraction 1.0`) to skip Stage 1 and evaluate all candidates on all `45` frames.
 - If `openmm` or `pdbfixer` is not installed, `--mode accurate` fails fast with `RUNTIME_ENVIRONMENT_ERROR` (exit `4`) and recommends `pip install 'boundry[md]'` or `--mode default`.
+
+## Predicted & Homology Structure Gating
+
+Empirical stress-testing across co-folded complexes (`OpenDDE v2`, `ESMFold2`, `AlphaFold3`) and AB-Bind homology models establishes three confidence tiers for predicted inputs (evaluated from co-folding `ipTM` and 5-sample interface self-consistency `ssRMSD`):
+
+- **Green light (`ipTM >= 0.80` and `ssRMSD < 1.5 A`)**: Crystal-parity mutational ranking (`r_cx ~ 0.47`). Both `--mode default` and `--mode accurate` perform strongly (`--mode accurate` recommended for highest ranking accuracy).
+- **Caution zone (`0.60 <= ipTM < 0.80`, `1.5 A <= ssRMSD < 3.0 A`, or comparative homology models)**: Always use `--mode accurate` (or `--mode accurate --no-funnel`). OpenMM `D-gbn2` MD + repulsive-ramped `FastRelax` rescues distorted interface backbones substantially over pure-`tmol` modes (`+0.12` to `+0.27` per-complex Pearson r gain). Pass `--allow-interface-breaks` only if minor predicted C-N bond stretches (`> 1.8 A`) occur near a target mutation.
+- **Hard reject (`ipTM < 0.60` or `ssRMSD >= 3.0 A`)**: Co-folding failed to resolve the binding mode (`r_cx ~ 0`). Do not run mutational ddG scoring without experimental structure determination or docking restraints.
 
 ## Expert Single-Protocol Overrides (`--protocol`)
 
@@ -40,7 +49,7 @@ Pass `--protocol <name>` (mutually exclusive with `--mode`, optionally paired wi
 ## Active Region & Restraints
 
 - **Interface active region (`12.0 A`)**: Heavy atoms across `--paratope` and `--antigen` within `12.0 A` define the flexible Phase-1 active region (or pass explicit `ResidueId` targets via `generate_ensemble(..., active_residues=...)`).
-- **Protocols A & D**: Active-region residues are unrestrained during OpenMM MD; exterior polymer backbone heavy atoms (`N`, `CA`, `C`, `O`) use flat-bottom harmonic restraints (`k = 5.0 kcal/mol/A^2`, `r0 = 0.5 A`); residues flanking internal chain breaks use tight harmonic restraints (`k = 10.0 kcal/mol/A^2`).
+- **Protocols A & D**: Active-region residues are unrestrained during OpenMM MD; exterior polymer backbone heavy atoms (`N`, `CA`, `C`, `O`) use flat-bottom harmonic restraints (`k = 5.0 kcal/mol/A^2`, `r0 = 0.5 A`); the `<= 3` residues flanking internal chain breaks and artificial domain-crop cuts (`--crop-mode domains --crop-radius 25.0`, which stitches `<= 2`-residue gaps and avoids 1-residue fragments) use tight harmonic restraints (`k = 10.0 kcal/mol/A^2`).
 - **Protocols B & C-pre**: Exterior residues outside the active region remain strictly frozen (`0.0 A` drift).
 - **Phase-2 `beta2016` score terms**: Interface and stability decompositions use exact `tmol` `beta2016` term names (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, `dunbrack_rot`, `cart_lengths`, etc.). During FastRelax ramping, `tmol.ScoreType.fa_ljrep` is scaled across the ramp stages and restored cleanly.
 

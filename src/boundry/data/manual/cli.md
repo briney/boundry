@@ -42,6 +42,8 @@ boundry score STRUCTURE \
   [--exclude-pro-in-helix|--allow-pro-in-helix] \
   [--cache-dir DIR] \
   [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--crop-mode chains|domains|none] \
+  [--crop-radius ANGSTROMS] \
   [--allow-interface-breaks] \
   [--device DEVICE] \
   [--seed S] \
@@ -85,7 +87,7 @@ boundry score MANIFEST \
   - `fast`: `B-short(5) + C-pre(5)` (`10` frames, pure `tmol`).
   - `default`: `B-short(15) + C-pre(15)` (`30` frames, pure `tmol`).
   - `accurate`: Two-stage top-25% funnel (`B-short(5)+C-pre(5)` -> `B-short(15)+C-pre(15)+D-gbn2(15)`, `45` frames for promoted candidates; requires `boundry[md]`).
-- `--funnel-fraction`: Stage-1 promotion fraction in `(0.0, 1.0]` for `--mode accurate` (default `0.25`; promotes `max(8, ceil(funnel_fraction * M))` candidates). Rejected on non-`accurate` modes or with `--no-funnel`.
+- `--funnel-fraction`: Stage-1 promotion fraction in `(0.0, 1.0]` for `--mode accurate` (default `0.25`; promotes `max(16, ceil(funnel_fraction * M))` candidates, skipping Stage 1 automatically when `M <= 16`). Rejected on non-`accurate` modes or with `--no-funnel`.
 - `--no-funnel`: Equivalent to `--funnel-fraction 1.0` under `--mode accurate` (skips Stage 1 and scores every candidate on all `45` frames).
 - `--protocol`: Expert single-protocol override (`single_frame`, `A-gbn2`, `A-tip3p`, `B-35k`, `B-short`, `B-mala`, `C-pre`, `C-post`, `D-gbn2`, `D-tip3p`, or canonical names `openmm_md`, `tmol_backrub`, `tmol_fastrelax`, `openmm_md_fastrelax`). Mutually exclusive with `--mode`.
 - `--num-frames`: Optional positive integer override for Phase-1 frame count. Requires an explicit `--protocol`.
@@ -106,6 +108,7 @@ boundry score MANIFEST \
 - `--scan`: Single-structure saturation scan (`paratope_saturation` or `interface_saturation`). Mutually exclusive with `--mutations`.
 - `--positions` / `--design-radius`: Optional explicit residue IDs (requires `--scan`) and heavy-atom interface cutoff in Angstroms (default `6.0`) for saturation scanning.
 - `--allowed-aas` and `--exclude-unpaired-cys/--allow-unpaired-cys`, `--exclude-n-glycan-motif/--allow-n-glycan-motif`, `--exclude-pro-in-helix/--allow-pro-in-helix`: Control `--scan` palettes and liability filters (all three liability filters default to `--allow-*` in `score`).
+- `--crop-mode` / `--crop-radius`: Cropping policy for single-structure inputs (`chains` default, `domains`, or `none`). Passing `--crop-radius 25.0` (e.g., on `>1,000`-residue viral trimers) implies `--crop-mode domains`, keeping all paratope chains plus antigen residues within the cutoff while stitching `<= 2`-residue gaps and preventing 1-residue fragments. Rejected for manifest inputs (configure `crop_mode` and `crop_radius_angstrom` per manifest entry).
 - `--output`: Optional atomic output file ending in `.json`, `.csv`, or `.parquet`/`.pq` (Parquet uses the canonical 16-column Arrow schema; `--check` supports `.json` and `.csv`).
 
 ### Manifest Flags
@@ -141,6 +144,9 @@ boundry doctor --json
 # Single structure with default mode (B-short(15) + C-pre(15))
 boundry score complex.pdb --paratope H,L --antigen A --mutations H:Y100AW --check --json
 boundry score complex.pdb --paratope H,L --antigen A --mutations mutations.txt --mode accurate --cache-dir ./cache --output results.parquet --json
+
+# Giant viral homotrimer cropped to 25 A around the antibody paratope
+boundry score trimer.cif --paratope H,L --antigen A,B,C --crop-radius 25.0 --mutations mutations.txt --mode accurate --json
 
 # Single structure paratope saturation scan
 boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation --mode fast --output scan.parquet --json
@@ -182,6 +188,8 @@ boundry optimize STRUCTURE \
   [--cache-dir DIR] \
   [--output-dir DIR] \
   [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--crop-mode chains|domains|none] \
+  [--crop-radius ANGSTROMS] \
   [--allow-interface-breaks] \
   [--device DEVICE] \
   [--seed 0] \
@@ -201,6 +209,7 @@ boundry optimize STRUCTURE \
 - `--lead-materialization`: `parent_backbone_relax` (default) or `medoid_frame`.
 - Liability filters: `--exclude-unpaired-cys/--allow-unpaired-cys` (default exclude), `--exclude-n-glycan-motif/--allow-n-glycan-motif` (default exclude), `--exclude-pro-in-helix/--allow-pro-in-helix` (default allow).
 - `--mode` / `--funnel-fraction` / `--no-funnel` / `--protocol` / `--num-frames`: Same scoring-mode resolution as `boundry score` (defaults to `--mode default`). Under `--mode accurate`, Stage-2 promoted finalists rank ahead of unpromoted Stage-1 candidates without shifting physical REU scores.
+- `--crop-mode` / `--crop-radius`: Optional Round-0 structure cropping (`chains` default, `domains`, or `none`); passing `--crop-radius 25.0` implies `--crop-mode domains` for giant multi-domain antigens.
 - `--output-dir`: Persists materialized lead PDBs, `round_history.parquet`, `round_history.csv`, and `summary.json` (when omitted, returned mutated leads report `structure_path: null`).
 
 ## `boundry benchmark`

@@ -736,3 +736,108 @@ def test_prepare_complex_strips_incomplete_polymer_mainchain_stubs_and_rejects_c
         )
 
 
+def test_prepare_complex_domain_crop_stitches_short_gaps_pads_single_islands_and_records_cuts(
+    tmp_path: Path,
+):
+    from boundry.core.cache import EnsembleCache
+
+    # Intact peptide-bonded antigen chain A:1..15 along X (3.8 A CA-CA, 1.4 A C-N, z=5.2).
+    # Three 1-residue paratope chains (H, K, L) create:
+    # - A:1..2 and A:5..6 within 5.45 A with a 2-residue gap A:3..4 (d=6.16 A) -> stitched!
+    # - A:7..10 outside 5.45 A (4-residue dropped gap -> internal domain cut A:6 | A:11)
+    # - A:12 alone within 5.45 A of L:1 (1-residue island) -> padded with closer neighbor A:11!
+    # - A:13..15 outside 5.45 A -> trimmed C-terminal tail (artificial cut at A:12).
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (1.9, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "K", 1, (17.1, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "SER", "L", 1, (41.7, 0.0, -0.2))
+    lines.extend(res_lines)
+
+    for resseq in range(1, 16):
+        x = (resseq - 1) * 3.8
+        res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", resseq, (x, 0.0, 5.2))
+        lines.extend(res_lines)
+
+    pdb_path = tmp_path / "domain_crop_stitch_island.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H", "K", "L"),
+            antigen_chains=("A",),
+            crop_mode="domains",
+            crop_radius_angstrom=5.45,
+        )
+    )
+    kept_a = [
+        rid.resseq
+        for rid in prepared.numbering_map.residue_ids
+        if rid.chain == "A"
+    ]
+    assert kept_a == [1, 2, 3, 4, 5, 6, 11, 12]
+
+    idx_a6 = prepared.numbering_map.to_index(ResidueId("A", 6))
+    idx_a11 = prepared.numbering_map.to_index(ResidueId("A", 11))
+    idx_a12 = prepared.numbering_map.to_index(ResidueId("A", 12))
+    # Only one internal break between A:6 and A:11 (no break inside stitched A:1..6).
+    assert prepared.chain_break_after_indices == frozenset({idx_a6})
+    # Artificial cuts recorded at A:6 (right cut), A:11 (left cut), and A:12 (C-terminal right cut).
+    assert prepared.artificial_cut_block_indices == frozenset({idx_a6, idx_a11, idx_a12})
+
+    # EnsembleCache key distinguishes artificial_cut_block_indices from an identical uncropped PDB.
+    uncropped_same = PreparedComplex(
+        atom_array=prepared.atom_array,
+        numbering_map=prepared.numbering_map,
+        block_types=prepared.block_types,
+        is_polymer=prepared.is_polymer,
+        paratope_block_indices=prepared.paratope_block_indices,
+        antigen_block_indices=prepared.antigen_block_indices,
+        covalent_links=prepared.covalent_links,
+        chain_break_after_indices=prepared.chain_break_after_indices,
+        warnings=prepared.warnings,
+        artificial_cut_block_indices=frozenset(),
+    )
+    key_cut = EnsembleCache.compute_key(prepared, {"p": 1}, frozenset({0}))
+    key_no_cut = EnsembleCache.compute_key(uncropped_same, {"p": 1}, frozenset({0}))
+    assert key_cut != key_no_cut
+
+    # 2) Verify stitch -> pad -> stitch fixed point: when padding a 1-residue island narrows a
+    # 3-residue gap to <= 2 residues ([T, T, F, F, F, T, F] -> [T, T, F, F, T, T, F]), the
+    # follow-up stitch pass closes the newly narrowed 2-residue gap cleanly.
+    lines_narrow: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (1.9, 0.0, 0.0))
+    lines_narrow.extend(res_lines)
+    # Place L:1 at x=18.9 (just left of A:6 at x=19.0) so A:6 alone is <= 5.45 A and A:5 is closer than A:7.
+    # A:1..2 are kept (<= 5.45 A from H:1), A:3..5 are dropped (3-residue gap), A:6 is a 1-residue island
+    # padded with A:5 -> narrows gap to A:3..4 (2 residues) -> second stitch pass keeps A:1..6 continuous!
+    res_lines, serial = _peptide_residue_lines(serial, "SER", "L", 1, (18.9, 0.0, -0.2))
+    lines_narrow.extend(res_lines)
+    for resseq in range(1, 9):
+        x = (resseq - 1) * 3.8
+        res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", resseq, (x, 0.0, 5.2))
+        lines_narrow.extend(res_lines)
+    narrow_pdb = tmp_path / "domain_crop_narrowed_gap.pdb"
+    narrow_pdb.write_text("".join(lines_narrow) + "END\n")
+    prep_narrow = prepare_complex(
+        ComplexSpec(
+            structure_path=narrow_pdb,
+            paratope_chains=("H", "L"),
+            antigen_chains=("A",),
+            crop_mode="domains",
+            crop_radius_angstrom=5.45,
+        )
+    )
+    kept_narrow = [rid.resseq for rid in prep_narrow.numbering_map.residue_ids if rid.chain == "A"]
+    assert kept_narrow == [1, 2, 3, 4, 5, 6]
+    assert prep_narrow.chain_break_after_indices == frozenset()
+    assert prep_narrow.artificial_cut_block_indices == frozenset(
+        {prep_narrow.numbering_map.to_index(ResidueId("A", 6))}
+    )
+
+
+

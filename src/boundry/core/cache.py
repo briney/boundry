@@ -84,6 +84,10 @@ class EnsembleCache:
                 int(idx) for idx in prepared.chain_break_after_indices
             ),
         }
+        if prepared.artificial_cut_block_indices:
+            structure_payload["artificial_cut_block_indices"] = sorted(
+                int(idx) for idx in prepared.artificial_cut_block_indices
+            )
 
         structure_json = json.dumps(
             structure_payload, sort_keys=True, separators=(",", ":"), allow_nan=False

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import math
+import traceback
 import weakref
 from collections import defaultdict, deque
 from collections.abc import Sequence
@@ -63,6 +65,8 @@ from boundry.scoring.shell import ShellGroup, group_mutations_by_shell, resolve_
 _STANDARD_AA_NAME3S: frozenset[str] = frozenset(AA_1TO3.values())
 _DNA_NAME3S: frozenset[str] = frozenset({"DA", "DC", "DG", "DT"})
 _RNA_NAME3S: frozenset[str] = frozenset({"A", "C", "G", "U"})
+
+logger = logging.getLogger(__name__)
 
 # Strictly intra-molecular, bonded, or 1-body beta2016 terms in tmol.
 # Rigidly translating the antigen leaves these invariant between bound and unbound
@@ -881,6 +885,36 @@ def _minimize_pose_stack_restrained(
     )
 
 
+def _is_cuda_oom(exc: BaseException, device: torch.device) -> bool:
+    """Return True when ``exc`` is a CUDA out-of-memory error on a CUDA device."""
+    if device.type != "cuda":
+        return False
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _recover_cuda_oom_and_halve(
+    attempted_batch: int,
+    device: torch.device,
+    *,
+    context: str,
+) -> int | None:
+    """Clear CUDA cache and return halved batch size, or None when already at batch_size == 1."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if attempted_batch <= 1:
+        return None
+    next_batch = max(1, attempted_batch // 2)
+    logger.warning(
+        "CUDA out of memory during %s at batch_size=%d; retrying with batch_size=%d.",
+        context,
+        attempted_batch,
+        next_batch,
+    )
+    return next_batch
+
+
 def _resolve_batch_size(
     *,
     max_n_pose_atoms: int,
@@ -938,21 +972,42 @@ def evaluate_pose_stack_energies(
             energies = wpsm(sub_ps.coords.detach().to(dtype=torch.float64)).detach()
         return [float(val) for val in energies.tolist()]
 
-    if n_frames <= chunk_size:
-        return tuple(_score_sub_stack(pose_stack))
-
-    all_energies: list[float] = []
-    for start in range(0, n_frames, chunk_size):
-        stop = min(start + chunk_size, n_frames)
-        sub_ps = (
-            pose_stack.split(start)
-            if stop - start == 1
-            else PoseStackBuilder.from_poses(
-                [pose_stack.split(idx) for idx in range(start, stop)],
+    def _run_eval_chunk(chunk_start: int, chunk_batch: int) -> list[float]:
+        if chunk_start == 0 and chunk_batch == n_frames:
+            sub_ps = pose_stack
+        elif chunk_batch == 1:
+            sub_ps = pose_stack.split(chunk_start)
+        else:
+            sub_ps = PoseStackBuilder.from_poses(
+                [pose_stack.split(idx) for idx in range(chunk_start, chunk_start + chunk_batch)],
                 device=target_device,
             )
-        )
-        all_energies.extend(_score_sub_stack(sub_ps))
+        return _score_sub_stack(sub_ps)
+
+    all_energies: list[float] = []
+    current_chunk_size = max(1, chunk_size)
+    start = 0
+    while start < n_frames:
+        cur_batch = min(current_chunk_size, n_frames - start)
+        oom_hit = False
+        try:
+            chunk_energies = _run_eval_chunk(start, cur_batch)
+        except RuntimeError as exc:
+            if not _is_cuda_oom(exc, target_device) or cur_batch <= 1:
+                raise
+            traceback.clear_frames(exc.__traceback__)
+            oom_hit = True
+        if oom_hit:
+            next_batch = _recover_cuda_oom_and_halve(
+                cur_batch,
+                target_device,
+                context="evaluate_pose_stack_energies",
+            )
+            assert next_batch is not None
+            current_chunk_size = next_batch
+            continue
+        all_energies.extend(chunk_energies)
+        start += cur_batch
     return tuple(all_energies)
 
 
@@ -995,39 +1050,59 @@ def settle_pose_stack(
         config=config,
         target_device=target_device,
     )
-    if init_ps.n_poses <= batch_size:
-        ca_atom_indices_2d = _pose_ca_atom_indices(init_ps, ca_block_indices, bt_meta)
+    def _run_settle_chunk(chunk_start: int, chunk_batch: int) -> Any:
+        chunk_stop = chunk_start + chunk_batch
+        if chunk_start == 0 and chunk_batch == init_ps.n_poses:
+            sub_ps = init_ps
+            sub_coord_mask = coord_mask
+        else:
+            sub_ps = (
+                init_ps.split(chunk_start)
+                if chunk_batch == 1
+                else PoseStackBuilder.from_poses(
+                    [init_ps.split(idx) for idx in range(chunk_start, chunk_stop)],
+                    device=target_device,
+                )
+            )
+            sub_atom_block_idx, _ = _map_pose_atoms_to_blocks(sub_ps, bt_meta)
+            sub_coord_mask = sub_atom_block_idx >= 0
+        sub_ca_atom_indices_2d = _pose_ca_atom_indices(sub_ps, ca_block_indices, bt_meta)
         return _minimize_pose_stack_restrained(
             sfxn=sfxn,
-            pose_stack=init_ps,
-            coord_mask=coord_mask,
+            pose_stack=sub_ps,
+            coord_mask=sub_coord_mask,
             restraints=restraints,
-            frame_indices=frame_tensor,
-            ca_atom_indices_2d=ca_atom_indices_2d,
+            frame_indices=frame_tensor[chunk_start:chunk_stop],
+            ca_atom_indices_2d=sub_ca_atom_indices_2d,
             config=config,
         )
 
     settled_chunks = []
-    for start in range(0, init_ps.n_poses, batch_size):
-        stop = min(start + batch_size, init_ps.n_poses)
-        sub_ps = PoseStackBuilder.from_poses(
-            [init_ps.split(idx) for idx in range(start, stop)],
-            device=target_device,
-        )
-        sub_atom_block_idx, _ = _map_pose_atoms_to_blocks(sub_ps, bt_meta)
-        sub_coord_mask = sub_atom_block_idx >= 0
-        sub_ca_atom_indices_2d = _pose_ca_atom_indices(sub_ps, ca_block_indices, bt_meta)
-        settled_chunks.append(
-            _minimize_pose_stack_restrained(
-                sfxn=sfxn,
-                pose_stack=sub_ps,
-                coord_mask=sub_coord_mask,
-                restraints=restraints,
-                frame_indices=frame_tensor[start:stop],
-                ca_atom_indices_2d=sub_ca_atom_indices_2d,
-                config=config,
+    current_batch_size = max(1, batch_size)
+    start = 0
+    while start < init_ps.n_poses:
+        cur_batch = min(current_batch_size, init_ps.n_poses - start)
+        oom_hit = False
+        try:
+            settled_chunk = _run_settle_chunk(start, cur_batch)
+        except RuntimeError as exc:
+            if not _is_cuda_oom(exc, target_device) or cur_batch <= 1:
+                raise
+            traceback.clear_frames(exc.__traceback__)
+            oom_hit = True
+        if oom_hit:
+            next_batch = _recover_cuda_oom_and_halve(
+                cur_batch,
+                target_device,
+                context="settle_pose_stack",
             )
-        )
+            assert next_batch is not None
+            current_batch_size = next_batch
+            continue
+        settled_chunks.append(settled_chunk)
+        start += cur_batch
+    if len(settled_chunks) == 1:
+        return settled_chunks[0]
     return PoseStackBuilder.from_poses(settled_chunks, device=target_device)
 
 
@@ -1164,7 +1239,7 @@ def _evaluate_branch_chunks(
     config: Phase2Config,
     batch_size: int,
     has_nucleic_acids: bool,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
+) -> tuple[torch.Tensor, torch.Tensor, float, int]:
     """Pack, shell-restrained minimize, measure drift, and score bound/unbound in f64."""
     device = ensemble_pose_stack.device
     bound_chunks: list[torch.Tensor] = []
@@ -1173,9 +1248,9 @@ def _evaluate_branch_chunks(
     fa_rep_start = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
     adjust_fa_rep = len(config.fa_rep_ramp) > 1 or config.fa_rep_ramp[0] != 1.0
 
-    for start in range(0, len(tasks), batch_size):
-        stop = min(start + batch_size, len(tasks))
-        slice_tasks = tasks[start:stop]
+    def _run_branch_chunk(
+        slice_tasks: Sequence[tuple[int, MutationSet | None]],
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
         chunk_frame_indices = [frame_idx for frame_idx, _ in slice_tasks]
         chunk_mut_sets = [mut_set for _, mut_set in slice_tasks]
 
@@ -1268,7 +1343,6 @@ def _evaluate_branch_chunks(
             max_ext_atoms_per_block=max_ext_atoms_per_block,
             valid_ext_atom_mask=valid_ext_atom_mask,
         )
-        max_drift = max(max_drift, drift)
 
         # Evaluate unrestrained bound and rigid-translated unbound energies in float64 so
         # +10,000 A shifts do not introduce float32 cancellation inside intra-only terms.
@@ -1286,14 +1360,43 @@ def _evaluate_branch_chunks(
             wpsm._cpu_pair_shards = 0
 
         with torch.no_grad():
-            e_bound_terms = wpsm(bound_coords_f64, sum_terms=False, apply_weights=True).detach().T
+            e_bound_terms = (
+                wpsm(bound_coords_f64, sum_terms=False, apply_weights=True).detach().T
+            )
             e_unbound_terms = (
                 wpsm(unbound_coords_f64, sum_terms=False, apply_weights=True).detach().T
             )
+        return e_bound_terms, e_unbound_terms, drift
+
+    current_batch_size = max(1, batch_size)
+    start = 0
+    while start < len(tasks):
+        cur_batch = min(current_batch_size, len(tasks) - start)
+        stop = start + cur_batch
+        oom_hit = False
+        try:
+            e_bound_terms, e_unbound_terms, drift = _run_branch_chunk(tasks[start:stop])
+        except RuntimeError as exc:
+            if not _is_cuda_oom(exc, device) or cur_batch <= 1:
+                raise
+            traceback.clear_frames(exc.__traceback__)
+            oom_hit = True
+        if oom_hit:
+            next_batch = _recover_cuda_oom_and_halve(
+                cur_batch,
+                device,
+                context="Phase-2 scoring",
+            )
+            assert next_batch is not None
+            current_batch_size = next_batch
+            continue
+
+        max_drift = max(max_drift, drift)
         bound_chunks.append(e_bound_terms)
         unbound_chunks.append(e_unbound_terms)
+        start = stop
 
-    return torch.cat(bound_chunks, dim=0), torch.cat(unbound_chunks, dim=0), max_drift
+    return torch.cat(bound_chunks, dim=0), torch.cat(unbound_chunks, dim=0), max_drift, current_batch_size
 
 
 def _is_compatible_default_db_target(actual_block: str, target_name3: str) -> bool:
@@ -1714,7 +1817,7 @@ def score_phase2_ensemble(
 
         # Evaluate WT branch once for this shared shell across all ensemble frames.
         wt_tasks = [(f_idx, None) for f_idx in range(n_frames)]
-        wt_bound_terms, wt_unbound_terms, wt_drift = _evaluate_branch_chunks(
+        wt_bound_terms, wt_unbound_terms, wt_drift, batch_size = _evaluate_branch_chunks(
             wt_tasks,
             wt_split_frames=wt_split_frames,
             ensemble_pose_stack=ensemble_pose_stack,
@@ -1740,7 +1843,7 @@ def score_phase2_ensemble(
             for mut_set in shell_group.mutation_sets
             for f_idx in range(n_frames)
         ]
-        mut_bound_terms, mut_unbound_terms, mut_drift = _evaluate_branch_chunks(
+        mut_bound_terms, mut_unbound_terms, mut_drift, batch_size = _evaluate_branch_chunks(
             mut_tasks,
             wt_split_frames=wt_split_frames,
             ensemble_pose_stack=ensemble_pose_stack,

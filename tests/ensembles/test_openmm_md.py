@@ -1061,4 +1061,118 @@ def test_openmm_md_strips_partial_nterm_hydrogens_before_pdbfixer(tmp_path: Path
     assert all(np.isfinite(e) for e in res.frame_energies)
 
 
+def _ideal_ala_strand_lines(
+    chain: str,
+    n_residues: int,
+    *,
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    serial_start: int = 1,
+) -> tuple[list[str], int]:
+    """Build an ideal poly-ALA beta-strand using exact 2-residue repeat geometry from _CHAIN_H_LINES."""
+    # Exact heavy-atom template from SER H 1 & TYR H 2 in conftest._CHAIN_H_LINES (ALA heavy atoms only).
+    unit_pair = (
+        (
+            ("N", (0.000, 0.000, 0.000), "N"),
+            ("CA", (1.458, 0.000, 0.000), "C"),
+            ("C", (2.009, 1.420, 0.000), "C"),
+            ("O", (1.540, 2.278, -0.748), "O"),
+            ("CB", (1.980, -0.754, -1.207), "C"),
+        ),
+        (
+            ("N", (3.007, 1.662, 0.843), "N"),
+            ("CA", (3.624, 2.980, 0.942), "C"),
+            ("C", (5.143, 2.875, 0.976), "C"),
+            ("O", (5.702, 2.041, 1.688), "O"),
+            ("CB", (3.115, 3.717, 2.182), "C"),
+        ),
+    )
+    dv = (5.807, 3.727, 0.202)
+    ox, oy, oz = offset
+    lines: list[str] = []
+    serial = serial_start
+    for idx in range(n_residues):
+        k_pair = idx // 2
+        res_atoms = unit_pair[idx % 2]
+        resseq = idx + 1
+        for aname, (ax, ay, az), elem in res_atoms:
+            x = ox + ax + k_pair * dv[0]
+            y = oy + ay + k_pair * dv[1]
+            z = oz + az + k_pair * dv[2]
+            lines.append(
+                f"ATOM  {serial:5d}  {aname:<3s} ALA {chain:1s}{resseq:4d}    "
+                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {elem:>2s}"
+            )
+            serial += 1
+    lines.append("TER")
+    return lines, serial
+
+
+def test_openmm_md_domain_cropped_multi_segment_antigen_restrains_artificial_cuts(tmp_path: Path):
+    _require_openmm()
+    from boundry.core.types import ResidueId
+
+    # Build a 20-residue ideal poly-ALA antigen strand A:1..20 alongside two short paratope strands
+    # H (near A:1..4) and L (near A:12..14) so domain cropping keeps two separated antigen segments
+    # AND trims the C-terminal tail A:15..20 (creating both an internal domain cut and an artificial
+    # C-terminal cut).
+    lines: list[str] = []
+    serial = 1
+    h_lines, serial = _ideal_ala_strand_lines("H", 4, offset=(0.0, 0.0, 0.0), serial_start=serial)
+    lines.extend(h_lines)
+    l_lines, serial = _ideal_ala_strand_lines(
+        "L", 3, offset=(5.807 * 6, 3.727 * 6, 0.202 * 6), serial_start=serial
+    )
+    lines.extend(l_lines)
+    a_lines, serial = _ideal_ala_strand_lines("A", 20, offset=(0.0, 0.0, 5.5), serial_start=serial)
+    lines.extend(a_lines)
+    lines.append("END")
+
+    pdb_path = tmp_path / "domain_crop_md.pdb"
+    pdb_path.write_text("\n".join(lines) + "\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H", "L"),
+            antigen_chains=("A",),
+            crop_mode="domains",
+            crop_radius_angstrom=8.5,
+        )
+    )
+    kept_a = [rid.resseq for rid in prepared.numbering_map.residue_ids if rid.chain == "A"]
+    assert len(kept_a) < 20
+    assert max(kept_a) < 20  # C-terminal tail cropped -> artificial C-terminal cut exists
+    assert len(prepared.chain_break_after_indices) >= 1  # Internal domain cut exists
+
+    # Verify the artificial C-terminal cut residue and its 2 inward neighbors are all restrained.
+    c_term_rid = ResidueId("A", max(kept_a))
+    c_term_idx = prepared.numbering_map.to_index(c_term_rid)
+    assert c_term_idx in prepared.artificial_cut_block_indices
+    flanking = _chain_break_flanking_blocks(prepared)
+    assert c_term_idx in flanking
+    assert (c_term_idx - 1) in flanking
+    if (
+        c_term_idx - 2 >= 0
+        and prepared.numbering_map.to_residue_id(c_term_idx - 2).chain == "A"
+        and (c_term_idx - 2) not in prepared.chain_break_after_indices
+    ):
+        assert (c_term_idx - 2) in flanking
+
+    # End-to-end OpenMM gbn2 micro-MD + tmol settle succeeds cleanly on cropped multi-segment antigen.
+    res = OpenMMMdGenerator(
+        OpenMMMdConfig(
+            solvent="gbn2",
+            num_frames=2,
+            equilibration_steps=5,
+            production_steps=10,
+            settle_max_iter=5,
+            seed=0,
+        )
+    ).generate(prepared, torch.device("cpu"))
+    assert res.pose_stack.n_poses == 2
+    assert res.pose_stack.max_n_blocks == len(prepared.numbering_map)
+    assert all(np.isfinite(e) for e in res.frame_energies)
+
+
+
 

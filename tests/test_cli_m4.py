@@ -875,3 +875,197 @@ def test_cli_optimize_rejects_multichar_chain_ids_with_json_exit_3(
     )
     assert res_r1_no_out.exit_code == 0, res_r1_no_out.stderr
     assert json.loads(res_r1_no_out.stdout)["designable_positions"] == ["HL:3"]
+
+
+def test_cli_score_and_optimize_crop_mode_and_radius_validation(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+
+    # 1. Passing --crop-radius alone implies --crop-mode domains and trims distal antigen blocks.
+    res_full = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3W",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_full.exit_code == 0, res_full.stderr
+    full_blocks = json.loads(res_full.stdout)["num_blocks"]
+
+    res_inferred = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3W",
+            "--crop-radius",
+            "6.0",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_inferred.exit_code == 0, res_inferred.stderr
+    assert res_inferred.stderr == ""
+    inferred_blocks = json.loads(res_inferred.stdout)["num_blocks"]
+    assert inferred_blocks < full_blocks
+
+    # 2. Explicit --crop-mode domains --crop-radius 6.0 matches inferred domains.
+    res_explicit = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3W",
+            "--crop-mode",
+            "domains",
+            "--crop-radius",
+            "6.0",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.stderr
+    assert json.loads(res_explicit.stdout)["num_blocks"] == inferred_blocks
+
+    # 3. boundry optimize accepts --crop-radius cleanly too.
+    res_opt_crop = runner.invoke(
+        app,
+        [
+            "optimize",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--positions",
+            "H:3",
+            "--allowed-aas",
+            "A,W",
+            "--rounds",
+            "1",
+            "--crop-radius",
+            "6.0",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_opt_crop.exit_code == 0, res_opt_crop.stderr
+    assert res_opt_crop.stderr == ""
+    assert json.loads(res_opt_crop.stdout)["designable_positions"] == ["H:3"]
+
+    # 4. --crop-mode domains without --crop-radius exits 3 with VALIDATION_ERROR.
+    res_no_radius = runner.invoke(
+        app,
+        [
+            "score",
+            str(mini_interface_pdb),
+            "--paratope",
+            "H",
+            "--antigen",
+            "A",
+            "--mutations",
+            "H:A3W",
+            "--crop-mode",
+            "domains",
+            "--device",
+            "cpu",
+            "--check",
+            "--json",
+        ],
+    )
+    assert res_no_radius.exit_code == 3
+    assert json.loads(res_no_radius.stderr)["error_code"] == "VALIDATION_ERROR"
+
+    # 5. --crop-mode chains/none combined with --crop-radius, invalid --crop-mode, and
+    # invalid --crop-radius values all exit 3 with VALIDATION_ERROR.
+    for extra_args in (
+        ["--crop-mode", "chains", "--crop-radius", "10.0"],
+        ["--crop-mode", "none", "--crop-radius", "10.0"],
+        ["--crop-mode", "bogus"],
+        ["--crop-radius", "0"],
+        ["--crop-radius", "-5"],
+        ["--crop-radius", "nan"],
+        ["--crop-radius", "inf"],
+    ):
+        res_bad_crop = runner.invoke(
+            app,
+            [
+                "score",
+                str(mini_interface_pdb),
+                "--paratope",
+                "H",
+                "--antigen",
+                "A",
+                "--mutations",
+                "H:A3W",
+                *extra_args,
+                "--device",
+                "cpu",
+                "--check",
+                "--json",
+            ],
+        )
+        assert res_bad_crop.exit_code == 3, extra_args
+        assert json.loads(res_bad_crop.stderr)["error_code"] == "VALIDATION_ERROR"
+
+    # 6. Manifest inputs reject both --crop-radius and --crop-mode on the CLI.
+    manifest_path = tmp_path / "crop_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            [
+                {
+                    "complex_id": "c1",
+                    "structure_path": str(mini_interface_pdb),
+                    "paratope_chains": ["H"],
+                    "antigen_chains": ["A"],
+                    "scan_policy": "explicit",
+                    "mutations": ["H:A3W"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for manifest_flag in (["--crop-radius", "25.0"], ["--crop-mode", "domains"]):
+        res_manifest_crop = runner.invoke(
+            app,
+            [
+                "score",
+                str(manifest_path),
+                *manifest_flag,
+                "--device",
+                "cpu",
+                "--check",
+                "--json",
+            ],
+        )
+        assert res_manifest_crop.exit_code == 3, manifest_flag
+        assert json.loads(res_manifest_crop.stderr)["error_code"] == "VALIDATION_ERROR"
+

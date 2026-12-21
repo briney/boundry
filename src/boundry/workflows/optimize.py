@@ -1048,6 +1048,10 @@ def optimize_interface(
 
     round0_prepared = prepare_complex(complex_spec, hetatm_policy=cfg.hetatm_policy)
     _validate_lead_pdb_chain_ids(round0_prepared, cfg)
+    round0_cut_rids = frozenset(
+        round0_prepared.numbering_map.to_residue_id(b_idx)
+        for b_idx in round0_prepared.artificial_cut_block_indices
+    )
 
     cache = EnsembleCache(Path(cfg.cache_dir)) if cfg.cache_dir is not None else None
     persistent_out_dir = Path(cfg.output_dir) if cfg.output_dir is not None else None
@@ -1107,11 +1111,23 @@ def optimize_interface(
             )
 
             for lead in active_beam:
-                lead_prepared = (
-                    round0_prepared
-                    if lead.round_idx == 0
-                    else prepare_complex(lead.complex_spec, hetatm_policy=cfg.hetatm_policy)
-                )
+                if lead.round_idx == 0:
+                    lead_prepared = round0_prepared
+                else:
+                    lead_prepared = prepare_complex(
+                        lead.complex_spec, hetatm_policy=cfg.hetatm_policy
+                    )
+                    if round0_cut_rids:
+                        lead_cuts = frozenset(
+                            lead_prepared.numbering_map.to_index(rid)
+                            for rid in round0_cut_rids
+                            if rid in lead_prepared.numbering_map
+                        )
+                        if lead_cuts:
+                            lead_prepared = replace(
+                                lead_prepared,
+                                artificial_cut_block_indices=lead_cuts,
+                            )
                 parent_prepared_by_id[lead.lead_id] = lead_prepared
                 helical_blocks = (
                     detect_helical_block_indices(lead_prepared)

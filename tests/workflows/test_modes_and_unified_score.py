@@ -337,26 +337,23 @@ def test_two_stage_funnel_execution_reuse_and_no_funnel(
     spec = ComplexSpec(structure_path=mini_interface_pdb, paratope_chains=("H",), antigen_chains=("A",))
     prepared = prepare_complex(spec)
 
-    # 12 distinct single mutations on H:3 (ALA -> 12 different amino acids)
-    target_aas = list("CDEFGHIKLMNP")
-    mut_sets = [parse_mutation_set(f"H:A3{aa}") for aa in target_aas]
-    # Assign deterministic Stage-1 scores: indices 0..11 have scores [5, 4, 3, -8, -7, -6, -5, -4, -3, -2, -1, 6]
-    # Top 8 = max(8, ceil(0.25 * 12)) must be indices 3..10!
-    stage1_score_by_aa = {
-        "C": 5.0,
-        "D": 4.0,
-        "E": 3.0,
-        "F": -8.0,
-        "G": -7.0,
-        "H": -6.0,
-        "I": -5.0,
-        "K": -4.0,
-        "L": -3.0,
-        "M": -2.0,
-        "N": -1.0,
-        "P": 6.0,
-    }
-    expected_promoted_indices = {3, 4, 5, 6, 7, 8, 9, 10}
+    # 20 distinct single mutations (19 non-WT AAs on H:3 + H:D4A)
+    target_aas = list("CDEFGHIKLMNPQRSTVWY")
+    mut_sets = [parse_mutation_set(f"H:A3{aa}") for aa in target_aas] + [parse_mutation_set("H:D4A")]
+    # Assign deterministic Stage-1 scores: indices 0, 1, 2, 19 get positive scores [5, 4, 3, 6],
+    # while indices 3..18 (16 mutations) get negative scores [-16..-1].
+    # Top 16 = max(16, ceil(0.25 * 20)) must be indices 3..18!
+    stage1_score_by_key: dict[tuple[str, str], float] = {}
+    for idx, ms in enumerate(mut_sets):
+        m0 = ms.mutations[0]
+        key = (m0.residue_id.format(), m0.mut_block)
+        if idx in (0, 1, 2):
+            stage1_score_by_key[key] = float(5 - idx)
+        elif idx == 19:
+            stage1_score_by_key[key] = 6.0
+        else:
+            stage1_score_by_key[key] = float(idx - 19)  # -16.0 .. -1.0
+    expected_promoted_indices = set(range(3, 19))
     expected_promoted_muts = {mut_sets[i] for i in expected_promoted_indices}
 
     ps_b = _build_shifted_pose_stack(prepared, 15, z_offset_base=0.0)
@@ -402,13 +399,8 @@ def test_two_stage_funnel_execution_reuse_and_no_funnel(
         score_calls.append((n_poses, len(mutation_sets), list(mutation_sets), frame_z_shifts))
         out: list[DdGResult] = []
         for ms in mutation_sets:
-            mut_aa = ms.mutations[0].mut_block
-            aa1 = {
-                "CYS": "C", "ASP": "D", "GLU": "E", "PHE": "F",
-                "GLY": "G", "HIS": "H", "ILE": "I", "LYS": "K",
-                "LEU": "L", "MET": "M", "ASN": "N", "PRO": "P",
-            }[mut_aa]
-            s_val = stage1_score_by_aa[aa1]
+            m0 = ms.mutations[0]
+            s_val = stage1_score_by_key[(m0.residue_id.format(), m0.mut_block)]
             # Distinguish Stage-2 D-gbn2 contribution (offset by -10.0) so 45-frame mean differs from 10-frame mean
             if frame_z_shifts[0] >= 1.9:
                 per_frame = [s_val - 10.0] * n_poses
@@ -421,43 +413,53 @@ def test_two_stage_funnel_execution_reuse_and_no_funnel(
     monkeypatch.setattr(score_module, "score_phase2_ensemble", _spy_score)
 
     results = score_mutations(spec, mut_sets, mode="accurate", device="cpu")
-    assert len(results) == 12
+    assert len(results) == 20
     # Input order preserved exactly
     assert [r.mutation_set for r in results] == mut_sets
     # Phase 1 generated B-short, C-pre, D-gbn2 exactly ONCE each (reused between Stage 1 & Stage 2)
     assert gen_calls == ["B-short", "C-pre", "D-gbn2"]
-    # 2 Stage-1 calls (5 frames x 12 muts) + 3 Stage-2 calls (15 frames x 8 promoted muts)
+    # 2 Stage-1 calls (5 frames x 20 muts) + 3 Stage-2 calls (15 frames x 16 promoted muts)
     assert len(score_calls) == 5
     # Verify exact equispaced 5-frame subsample indices [0, 3, 7, 10, 14] from 15 frames
-    assert score_calls[0][0] == 5 and score_calls[0][1] == 12
+    assert score_calls[0][0] == 5 and score_calls[0][1] == 20
     assert score_calls[0][3] == pytest.approx([0.00, 0.03, 0.07, 0.10, 0.14], abs=1e-3)
-    assert score_calls[1][0] == 5 and score_calls[1][1] == 12
+    assert score_calls[1][0] == 5 and score_calls[1][1] == 20
     assert score_calls[1][3] == pytest.approx([1.00, 1.03, 1.07, 1.10, 1.14], abs=1e-3)
-    # Stage-2 calls (B-short, C-pre, D-gbn2) only score the 8 promoted mutants
+    # Stage-2 calls (B-short, C-pre, D-gbn2) only score the 16 promoted mutants
     for idx_call in (2, 3, 4):
         assert score_calls[idx_call][0] == 15
-        assert score_calls[idx_call][1] == 8
+        assert score_calls[idx_call][1] == 16
         assert set(score_calls[idx_call][2]) == expected_promoted_muts
 
     for idx, res in enumerate(results):
+        m0 = mut_sets[idx].mutations[0]
+        s_val = stage1_score_by_key[(m0.residue_id.format(), m0.mut_block)]
         if idx in expected_promoted_indices:
             assert len(res.per_frame_ddg) == 45
             # Physical 45-frame mean: (30*s + 15*(s - 10)) / 45 = s - 10/3
-            aa = target_aas[idx]
-            assert res.ddg_raw == pytest.approx(stage1_score_by_aa[aa] - 10.0 / 3.0)
+            assert res.ddg_raw == pytest.approx(s_val - 10.0 / 3.0)
         else:
             assert len(res.per_frame_ddg) == 10
-            aa = target_aas[idx]
-            assert res.ddg_raw == pytest.approx(stage1_score_by_aa[aa])
+            assert res.ddg_raw == pytest.approx(s_val)
 
-    # --no-funnel (funnel_fraction=1.0) skips Stage 1 and scores all 12 on 45 frames
+    # Small targeted panel (12 <= DEFAULT_MIN_PROMOTED=16) automatically skips Stage 1
     gen_calls.clear()
     score_calls.clear()
-    nf_results = score_mutations(spec, mut_sets, mode="accurate", funnel_fraction=1.0, device="cpu")
-    assert len(nf_results) == 12
+    small_results = score_mutations(spec, mut_sets[:12], mode="accurate", device="cpu")
+    assert len(small_results) == 12
     assert gen_calls == ["B-short", "C-pre", "D-gbn2"]
     assert len(score_calls) == 3
     assert all(call[0] == 15 and call[1] == 12 for call in score_calls)
+    assert all(len(r.per_frame_ddg) == 45 for r in small_results)
+
+    # --no-funnel (funnel_fraction=1.0) skips Stage 1 and scores all 20 on 45 frames
+    gen_calls.clear()
+    score_calls.clear()
+    nf_results = score_mutations(spec, mut_sets, mode="accurate", funnel_fraction=1.0, device="cpu")
+    assert len(nf_results) == 20
+    assert gen_calls == ["B-short", "C-pre", "D-gbn2"]
+    assert len(score_calls) == 3
+    assert all(call[0] == 15 and call[1] == 20 for call in score_calls)
     assert all(len(r.per_frame_ddg) == 45 for r in nf_results)
 
 
@@ -492,14 +494,16 @@ def test_optimize_accurate_funnel_tier_ranking_and_mixed_his_medoid(
             cache_hit=False,
         )
 
-    # 10 proposals on H:3: top 8 promoted to Stage 2 get rescored to -0.5 REU,
-    # while unpromoted Stage-1 candidates had -1.5 REU (worse than top 8's -2.0..-9.0 in Stage 1,
+    # 18 proposals on H:3: top 16 promoted to Stage 2 get rescored to -0.5 REU,
+    # while unpromoted Stage-1 candidates had -1.5 REU (worse than top 16's -2.0..-17.0 in Stage 1,
     # yet numerically lower than Stage-2's rescored -0.5!).
     # Stage-2 finalists (scoring_tier=0) MUST still rank ahead of unpromoted Stage-1 candidates!
-    aas = list("DEFGHIKLMN")  # 10 non-CYS, non-ALA candidates
+    aas = list("DEFGHIKLMNPQRSTVWY")  # 18 non-CYS, non-ALA candidates
     stage1_vals = {
-        "ASP": -9.0, "GLU": -8.0, "PHE": -7.0, "GLY": -6.0,
-        "HIS": -5.0, "ILE": -4.0, "LYS": -3.0, "LEU": -2.0,
+        "ASP": -17.0, "GLU": -16.0, "PHE": -15.0, "GLY": -14.0,
+        "HIS": -13.0, "ILE": -12.0, "LYS": -11.0, "LEU": -10.0,
+        "PRO": -9.0, "GLN": -8.0, "ARG": -7.0, "SER": -6.0,
+        "THR": -5.0, "VAL": -4.0, "TRP": -3.0, "TYR": -2.0,
         "MET": -1.5, "ASN": -1.4,
     }
     expected_unpromoted = {"MET", "ASN"}
