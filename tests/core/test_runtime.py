@@ -163,7 +163,7 @@ def test_detect_runtime_handles_tmol_extension_load_exception(monkeypatch):
 
 
 def test_recommend_max_poses_clamps_and_validates():
-    assert recommend_max_poses_per_batch(1_000_000, vram_bytes=8 * 1024**3) == 16
+    assert recommend_max_poses_per_batch(1_000_000, vram_bytes=8 * 1024**3) == 1
     assert recommend_max_poses_per_batch(100, vram_bytes=192 * 1024**3) == 4096
 
     with pytest.raises(ValueError, match="n_atoms"):
@@ -178,3 +178,14 @@ def test_recommend_max_poses_clamps_and_validates():
         )
     with pytest.raises(ValueError, match="vram_bytes"):
         recommend_max_poses_per_batch(7_500, vram_bytes=0)
+
+
+def test_recommend_max_poses_giant_trimer_superlinear_scaling():
+    n_atoms_trimer = 30_000  # ~1,850-residue all-atom viral homotrimer PoseStack
+    gpu_24g = recommend_max_poses_per_batch(n_atoms_trimer, vram_bytes=24 * 1024**3)
+    gpu_48g = recommend_max_poses_per_batch(n_atoms_trimer, vram_bytes=48 * 1024**3)
+    gpu_80g = recommend_max_poses_per_batch(n_atoms_trimer, vram_bytes=80 * 1024**3)
+    gpu_192g = recommend_max_poses_per_batch(n_atoms_trimer, vram_bytes=192 * 1024**3)
+    assert 1 <= gpu_24g <= 10
+    assert 1 <= gpu_48g <= 10
+    assert gpu_24g < gpu_48g < gpu_80g < gpu_192g <= 40

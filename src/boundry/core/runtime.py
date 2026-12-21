@@ -9,11 +9,14 @@ from typing import Any
 
 import torch
 
-# Empirical per-atom GPU memory budget (10 KiB/atom) covering PoseStack coordinates,
-# packer rotamer tables, and L-BFGS workspace tensors across Phase-2 execution.
-_BYTES_PER_ATOM_BUDGET = 10_240
+# Empirical GPU memory budget covering PoseStack coordinates, packer rotamer
+# tables, and L-BFGS workspace tensors across Phase-2 execution. The cubic term
+# captures super-linear neighbor/rotamer pair table growth on giant (>1,000 aa)
+# multi-chain trimers while keeping ~480-residue complexes in the 128-1152 range.
+_BYTES_PER_ATOM_BUDGET = 8_192
+_BYTES_PER_ATOM_CUBIC_BUDGET = 1.3e-4
 _CPU_ATOM_BUDGET = 120_000
-_MIN_GPU_BATCH = 16
+_MIN_GPU_BATCH = 1
 _MAX_GPU_BATCH = 4096
 _MAX_CPU_BATCH = 32
 
@@ -129,5 +132,9 @@ def recommend_max_poses_per_batch(
             f"vram_bytes must be positive when provided, got {vram_bytes}."
         )
 
-    raw_poses = int((vram_bytes * safety_fraction) / (n_atoms * _BYTES_PER_ATOM_BUDGET))
+    bytes_per_pose = (
+        n_atoms * _BYTES_PER_ATOM_BUDGET
+        + (n_atoms**3) * _BYTES_PER_ATOM_CUBIC_BUDGET
+    )
+    raw_poses = int((vram_bytes * safety_fraction) / bytes_per_pose)
     return max(_MIN_GPU_BATCH, min(_MAX_GPU_BATCH, raw_poses))

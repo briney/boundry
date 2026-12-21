@@ -6,7 +6,7 @@ Boundry supports three complementary, scheduler-agnostic workflows built on the 
 
 Passing a PDB or mmCIF structure to `boundry score` evaluates explicit single- or multi-site `MutationSet`s (`--mutations`) or full paratope/interface single-site saturation scans (`--scan`):
 
-- Runs fast CPU preflight validation via `--check` (`check_mutations`) before committing GPU time.
+- Runs fast CPU preflight validation via `--check` (`check_mutations`) before committing GPU time. For giant multi-domain or viral homotrimer antigens (`>1,000` residues), pass `--crop-radius 25.0` (implies `--crop-mode domains`) to trim distant ectodomains while preserving intact epitope segments and cut-flank MD restraints.
 - Generates or loads the complex's Phase-1 wild-type `PoseStack` ensemble(s) once per complex (cached atomically under `--cache-dir` via `EnsembleCache`).
 - Partitions variants by their canonical `8.0 A` heavy-atom neighborhood shell (`group_mutations_by_shell`), executing the WT Phase-2 branch once per unique shell (a 19x WT compute reduction across full single-site saturation scans).
 - Returns `DdGResult` records in raw `tmol` `beta2016` REU containing `ddg_raw` (interface binding ddG), `ddg_stability_raw` (unbound monomer stability delta), ensemble uncertainty (`ddg_std`, `ddg_sem`, `ddg_median`), and per-term `beta2016` decompositions (`fa_ljatr`, `fa_ljrep`, `fa_lk`, `fa_elec`, `lk_ball`, `hbond`, `dunbrack_rot`, etc.).
@@ -22,7 +22,7 @@ boundry score complex.pdb --paratope H,L --antigen A --scan paratope_saturation 
 
 ## 2. Iterative Beam-Search Affinity Optimization (`boundry optimize` / `optimize_interface`)
 
-`boundry optimize` runs multi-round affinity maturation over an antibody-antigen complex with cumulative Round-0 WT tracking, sequence-liability filtering, fold-stability guarding, and lossless lead PDB materialization.
+`boundry optimize` runs multi-round affinity maturation over an antibody-antigen complex with cumulative Round-0 WT tracking, sequence-liability filtering, fold-stability guarding, optional Round-0 domain cropping (`--crop-radius 25.0` for `>1,000`-residue antigens), and lossless lead PDB materialization.
 
 ### Round Execution & Two-Stage Epistasis
 

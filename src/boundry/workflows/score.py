@@ -67,7 +67,7 @@ from boundry.scoring.phase2 import (
 from boundry.scoring.shell import group_mutations_by_shell
 
 DEFAULT_FUNNEL_FRACTION: float = 0.25
-DEFAULT_MIN_PROMOTED: int = 8
+DEFAULT_MIN_PROMOTED: int = 16
 
 
 @dataclass(frozen=True)

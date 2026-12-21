@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 from typing import Any
 
 import attr
@@ -22,11 +23,13 @@ from boundry.scoring.phase2 import (
     _build_packer_task_for_chunk,
     _coerce_device,
     _extract_ca_anchors,
+    _is_cuda_oom,
     _map_pose_atoms_to_blocks,
     _minimize_pose_stack_restrained,
     _pack_poses_deterministically,
     _perturb_shell_atoms,
     _pose_ca_atom_indices,
+    _recover_cuda_oom_and_halve,
     _resolve_batch_size,
     _score_function_for_pbt,
     evaluate_pose_stack_energies,
@@ -61,14 +64,13 @@ class TmolFastRelaxGenerator:
         *,
         prepared: PreparedComplex,
         settled_1: Any,
-        pose_stack: Any,
         resolved_active: frozenset[int],
         sfxn: Any,
         target_device: torch.device,
     ) -> Any:
         n_frames = self.config.num_frames
         n_blocks = len(prepared.numbering_map)
-        pbt = pose_stack.packed_block_types
+        pbt = settled_1.packed_block_types
         bt_meta = _build_block_type_metadata(pbt, target_device)
 
         active_block_mask = torch.zeros((n_blocks,), dtype=torch.bool, device=target_device)
@@ -96,44 +98,46 @@ class TmolFastRelaxGenerator:
         )
 
         batch_size = _resolve_batch_size(
-            max_n_pose_atoms=pose_stack.max_n_pose_atoms,
+            max_n_pose_atoms=settled_1.max_n_pose_atoms,
             config=relax_cfg,
             target_device=target_device,
         )
+        # C-pre packs the entire 12.0 A interface active region rather than a single-site
+        # 8.0 A shell; scale batch size down quadratically when active_count > 48.
+        active_count = len(resolved_active)
+        if active_count > 48:
+            active_scale = max(1, round((active_count / 48.0) ** 2))
+            batch_size = max(1, batch_size // active_scale)
 
         fa_rep_start = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
         adjust_fa_rep = (
             len(self.config.fa_rep_ramp) > 1 or self.config.fa_rep_ramp[0] != 1.0
         )
 
-        relaxed_chunks: list[Any] = []
-        try:
-            for start in range(0, n_frames, batch_size):
-                stop = min(start + batch_size, n_frames)
-                chunk_frame_indices = list(range(start, stop))
-                chunk_size = len(chunk_frame_indices)
-
-                chunk_init_ps = (
-                    settled_1.clone()
-                    if chunk_size == 1
-                    else PoseStackBuilder.from_poses(
-                        [settled_1] * chunk_size, device=target_device
-                    )
+        def _run_relax_chunk(chunk_frame_indices: list[int]) -> Any:
+            chunk_size = len(chunk_frame_indices)
+            chunk_init_ps = (
+                settled_1.clone()
+                if chunk_size == 1
+                else PoseStackBuilder.from_poses(
+                    [settled_1] * chunk_size, device=target_device
                 )
-                if self.config.perturbation_sigma_angstrom > 0.0:
-                    chunk_init_ps = _perturb_shell_atoms(
-                        chunk_init_ps,
-                        bt_meta,
-                        active_block_mask,
-                        chunk_frame_indices,
-                        seed=self.config.seed,
-                        sigma_angstrom=self.config.perturbation_sigma_angstrom,
-                    )
-
-                restraint_frame_indices = torch.zeros(
-                    (chunk_size,), dtype=torch.long, device=target_device
+            )
+            if self.config.perturbation_sigma_angstrom > 0.0:
+                chunk_init_ps = _perturb_shell_atoms(
+                    chunk_init_ps,
+                    bt_meta,
+                    active_block_mask,
+                    chunk_frame_indices,
+                    seed=self.config.seed,
+                    sigma_angstrom=self.config.perturbation_sigma_angstrom,
                 )
-                current_ps = chunk_init_ps
+
+            restraint_frame_indices = torch.zeros(
+                (chunk_size,), dtype=torch.long, device=target_device
+            )
+            current_ps = chunk_init_ps
+            try:
                 for stage_idx, frac in enumerate(self.config.fa_rep_ramp):
                     if adjust_fa_rep:
                         sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start * frac)
@@ -180,20 +184,48 @@ class TmolFastRelaxGenerator:
                         )
                     else:
                         current_ps = packed_ps
+            finally:
+                if adjust_fa_rep:
+                    sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start)
+            return current_ps
 
-                relaxed_chunks.append(current_ps)
-        finally:
-            if adjust_fa_rep:
-                sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start)
+        relaxed_chunks: list[Any] = []
+        current_batch_size = max(1, batch_size)
+        start = 0
+        while start < n_frames:
+            chunk_size = min(current_batch_size, n_frames - start)
+            stop = start + chunk_size
+            chunk_frame_indices = list(range(start, stop))
+
+            oom_hit = False
+            try:
+                current_ps = _run_relax_chunk(chunk_frame_indices)
+            except RuntimeError as exc:
+                if not _is_cuda_oom(exc, target_device) or chunk_size <= 1:
+                    raise
+                traceback.clear_frames(exc.__traceback__)
+                oom_hit = True
+            if oom_hit:
+                next_batch = _recover_cuda_oom_and_halve(
+                    chunk_size,
+                    target_device,
+                    context="C-pre FastRelax",
+                )
+                assert next_batch is not None
+                current_batch_size = next_batch
+                continue
+
+            relaxed_chunks.append(current_ps)
+            start = stop
 
         if len(relaxed_chunks) == 1:
             combined = relaxed_chunks[0]
         else:
             combined = PoseStackBuilder.from_poses(relaxed_chunks, device=target_device)
 
-        if combined.coords.dtype != pose_stack.coords.dtype:
+        if combined.coords.dtype != settled_1.coords.dtype:
             combined = attr.evolve(
-                combined, coords=combined.coords.to(dtype=pose_stack.coords.dtype)
+                combined, coords=combined.coords.to(dtype=settled_1.coords.dtype)
             )
         return attr.evolve(combined, coords=combined.coords.detach())
 
@@ -246,28 +278,27 @@ class TmolFastRelaxGenerator:
             target_device,
         )
         n_frames = self.config.num_frames
-        pose_stack = (
-            settled_1.clone()
-            if n_frames == 1
-            else PoseStackBuilder.from_poses([settled_1] * n_frames, device=target_device)
-        )
-
-        sfxn = _score_function_for_pbt(pose_stack.packed_block_types, target_device)
+        base_pbt = settled_1.packed_block_types
+        sfxn = _score_function_for_pbt(base_pbt, target_device)
         if self.config.mode == "pre" and resolved_active:
             final_ps = self._run_pre_fastrelax(
                 prepared=prepared,
                 settled_1=settled_1,
-                pose_stack=pose_stack,
                 resolved_active=resolved_active,
                 sfxn=sfxn,
                 target_device=target_device,
             )
         else:
+            pose_stack = (
+                settled_1.clone()
+                if n_frames == 1
+                else PoseStackBuilder.from_poses([settled_1] * n_frames, device=target_device)
+            )
             final_ps = attr.evolve(pose_stack, coords=pose_stack.coords.detach())
 
         eval_sfxn = (
             sfxn
-            if final_ps.packed_block_types is pose_stack.packed_block_types
+            if final_ps.packed_block_types is base_pbt
             else _score_function_for_pbt(final_ps.packed_block_types, target_device)
         )
         frame_energies = evaluate_pose_stack_energies(

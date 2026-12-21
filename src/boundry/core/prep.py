@@ -29,6 +29,7 @@ from boundry.core.types import (
     HetatmPolicy,
     Mutation,
     MutationSet,
+    ResidueId,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class PreparedComplex:
     covalent_links: tuple[CovalentLink, ...]
     chain_break_after_indices: frozenset[int]
     warnings: tuple[str, ...]
+    artificial_cut_block_indices: frozenset[int] = frozenset()
 
 
 def _emit_warning(warnings_list: list[str], message: str) -> None:
@@ -350,12 +352,41 @@ def _strip_incomplete_polymer_blocks(
     return filtered
 
 
+def _is_peptide_connected(
+    atom_array: struc.AtomArray,
+    s_a: int,
+    e_a: int,
+    s_b: int,
+    e_b: int,
+) -> bool:
+    """Return True when two adjacent polymer blocks share a chain with intact peptide geometry."""
+    if np.any(atom_array.hetero[s_a:e_a]) or np.any(atom_array.hetero[s_b:e_b]):
+        return False
+    if str(atom_array.chain_id[s_a]) != str(atom_array.chain_id[s_b]):
+        return False
+    c_a = _atom_coord(atom_array, s_a, e_a, "C")
+    n_b = _atom_coord(atom_array, s_b, e_b, "N")
+    if (
+        c_a is not None
+        and n_b is not None
+        and float(np.linalg.norm(c_a - n_b)) > _PEPTIDE_CN_BREAK_ANGSTROM
+    ):
+        return False
+    ca_a = _atom_coord(atom_array, s_a, e_a, "CA")
+    ca_b = _atom_coord(atom_array, s_b, e_b, "CA")
+    return not (
+        ca_a is not None
+        and ca_b is not None
+        and float(np.linalg.norm(ca_a - ca_b)) > _PEPTIDE_CACA_BREAK_ANGSTROM
+    )
+
+
 def _apply_cropping(
     atom_array: struc.AtomArray,
     spec: ComplexSpec,
     paratope_set: set[str],
     antigen_set: set[str],
-) -> struc.AtomArray:
+) -> tuple[struc.AtomArray, frozenset[ResidueId]]:
     crop_radius = (
         _validate_finite_real(
             spec.crop_radius_angstrom,
@@ -368,11 +399,11 @@ def _apply_cropping(
     )
 
     if spec.crop_mode == "none":
-        return atom_array
+        return atom_array, frozenset()
 
     partner_mask = np.isin(atom_array.chain_id, tuple(paratope_set | antigen_set))
     if spec.crop_mode == "chains":
-        return atom_array[partner_mask]
+        return atom_array[partner_mask], frozenset()
 
     if spec.crop_mode == "domains":
         if crop_radius is None:
@@ -390,15 +421,117 @@ def _apply_cropping(
         )
 
         starts = _residue_spans(cropped)
-        keep_atoms = np.zeros(cropped.array_length(), dtype=bool)
-        for idx in range(len(starts) - 1):
+        n_blocks = len(starts) - 1
+        chain_ids = [str(cropped.chain_id[int(starts[idx])]) for idx in range(n_blocks)]
+        is_poly = np.array(
+            [
+                not bool(np.any(cropped.hetero[int(starts[idx]) : int(starts[idx + 1])]))
+                for idx in range(n_blocks)
+            ],
+            dtype=bool,
+        )
+        dists = np.empty((n_blocks,), dtype=np.float64)
+        keep_block = np.zeros((n_blocks,), dtype=bool)
+        for idx in range(n_blocks):
             s, e = int(starts[idx]), int(starts[idx + 1])
-            if cropped.chain_id[s] in paratope_set:
-                keep_atoms[s:e] = True
+            if chain_ids[idx] in paratope_set:
+                dists[idx] = 0.0
+                keep_block[idx] = True
                 continue
             res_coords = _block_heavy_coords(cropped, s, e)
-            if _min_pairwise_distance(res_coords, paratope_coords) <= radius:
-                keep_atoms[s:e] = True
+            d = _min_pairwise_distance(res_coords, paratope_coords)
+            dists[idx] = d
+            if d <= radius:
+                keep_block[idx] = True
+
+        # Stitch <=2-residue internal gaps and pad 1-residue islands on intact antigen polymer
+        # runs so OpenMM never sees single-residue fragments across artificial domain cuts.
+        antigen_runs: list[tuple[int, int]] = []
+        b = 0
+        while b < n_blocks:
+            if not (is_poly[b] and chain_ids[b] in antigen_set):
+                b += 1
+                continue
+            end = b
+            while (
+                end + 1 < n_blocks
+                and is_poly[end + 1]
+                and chain_ids[end + 1] in antigen_set
+                and _is_peptide_connected(
+                    cropped,
+                    int(starts[end]),
+                    int(starts[end + 1]),
+                    int(starts[end + 1]),
+                    int(starts[end + 2]),
+                )
+            ):
+                end += 1
+            antigen_runs.append((b, end))
+            b = end + 1
+
+        def _stitch_short_gaps(r_start: int, r_end: int) -> None:
+            idx = r_start
+            while idx <= r_end:
+                if keep_block[idx]:
+                    idx += 1
+                    continue
+                g_start = idx
+                while idx <= r_end and not keep_block[idx]:
+                    idx += 1
+                g_end = idx - 1
+                if (
+                    g_start > r_start
+                    and g_end < r_end
+                    and keep_block[g_start - 1]
+                    and keep_block[g_end + 1]
+                    and (g_end - g_start + 1) <= 2
+                ):
+                    keep_block[g_start : g_end + 1] = True
+
+        cut_rids: set[ResidueId] = set()
+        for r_start, r_end in antigen_runs:
+            # 1) Stitch short internal dropped gaps (<= 2 residues) flanked by kept residues.
+            _stitch_short_gaps(r_start, r_end)
+
+            # 2) Pad remaining isolated 1-residue polymer islands inside multi-residue runs.
+            if r_end > r_start:
+                for pos in range(r_start, r_end + 1):
+                    if not keep_block[pos]:
+                        continue
+                    left_kept = pos > r_start and bool(keep_block[pos - 1])
+                    right_kept = pos < r_end and bool(keep_block[pos + 1])
+                    if not left_kept and not right_kept:
+                        if pos == r_end:
+                            nbr = pos - 1
+                        elif pos == r_start:
+                            nbr = pos + 1
+                        else:
+                            nbr = pos - 1 if dists[pos - 1] <= dists[pos + 1] else pos + 1
+                        keep_block[nbr] = True
+
+            # 3) Re-stitch any <= 2-residue gap newly narrowed by island padding (fixed point).
+            _stitch_short_gaps(r_start, r_end)
+
+            # 4) Record surviving polymer residues directly adjacent to a dropped in-run neighbor.
+            for pos in range(r_start, r_end + 1):
+                if not keep_block[pos]:
+                    continue
+                left_cut = pos > r_start and not bool(keep_block[pos - 1])
+                right_cut = pos < r_end and not bool(keep_block[pos + 1])
+                if left_cut or right_cut:
+                    s_pos = int(starts[pos])
+                    cut_rids.add(
+                        ResidueId(
+                            chain=chain_ids[pos],
+                            resseq=int(cropped.res_id[s_pos]),
+                            icode=str(cropped.ins_code[s_pos]),
+                        )
+                    )
+
+        keep_atoms = np.zeros(cropped.array_length(), dtype=bool)
+        for idx in range(n_blocks):
+            if keep_block[idx]:
+                keep_atoms[int(starts[idx]) : int(starts[idx + 1])] = True
 
         result = cropped[keep_atoms]
         if not np.any(np.isin(result.chain_id, tuple(antigen_set))):
@@ -406,7 +539,7 @@ def _apply_cropping(
                 f"Domain cropping with crop_radius_angstrom={radius} removed all antigen atoms.",
                 hint="Increase crop_radius_angstrom or use crop_mode='chains'.",
             )
-        return result
+        return result, frozenset(cut_rids)
 
     raise ValidationError(
         f"Unsupported crop_mode '{spec.crop_mode}'.",
@@ -657,7 +790,7 @@ def prepare_complex(
     paratope_set = set(paratope_chains)
     antigen_set = set(antigen_chains)
 
-    cropped = _apply_cropping(complete_array, spec, paratope_set, antigen_set)
+    cropped, cut_rids = _apply_cropping(complete_array, spec, paratope_set, antigen_set)
     cleaned = _enforce_hetatm_policy(
         cropped,
         paratope_set=paratope_set,
@@ -685,6 +818,9 @@ def prepare_complex(
 
     covalent_links = _detect_covalent_links(cleaned, starts, block_types, is_polymer)
     chain_breaks = _detect_chain_breaks(cleaned, starts, numbering_map, is_polymer, warnings)
+    artificial_cuts = frozenset(
+        numbering_map.to_index(rid) for rid in cut_rids if rid in numbering_map
+    )
 
     return PreparedComplex(
         atom_array=cleaned,
@@ -696,6 +832,7 @@ def prepare_complex(
         covalent_links=covalent_links,
         chain_break_after_indices=chain_breaks,
         warnings=tuple(warnings),
+        artificial_cut_block_indices=artificial_cuts,
     )
 
 

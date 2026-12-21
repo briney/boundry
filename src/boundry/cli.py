@@ -7,12 +7,14 @@ import http.client
 import io
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from numbers import Real
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn, cast
 
@@ -583,6 +585,49 @@ _STRUCTURE_OUTPUT_SUFFIXES: frozenset[str] = frozenset({".json", ".csv", ".parqu
 _VALID_SINGLE_SCAN_POLICIES: frozenset[str] = frozenset(
     {"paratope_saturation", "interface_saturation"}
 )
+_VALID_CLI_CROP_MODES: frozenset[str] = frozenset({"none", "chains", "domains"})
+
+
+def _resolve_cli_crop_options(
+    crop_mode: str | None,
+    crop_radius: float | None,
+) -> tuple[Literal["none", "chains", "domains"], float | None]:
+    validated_radius: float | None = None
+    if crop_radius is not None:
+        if (
+            isinstance(crop_radius, bool)
+            or not isinstance(crop_radius, Real)
+            or not math.isfinite(float(crop_radius))
+            or float(crop_radius) <= 0.0
+        ):
+            raise ValidationError(
+                f"--crop-radius must be a finite positive number, got {crop_radius!r}.",
+                hint="Provide a positive distance cutoff in Angstroms, e.g. '--crop-radius 25.0'.",
+            )
+        validated_radius = float(crop_radius)
+
+    if crop_mode is None:
+        if validated_radius is not None:
+            return "domains", validated_radius
+        return "chains", None
+
+    cleaned = crop_mode.strip().lower()
+    if cleaned not in _VALID_CLI_CROP_MODES:
+        raise ValidationError(
+            f"Unsupported --crop-mode '{crop_mode}'.",
+            hint="Choose --crop-mode from: none, chains, domains.",
+        )
+    if cleaned == "domains" and validated_radius is None:
+        raise ValidationError(
+            "--crop-mode domains requires --crop-radius.",
+            hint="Pass a positive distance cutoff in Angstroms, e.g. '--crop-mode domains --crop-radius 25.0'.",
+        )
+    if cleaned in {"none", "chains"} and validated_radius is not None:
+        raise ValidationError(
+            f"--crop-radius cannot be combined with --crop-mode {cleaned}.",
+            hint="Use '--crop-mode domains --crop-radius 25.0' (or pass '--crop-radius 25.0' alone).",
+        )
+    return cast(Literal["none", "chains", "domains"], cleaned), validated_radius
 
 
 def _resolve_cli_scoring_options(
@@ -985,6 +1030,23 @@ def score(
             help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
         ),
     ] = HetatmPolicy.STRICT,
+    crop_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--crop-mode",
+            help="Structure cropping policy for single-structure input: chains (default), domains, or none.",
+        ),
+    ] = None,
+    crop_radius: Annotated[
+        float | None,
+        typer.Option(
+            "--crop-radius",
+            help=(
+                "Antigen heavy-atom distance cutoff in Angstroms from paratope for domain cropping "
+                "(e.g. 25.0; implies --crop-mode domains when --crop-mode is omitted)."
+            ),
+        ),
+    ] = None,
     allow_interface_breaks: Annotated[
         bool,
         typer.Option(
@@ -1163,10 +1225,13 @@ def score(
 
             paratope_chains = _parse_chain_list(paratope, "--paratope")
             antigen_chains = _parse_chain_list(antigen, "--antigen")
+            eff_crop_mode, eff_crop_radius = _resolve_cli_crop_options(crop_mode, crop_radius)
             complex_spec = ComplexSpec(
                 structure_path=input_path,
                 paratope_chains=paratope_chains,
                 antigen_chains=antigen_chains,
+                crop_mode=eff_crop_mode,
+                crop_radius_angstrom=eff_crop_radius,
             )
 
             prepped_for_scan = None
@@ -1298,11 +1363,20 @@ def score(
         # Manifest scoring branch
         if any(
             opt is not None
-            for opt in (paratope, antigen, mutations, scan, positions, design_radius)
+            for opt in (
+                paratope,
+                antigen,
+                mutations,
+                scan,
+                positions,
+                design_radius,
+                crop_mode,
+                crop_radius,
+            )
         ):
             raise ValidationError(
-                "Flags --paratope, --antigen, --mutations, --scan, --positions, and --design-radius only apply to single-structure inputs.",
-                hint="Define chains, mutations, scan_policy, designable_positions, and design_radius_angstrom inside the manifest file.",
+                "Flags --paratope, --antigen, --mutations, --scan, --positions, --design-radius, --crop-mode, and --crop-radius only apply to single-structure inputs.",
+                hint="Define chains, mutations, scan_policy, designable_positions, design_radius_angstrom, crop_mode, and crop_radius_angstrom inside the manifest file.",
             )
 
         is_single_file_output = False
@@ -1696,6 +1770,23 @@ def optimize(
             help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
         ),
     ] = HetatmPolicy.STRICT,
+    crop_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--crop-mode",
+            help="Structure cropping policy: chains (default), domains, or none.",
+        ),
+    ] = None,
+    crop_radius: Annotated[
+        float | None,
+        typer.Option(
+            "--crop-radius",
+            help=(
+                "Antigen heavy-atom distance cutoff in Angstroms from paratope for domain cropping "
+                "(e.g. 25.0; implies --crop-mode domains when --crop-mode is omitted)."
+            ),
+        ),
+    ] = None,
     allow_interface_breaks: Annotated[
         bool,
         typer.Option(
@@ -1777,10 +1868,13 @@ def optimize(
             exclude_n_glycan_motif=exclude_n_glycan_motif,
             exclude_pro_in_helix=exclude_pro_in_helix,
         )
+        eff_crop_mode, eff_crop_radius = _resolve_cli_crop_options(crop_mode, crop_radius)
         complex_spec = ComplexSpec(
             structure_path=structure,
             paratope_chains=paratope_chains,
             antigen_chains=antigen_chains,
+            crop_mode=eff_crop_mode,
+            crop_radius_angstrom=eff_crop_radius,
         )
         opt_cfg = OptimizeConfig(
             designable_positions=parsed_positions,

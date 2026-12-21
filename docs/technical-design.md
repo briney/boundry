@@ -43,11 +43,11 @@ In legacy `ddG-backrub.xml`, the protocol consists of:
 
 - **Core runtime:** Python $\ge 3.12$, PyTorch $\ge 2.11$, `tmol` (`tmol[cu12]` for NVIDIA CUDA acceleration; pure CPU fallback supported), `typer >= 0.12`, `biotite >= 1.0`, `numpy >= 2.0`.
 - **MD & structure prep:** `openmm >= 8.1` (optional `[md]` extra for Protocols A and D; supports CUDA/OpenCL/HIP/CPU) and `pdbfixer` (MD missing-atom/hydrogen repair).
-- **GPU hardware boundary & CUDA architecture tiers:** `tmol`'s compiled GPU kernels require **NVIDIA CUDA GPUs**. Development, unit tests, structure prep, and small smoke tests run cleanly on **CPU** (including non-CUDA workstations such as AMD ROCm hosts). Production GPU runs dynamically size `PoseStack` batches from `torch.cuda.get_device_properties(device).total_memory` across standard NVIDIA VRAM and architecture tiers:
-  - **24 GB workstation/cloud GPUs** (`sm_86`/`sm_89`): ~128–256 poses/batch,
-  - **48 GB datacenter GPUs** (`sm_89`, e.g., L40S): ~256–512 poses/batch,
-  - **80 GB datacenter GPUs** (`sm_80`/`sm_90`, e.g., A100/H100): ~512–1024 poses/batch,
-  - **192 GB Blackwell GPUs** (`sm_100`, e.g., B200): $\ge 1024\text{–}2048$ poses/batch (verifying prebuilt `tmol[cu12]` wheel `sm_100` SASS/PTX support vs. source build with `TORCH_CUDA_ARCH_LIST` during Milestone 1).
+- **GPU hardware boundary & CUDA architecture tiers:** `tmol`'s compiled GPU kernels require **NVIDIA CUDA GPUs**. Development, unit tests, structure prep, and small smoke tests run cleanly on **CPU** (including non-CUDA workstations such as AMD ROCm hosts). Production GPU runs dynamically size `PoseStack` batches from `torch.cuda.get_device_properties(device).total_memory` and atom count using a linear + cubic per-pose memory budget (clamped down to `1` pose/batch for giant trimers) plus automatic CUDA OOM batch-halving retry across `PoseStack` packing, minimization, and scoring:
+  - **24 GB workstation/cloud GPUs** (`sm_86`/`sm_89`): ~128–256 poses/batch (~480-residue complex),
+  - **48 GB datacenter GPUs** (`sm_89`, e.g., L40S): ~256–512 poses/batch (~480-residue complex),
+  - **80 GB datacenter GPUs** (`sm_80`/`sm_90`, e.g., A100/H100): ~480–1024 poses/batch (~480-residue complex),
+  - **192 GB Blackwell GPUs** (`sm_100`, e.g., B200): $\ge 1024\text{–}2048$ poses/batch (~480-residue complex; scaling down to $\le 40$ poses/batch, ~35 at 30,000 atoms, on `>1,800`-residue viral homotrimers).
 - **Scheduler-agnostic single-GPU process model:** Each `boundry` invocation targets a single GPU (or CPU) with explicit path flags (`--data-dir`, `--cache-dir`, `--output`) and zero hidden `$HOME` state dependencies. Multi-GPU and multi-node parallelism (M3 benchmarks and Mode 3 oracle runs) is driven externally by any scheduler, container runner, or agent orchestrator via deterministic manifest sharding (`--shard-index` / `--num-shards`) and atomic per-complex checkpoints. `boundry` carries no scheduler-specific code or hand-written `#SBATCH` templates.
 - **Licensing:** Strictly permissive stack throughout—MIT (`boundry`, `OpenMM` components, `typer`), BSD-3-Clause (`tmol`, `biotite`), LGPL/MIT (`OpenMM`/`pdbfixer`). Zero Rosetta commercial license dependencies.
 
@@ -69,7 +69,7 @@ We evaluated three strategies to replace Rosetta's missing `BackrubProtocol` in 
 *Decision:* Implement all four protocols (including `A-gbn2` vs. `A-tip3p`, `B-35k` vs. `B-short/MALA`, and `C-pre` vs. `C-post` ablations) behind one shared `EnsembleGenerator` + `Phase2Refiner` contract, and expose the empirically validated SKEMPI v2 / AB-Bind Pareto winners as three top-level runtime modes:
 - **`--mode fast`:** `B-short(5) + C-pre(5)` (`10` frames, pure `tmol`).
 - **`--mode default`:** `B-short(15) + C-pre(15)` (`30` frames, pure `tmol`).
-- **`--mode accurate`:** Two-stage top-25% multi-physics funnel — Stage 1 screens all candidates on 5 equispaced frames subsampled from `B-short(15)` and `C-pre(15)` (`10` frames), then Stage 2 promotes the top `max(8, ceil(0.25 * M))` candidates to `B-short(15) + C-pre(15) + D-gbn2(15)` (`45` frames, reusing the cached `B-short(15)` and `C-pre(15)` ensembles; `--no-funnel` scores all candidates on all `45` frames). Requires `boundry[md]` (`openmm` + `pdbfixer`).
+- **`--mode accurate`:** Two-stage top-25% multi-physics funnel — Stage 1 screens all candidates on 5 equispaced frames subsampled from `B-short(15)` and `C-pre(15)` (`10` frames), then Stage 2 promotes the top `max(16, ceil(0.25 * M))` candidates (automatically skipping Stage 1 when `M <= 16`) to `B-short(15) + C-pre(15) + D-gbn2(15)` (`45` frames, reusing the cached `B-short(15)` and `C-pre(15)` ensembles; `--no-funnel` scores all candidates on all `45` frames). Requires `boundry[md]` (`openmm` + `pdbfixer`).
 
 ---
 
@@ -151,7 +151,7 @@ To ensure future epitope glycan (`NAG`, `MAN`, `FUC`, `SIA`), structural metal i
 - `HetatmPolicy(StrEnum)`: `STRICT` | `WARN_AND_STRIP` | `PRESERVE`.
 - `ComplexSpec(structure_path, paratope_chains: tuple[str, ...], antigen_chains: tuple[str, ...], crop_mode: Literal["none", "chains", "domains"] = "chains", crop_radius_angstrom: float | None = None)`: Defines partner partitions across chains and any covalently attached/assigned non-polymer blocks.
   - `crop_mode="chains"` drops whole non-contacting chains cleanly.
-  - `crop_mode="domains"` trims giant multi-domain antigens (>1,000 residues) outside `crop_radius_angstrom` (e.g., 25 Å from interface), caps artificial cut termini with `ACE`/`NME`, and applies tight harmonic restraints to the 3 residues flanking every artificial cut during OpenMM MD so truncated domains never unravel.
+  - `crop_mode="domains"` trims giant multi-domain antigens (>1,000 residues) outside `crop_radius_angstrom` (e.g., 25 Å from interface), stitches `<= 2`-residue internal gaps and pads isolated 1-residue islands to length `>= 2` for clean OpenMM `TER` terminal templates, and applies tight harmonic restraints (`k = 10.0 kcal/mol/Å²`) to the `<= 3` residues flanking every internal and terminal artificial cut during OpenMM MD so truncated domains never unravel.
 - **Structure-prep policy (`core/prep.py`) for real-world PDBs:**
   - *Missing atoms & chain breaks:* Rebuild missing side-chain heavy atoms and hydrogens on existing residues only; **do not** synthesize missing internal loops (synthetic loop coordinates inside/near CDRs distort $\Delta\Delta G$). Treat genuine missing internal loops as capped chain breaks (`ACE`/`NME` or neutral termini in OpenMM with positional restraints on flanking gap residues during MD). If a chain break lies within 8.0 Å of a target mutation site, fail-fast (`InterfaceChainBreakError`) by default (with an explicit `allow_interface_breaks=False` override for diagnostic inspection).
   - *HETATMs & modified residues:* Automatically map `MSE` $\rightarrow$ `MET` and strip crystallographic waters. Non-water HETATMs (glycans, structural metal ions, PTMs) are routed through `HetatmPolicy`:

@@ -1297,3 +1297,186 @@ def test_build_pose_stack_sanitizes_partial_nterm_and_his_protonation(
     assert all(np.isfinite(r.ddg_raw) for r in res_dep)
 
 
+def test_phase2_and_cpre_cuda_oom_backoff_halves_batch_and_preserves_results(
+    mini_interface_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    import boundry.ensembles.tmol_fastrelax as fastrelax_mod
+    import boundry.scoring.phase2 as phase2_mod
+    from boundry.ensembles.base import TmolFastRelaxConfig
+    from boundry.ensembles.tmol_fastrelax import TmolFastRelaxGenerator
+    from boundry.scoring.phase2 import evaluate_pose_stack_energies
+
+    prepared = _prepare_mini_complex(mini_interface_pdb)
+    device = torch.device("cpu")
+    base = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    coords_4 = torch.stack(
+        [base + 0.02 * i * torch.randn(base.shape, generator=gen, dtype=torch.float32) for i in range(4)],
+        dim=0,
+    )
+
+    def _sim_oom_predicate(exc: BaseException, _dev: torch.device) -> bool:
+        return isinstance(exc, RuntimeError) and "cuda out of memory" in str(exc).lower()
+
+    # 1. settle_pose_stack halves 4 -> 2 on simulated OOM and matches direct batch_size=2.
+    ref_settled = settle_pose_stack(
+        prepared, coords_4, Phase2Config(max_min_iter=10, max_poses_per_batch=2, seed=0), device
+    )
+    orig_min = phase2_mod._minimize_pose_stack_restrained
+    settle_seen_batches: list[int] = []
+
+    def _oom_settle_min(*, pose_stack, **kwargs):
+        settle_seen_batches.append(int(pose_stack.n_poses))
+        if int(pose_stack.n_poses) > 2:
+            raise RuntimeError("CUDA out of memory (simulated settle)")
+        return orig_min(pose_stack=pose_stack, **kwargs)
+
+    with monkeypatch.context() as mp, caplog.at_level(logging.WARNING, logger="boundry.scoring.phase2"):
+        mp.setattr(phase2_mod, "_is_cuda_oom", _sim_oom_predicate)
+        mp.setattr(phase2_mod, "_minimize_pose_stack_restrained", _oom_settle_min)
+        oom_settled = settle_pose_stack(
+            prepared, coords_4, Phase2Config(max_min_iter=10, max_poses_per_batch=4, seed=0), device
+        )
+    assert settle_seen_batches == [4, 2, 2]
+    assert torch.allclose(oom_settled.coords, ref_settled.coords, atol=1e-5)
+    assert any("settle_pose_stack" in rec.message for rec in caplog.records)
+
+    # 2. evaluate_pose_stack_energies halves 4 -> 2 and matches direct batch_size=2.
+    ref_energies = evaluate_pose_stack_energies(ref_settled, device, batch_size=2)
+    eval_sfxn = phase2_mod._score_function_for_pbt(ref_settled.packed_block_types, device)
+    orig_render = eval_sfxn.render_whole_pose_scoring_module
+    eval_seen_batches: list[int] = []
+
+    def _oom_render(ps, *args, **kwargs):
+        eval_seen_batches.append(int(ps.n_poses))
+        if int(ps.n_poses) > 2:
+            raise RuntimeError("CUDA out of memory (simulated eval)")
+        return orig_render(ps, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(phase2_mod, "_is_cuda_oom", _sim_oom_predicate)
+        mp.setattr(eval_sfxn, "render_whole_pose_scoring_module", _oom_render)
+        oom_energies = evaluate_pose_stack_energies(ref_settled, device, sfxn=eval_sfxn, batch_size=4)
+    assert eval_seen_batches == [4, 2, 2]
+    assert oom_energies == pytest.approx(ref_energies, abs=1e-6)
+
+    # 3. score_phase2_ensemble halves 4 -> 2 and carries reduced batch size across shells/branches.
+    mut_sets = [parse_mutation_set("H:A3G"), parse_mutation_set("H:A3W")]
+    ref_res, _ = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=ref_settled,
+        mutation_sets=mut_sets,
+        config=Phase2Config(max_min_iter=10, max_poses_per_batch=2, seed=7),
+        device=device,
+    )
+    orig_pack = phase2_mod._pack_poses_deterministically
+    p2_seen_batches: list[int] = []
+
+    def _oom_pack(ps, *args, **kwargs):
+        p2_seen_batches.append(int(ps.n_poses))
+        if int(ps.n_poses) > 2:
+            raise RuntimeError("CUDA out of memory (simulated phase2 pack)")
+        return orig_pack(ps, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(phase2_mod, "_is_cuda_oom", _sim_oom_predicate)
+        mp.setattr(phase2_mod, "_pack_poses_deterministically", _oom_pack)
+        oom_res, _ = score_phase2_ensemble(
+            prepared=prepared,
+            ensemble_pose_stack=ref_settled,
+            mutation_sets=mut_sets,
+            config=Phase2Config(max_min_iter=10, max_poses_per_batch=4, seed=7),
+            device=device,
+        )
+    # First WT chunk hits OOM at 4 -> halves to 2; remaining WT + all mutant chunks immediately run at 2.
+    assert p2_seen_batches[0] == 4
+    assert all(b == 2 for b in p2_seen_batches[1:])
+    for r_oom, r_ref in zip(oom_res, ref_res, strict=True):
+        assert r_oom.ddg_raw == pytest.approx(r_ref.ddg_raw, abs=1e-5)
+        assert r_oom.per_frame_ddg == pytest.approx(r_ref.per_frame_ddg, abs=1e-5)
+
+    # 4. OOM at batch_size == 1 must re-raise cleanly AND restore fa_ljrep under a ramp.
+    def _always_oom_pack(ps, *args, **kwargs):
+        raise RuntimeError("CUDA out of memory (batch=1)")
+
+    ramp_sfxn = phase2_mod._score_function_for_pbt(ref_settled.packed_block_types, device)
+    orig_fa_rep = float(ramp_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
+    with monkeypatch.context() as mp:
+        mp.setattr(phase2_mod, "_score_function_for_pbt", lambda _pbt, _dev: ramp_sfxn)
+        mp.setattr(phase2_mod, "_is_cuda_oom", _sim_oom_predicate)
+        mp.setattr(phase2_mod, "_pack_poses_deterministically", _always_oom_pack)
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            score_phase2_ensemble(
+                prepared=prepared,
+                ensemble_pose_stack=ref_settled,
+                mutation_sets=[parse_mutation_set("H:A3G")],
+                config=Phase2Config(
+                    max_min_iter=5,
+                    max_poses_per_batch=1,
+                    fa_rep_ramp=(0.25, 1.0),
+                    seed=7,
+                ),
+                device=device,
+            )
+    assert float(ramp_sfxn.get_weight(tmol.ScoreType.fa_ljrep).item()) == pytest.approx(orig_fa_rep)
+
+    # 5. C-pre FastRelax halves 4 -> 2 on simulated OOM and matches direct batch_size=2.
+    cpre_cfg = TmolFastRelaxConfig(
+        mode="pre",
+        num_frames=4,
+        fa_rep_ramp=(0.25, 1.0),
+        max_min_iter=5,
+        settle_max_iter=5,
+        seed=3,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(fastrelax_mod, "_resolve_batch_size", lambda **kwargs: 2)
+        ref_cpre = TmolFastRelaxGenerator(cpre_cfg).generate(prepared, device)
+
+    cpre_seen_batches: list[int] = []
+
+    def _oom_cpre_pack(ps, *args, **kwargs):
+        cpre_seen_batches.append(int(ps.n_poses))
+        if int(ps.n_poses) > 2:
+            raise RuntimeError("CUDA out of memory (simulated cpre)")
+        return orig_pack(ps, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastrelax_mod, "_resolve_batch_size", lambda **kwargs: 4)
+        mp.setattr(fastrelax_mod, "_is_cuda_oom", _sim_oom_predicate)
+        mp.setattr(fastrelax_mod, "_pack_poses_deterministically", _oom_cpre_pack)
+        oom_cpre = TmolFastRelaxGenerator(cpre_cfg).generate(prepared, device)
+    assert cpre_seen_batches[0] == 4
+    assert all(b == 2 for b in cpre_seen_batches[1:])
+    assert oom_cpre.frame_energies == pytest.approx(ref_cpre.frame_energies, abs=1e-4)
+    assert torch.allclose(oom_cpre.pose_stack.coords, ref_cpre.pose_stack.coords, atol=1e-4)
+
+    # 6. C-pre active_count > 48 scales initial batch size down quadratically (e.g. 96 -> //4: 8 -> 2).
+    scaled_batches: list[int] = []
+
+    def _record_cpre_pack(ps, *args, **kwargs):
+        scaled_batches.append(int(ps.n_poses))
+        return orig_pack(ps, *args, **kwargs)
+
+    class _LargeActiveSet(frozenset):
+        def __len__(self) -> int:
+            return 96
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastrelax_mod, "_resolve_batch_size", lambda **kwargs: 8)
+        mp.setattr(
+            fastrelax_mod,
+            "normalize_active_region",
+            lambda _prep, _ar, **_kw: _LargeActiveSet(range(len(prepared.numbering_map))),
+        )
+        mp.setattr(fastrelax_mod, "_pack_poses_deterministically", _record_cpre_pack)
+        scaled_cpre = TmolFastRelaxGenerator(cpre_cfg).generate(prepared, device)
+    assert scaled_cpre.pose_stack.n_poses == 4
+    assert scaled_batches and all(b == 2 for b in scaled_batches)
+
+
+
