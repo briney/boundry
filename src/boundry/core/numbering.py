@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import biotite.structure as struc
 import numpy as np
@@ -117,11 +118,12 @@ class NumberingMap:
     def write_pdb(
         self,
         atom_array: struc.AtomArray,
-        coords: np.ndarray,
+        coords: np.ndarray | Any,
         path: Path | str,
     ) -> None:
         """Write coordinates back to a PDB file while preserving original numbering and HETATMs."""
-        raw_coords = coords.detach().cpu().numpy() if hasattr(coords, "detach") else coords
+        detach_fn = getattr(coords, "detach", None)
+        raw_coords = detach_fn().cpu().numpy() if callable(detach_fn) else coords
         coords_arr = np.asarray(raw_coords, dtype=np.float32)
         expected_shape = (atom_array.array_length(), 3)
         if coords_arr.shape != expected_shape:

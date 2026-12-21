@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any, cast
 
 import pytest
 import torch
@@ -363,7 +364,7 @@ def test_ca_pair_restraints_empty_pairs_preserves_grad_and_validates_inputs():
         )
     with pytest.raises(TypeError):
         CaPairRestraints.from_reference_coords(
-            [[[0.0, 0.0, 0.0]]], ca_idx, block_idx, frozenset({0})  # type: ignore[arg-type]
+            cast(Any, [[[0.0, 0.0, 0.0]]]), ca_idx, block_idx, frozenset({0})
         )
     with pytest.raises(ValueError):
         CaPairRestraints.from_reference_coords(

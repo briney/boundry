@@ -11,7 +11,7 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any
+from typing import Any, cast
 
 import attr
 import biotite.structure as struc
@@ -194,8 +194,8 @@ def _ensure_biotite_get_residue_starts_compat() -> None:
             equal_categories=annots,
         )
 
-    struc.get_residue_starts = _compat_get_residue_starts
-    struc.residues.get_residue_starts = _compat_get_residue_starts
+    struc.get_residue_starts = _compat_get_residue_starts  # ty: ignore[invalid-assignment]
+    struc.residues.get_residue_starts = _compat_get_residue_starts  # ty: ignore[invalid-assignment]
 
 
 def _validate_positive_float(value: float, name: str) -> float:
@@ -875,7 +875,7 @@ def _minimize_pose_stack_restrained(
         ca_atom_indices=ca_atom_indices_2d,
     )
     return _run_min(
-        network,
+        cast(Any, network),
         optimizer_cls=LBFGS_Armijo,
         optimizer_kwargs={
             "max_iter": config.max_min_iter,
@@ -1173,7 +1173,7 @@ def _build_packer_task_for_chunk(
 
     task.restrict_to_repacking(repack_mask)
 
-    param_db = getattr(sfxn, "_param_db", None)
+    param_db: ParameterDatabase = getattr(sfxn, "_param_db", None) or ParameterDatabase.get_default()
     task.add_conformer_sampler(
         create_dunbrack_sampler_from_database(param_db, device=device)
     )
@@ -1705,7 +1705,7 @@ def score_phase2_ensemble(
     ensemble_pose_stack,
     mutation_sets: Sequence[MutationSet],
     config: Phase2Config,
-    device: torch.device,
+    device: torch.device | str,
     *,
     allow_interface_breaks: bool = False,
 ) -> tuple[list[DdGResult], Phase2Stats]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -287,7 +288,7 @@ def test_c_pre_anchors_restraints_restores_fa_rep_and_no_openmm_imports(
 
     import boundry.ensembles.tmol_fastrelax as fastrelax_mod
 
-    created_sfxns: list[object] = []
+    created_sfxns: list[Any] = []
 
     def _spy_score_function_for_pbt(pbt, dev):
         sfxn = _score_function_for_pbt(pbt, dev)

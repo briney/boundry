@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any, Literal, cast
 
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ def _make_entry(
     paratope_chains: tuple[str, ...] = ("H", "L"),
     antigen_chains: tuple[str, ...] = ("A",),
     is_censored: bool = False,
-    censor_direction: str | None = None,
+    censor_direction: Literal["gt", "lt"] | None = None,
     is_multi_point: bool = False,
     is_small_to_large: bool = False,
 ) -> BenchmarkEntry:
@@ -56,7 +57,7 @@ def _make_entry(
         replicate_count=1,
         replicate_std=0.0,
         is_censored=is_censored,
-        censor_direction=censor_direction,  # type: ignore[arg-type]
+        censor_direction=censor_direction,
         cluster_id=f"cluster_{pdb_id}",
         source_dataset="skempi_v2",
         is_antibody=True,
@@ -380,17 +381,17 @@ def test_metrics_validation_censored_boundaries_and_pareto_ties():
     with pytest.raises(ValidationError):
         evaluate_predictions(entries, preds, min_complex_mutations=0)
     with pytest.raises(ValidationError):
-        evaluate_predictions(entries, preds, min_complex_mutations=True)  # type: ignore[arg-type]
+        evaluate_predictions(entries, preds, min_complex_mutations=True)
     with pytest.raises(ValidationError):
         evaluate_predictions(entries, preds, stabilizing_threshold_kcal=float("nan"))
     with pytest.raises(ValidationError):
-        evaluate_predictions(entries[:1], ["bad"])  # type: ignore[list-item]
+        evaluate_predictions(entries[:1], cast(Any, ["bad"]))
     with pytest.raises(ValidationError):
-        pearson_r("123", "456")  # type: ignore[arg-type]
+        pearson_r(cast(Any, "123"), cast(Any, "456"))
     with pytest.raises(ValidationError):
-        evaluate_predictions("", "")  # type: ignore[arg-type]
+        evaluate_predictions(cast(Any, ""), cast(Any, ""))
     with pytest.raises(ValidationError):
-        evaluate_predictions(b"", b"")  # type: ignore[arg-type]
+        evaluate_predictions(cast(Any, b""), cast(Any, b""))
     for bad_bool_seq in (
         [True, False],
         [True, 1.0],
@@ -399,9 +400,9 @@ def test_metrics_validation_censored_boundaries_and_pareto_ties():
         np.array([True, 1.0], dtype=object),
     ):
         with pytest.raises(ValidationError):
-            pearson_r(bad_bool_seq, [1.0, 2.0])  # type: ignore[arg-type]
+            pearson_r(cast(Any, bad_bool_seq), [1.0, 2.0])
         with pytest.raises(ValidationError):
-            spearman_rho([1.0, 2.0], bad_bool_seq)  # type: ignore[arg-type]
+            spearman_rho([1.0, 2.0], cast(Any, bad_bool_seq))
 
     # Huge-magnitude arrays where shifted.mean() would overflow ~1e308 without rescaling
     assert pearson_r([0.0, 1e308, 1e308], [0.0, 1.0, 1.0]) == pytest.approx(1.0)

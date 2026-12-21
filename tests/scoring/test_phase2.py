@@ -4,6 +4,7 @@ import dataclasses
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import biotite.structure as struc
 import numpy as np
@@ -433,7 +434,7 @@ def test_coerce_device_resolves_unindexed_cuda_to_current_device(
             ensemble_pose_stack=mock_gpu_ps,
             mutation_sets=[],
             config=Phase2Config(),
-            device=req_device,  # type: ignore[arg-type]
+            device=req_device,
         )
         assert results == []
         assert stats == Phase2Stats(wt_shell_evaluations=0, max_abs_exterior_drift=0.0)
@@ -810,7 +811,7 @@ def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(
     coords = torch.stack([base, base.clone()], dim=0)
     pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
 
-    captured_sfxns: list[object] = []
+    captured_sfxns: list[Any] = []
     spied_sfxn_ids: set[int] = set()
     recorded_fa_rep_weights: list[float] = []
     orig_score_fn_for_pbt = phase2_module._score_function_for_pbt
@@ -910,7 +911,7 @@ def test_phase2_fa_rep_ramp_and_perturbation_zero_exterior_drift(
     )
 
     with pytest.raises(TypeError):
-        Phase2Config(fa_rep_ramp={0.5, 1.0})  # type: ignore[arg-type]
+        Phase2Config(fa_rep_ramp=cast(Any, {0.5, 1.0}))
     with pytest.raises(ValueError, match="1.0"):
         Phase2Config(fa_rep_ramp=(0.2, 0.5))
     with pytest.raises(ValueError):

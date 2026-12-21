@@ -5,7 +5,7 @@ import io
 import math
 import tarfile
 from pathlib import Path
-from typing import Self
+from typing import Any, Self, cast
 
 import pytest
 
@@ -29,7 +29,7 @@ _MINIMAL_PDB_TEXT = (
 )
 
 
-def _make_tgz_bytes(members: list[tuple[str, bytes, int | None, str]]) -> bytes:
+def _make_tgz_bytes(members: list[tuple[str, bytes, bytes | None, str]]) -> bytes:
     """Build an in-memory .tar.gz archive from (name, data, type_override, linkname) tuples."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -283,7 +283,7 @@ def test_resolve_data_dir_env_fallback_zemu_split_and_fetch_path_traversal_guard
         def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
             self.close()
 
     url_map: dict[str, bytes] = {
@@ -367,7 +367,7 @@ def test_resolve_data_dir_env_fallback_zemu_split_and_fetch_path_traversal_guard
     )
 
     with pytest.raises(ValidationError):
-        load_benchmark_entries(full_stage, split="invalid_split")  # type: ignore[arg-type]
+        load_benchmark_entries(full_stage, split=cast(Any, "invalid_split"))
 
 
 def test_ab_bind_deduplicates_reversed_multimutant_and_skips_unquantifiable_rows(

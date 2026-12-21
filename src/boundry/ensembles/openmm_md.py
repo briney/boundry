@@ -839,7 +839,10 @@ class OpenMMMdGenerator:
             _openmm_nonzero_seed(self.config.seed, 1),
         )
 
-        eq_steps = int(self.config.equilibration_steps)
+        cfg_eq_steps = self.config.equilibration_steps
+        cfg_prod_steps = self.config.production_steps
+        assert cfg_eq_steps is not None and cfg_prod_steps is not None
+        eq_steps = int(cfg_eq_steps)
         if self.config.solvent == "gbn2":
             if eq_steps > 0:
                 simulation.step(eq_steps)
@@ -859,7 +862,7 @@ class OpenMMMdGenerator:
             if npt_steps > 0:
                 simulation.step(npt_steps)
 
-        prod_steps = int(self.config.production_steps)
+        prod_steps = int(cfg_prod_steps)
         checkpoints = np.linspace(0, prod_steps, self.config.num_frames + 1, dtype=np.int64)[1:]
         prev_step = 0
         frames_ang: list[np.ndarray] = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import http.client
+import importlib
 import io
 import json
 import logging
@@ -110,6 +111,7 @@ def test_cli_score_logger_warnings_route_to_stderr_keeping_json_stdout_valid(
     assert "WARNING:" not in sub_warn.stdout
 
     # 2. CliRunner + subprocess with root stdout handler keep --json stdout pure
+    importlib.import_module("atomworks")
     runner = CliRunner()
     root_logger = logging.getLogger()
 
@@ -408,7 +410,7 @@ def test_cli_benchmark_check_run_summarize_and_manual_benchmarks(
         def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
             self.close()
 
     def _fake_urlopen(url: str, timeout: float = 120.0) -> _MockResp:

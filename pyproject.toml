@@ -32,7 +32,7 @@ boundry = "boundry.cli:app"
 
 [project.optional-dependencies]
 md = ["openmm>=8.1", "pdbfixer"]
-dev = ["pytest>=8.0", "ruff"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.2.1", "ruff", "ty"]
 
 [project.urls]
 Homepage = "https://github.com/briney/boundry"
@@ -54,3 +54,6 @@ src = ["src"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["boundry"]
+
+[tool.ty.environment]
+extra-paths = ["tests"]

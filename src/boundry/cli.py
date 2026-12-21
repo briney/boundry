@@ -11,7 +11,7 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from numbers import Real
@@ -118,7 +118,7 @@ class _DynamicStderrHandler(logging.Handler):
 
 
 @contextmanager
-def _cli_stderr_logging() -> Iterator[None]:
+def _cli_stderr_logging() -> Generator[None, None, None]:
     """Temporarily route boundry logs exclusively to active sys.stderr."""
     boundry_logger = logging.getLogger("boundry")
     prev_handlers = list(boundry_logger.handlers)

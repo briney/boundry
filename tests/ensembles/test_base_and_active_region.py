@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import biotite.structure as struc
 import numpy as np
@@ -86,8 +87,12 @@ def test_parse_protocol_config_presets_and_validation():
         assert as_dict["protocol"] == proto_name.value
         assert isinstance(cfg.cache_config_dict(), dict)
 
-    assert parse_protocol_config("D-gbn2").md_config.solvent == "gbn2"
-    assert parse_protocol_config("D-tip3p").md_config.solvent == "tip3pfb"
+    d_gbn2 = parse_protocol_config("D-gbn2")
+    assert isinstance(d_gbn2, OpenMMMdFastRelaxConfig)
+    assert d_gbn2.md_config.solvent == "gbn2"
+    d_tip3p = parse_protocol_config("D-tip3p")
+    assert isinstance(d_tip3p, OpenMMMdFastRelaxConfig)
+    assert d_tip3p.md_config.solvent == "tip3pfb"
 
     # num_frames / seed overrides work on strings and config objects, including Protocol D.
     c_pre = parse_protocol_config("C-pre", num_frames=12, seed=77)
@@ -129,15 +134,15 @@ def test_parse_protocol_config_presets_and_validation():
     with pytest.raises(ValueError):
         OpenMMMdConfig(num_frames=0)
     with pytest.raises(ValueError):
-        OpenMMMdConfig(solvent="water")  # type: ignore[arg-type]
+        OpenMMMdConfig(solvent=cast(Any, "water"))
     with pytest.raises(ValueError):
-        TmolBackrubConfig(sampler="hmc")  # type: ignore[arg-type]
+        TmolBackrubConfig(sampler=cast(Any, "hmc"))
     with pytest.raises(ValueError):
-        TmolFastRelaxConfig(mode="mid")  # type: ignore[arg-type]
+        TmolFastRelaxConfig(mode=cast(Any, "mid"))
     with pytest.raises(ValueError):
         TmolFastRelaxConfig(fa_rep_ramp=(0.2, 0.5))
     with pytest.raises(TypeError):
-        OpenMMMdFastRelaxConfig(fa_rep_ramp={0.5, 1.0})  # type: ignore[arg-type]
+        OpenMMMdFastRelaxConfig(fa_rep_ramp=cast(Any, {0.5, 1.0}))
 
     # Protocol / dataclass sanity checks for EnsembleResult & EnsembleGenerator.
     res = EnsembleResult(
@@ -330,7 +335,7 @@ def test_resolve_interface_active_region_12a_and_explicit_residues(
         {0, 2}
     )
     with pytest.raises(TypeError):
-        normalize_active_region(prepared, "01", default_radius_angstrom=12.0)  # type: ignore[arg-type]
+        normalize_active_region(prepared, cast(Any, "01"), default_radius_angstrom=12.0)
     with pytest.raises(TypeError):
         normalize_active_region(prepared, [True], default_radius_angstrom=12.0)
     with pytest.raises(ValueError):
