@@ -1952,6 +1952,81 @@ def test_unlinked_glycan_missing_anomeric_o1_fails_preflight_cleanly(
     assert resolve_amber_ion_template("IOD", "I") == "IOD"
 
 
+def test_openmm_glycam_monatomic_ion_element_none_fallback(tmp_path: Path) -> None:
+    _require_openmm()
+    import pdbfixer
+    from openmm import app
+
+    from boundry.core.types import ResidueId
+    from boundry.ensembles._glycam import prepare_openmm_glycam_and_ions
+
+    chain_h = _make_asn_peptide_chain("H", set(), 2, offset=(0.0, 0.0, 6.0))
+    chain_a = _make_asn_peptide_chain("A", set(), 2, offset=(0.0, 0.0, 0.0))
+    zn_ion = _make_ion_atom("ZN", "ZN", "A", 401, (4.0, 4.0, 3.0))
+
+    pdb_path = tmp_path / "ion_elem_none.pdb"
+    _write_atom_array_pdb(struc.concatenate([chain_h, chain_a, zn_ion]), pdb_path)
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=pdb_path,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="chains",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    zn_idx = prepared.numbering_map.to_index(ResidueId("A", 401))
+
+    fixer_pdb = tmp_path / "ion_elem_none_fixer.pdb"
+    _write_prepared_pdb_for_pdbfixer(prepared, fixer_pdb)
+    fixer = pdbfixer.PDBFixer(filename=str(fixer_pdb))
+    fixer.missingResidues = {}
+    fixer.findMissingAtoms()
+    fixer.addMissingAtoms(seed=1)
+
+    # Simulate PDBFixer leaving element=None on the monatomic ion atom.
+    orig_zn_res = list(fixer.topology.residues())[zn_idx]
+    orig_zn_atom = next(iter(orig_zn_res.atoms()))
+    orig_zn_atom.element = None
+
+    ff = app.ForceField(
+        "amber14-all.xml",
+        "amber14/GLYCAM_06j-1.xml",
+        "amber14/tip3pfb.xml",
+        "implicit/gbn2.xml",
+    )
+    setup = prepare_openmm_glycam_and_ions(prepared, ff, fixer.topology, fixer.positions)
+
+    new_zn_res = setup.block_omm_residues[zn_idx][0]
+    new_zn_atom = next(iter(new_zn_res.atoms()))
+    expected_elem = ff._templates["ZN"].atoms[0].element
+    assert new_zn_atom.element == expected_elem
+    assert setup.residue_templates[new_zn_res] == "ZN"
+
+    modeller = app.Modeller(setup.topology, setup.positions)
+    pre_h_res = list(modeller.topology.residues())
+    modeller.addHydrogens(
+        ff,
+        pH=7.0,
+        variants=setup.variants,
+        residueTemplates={
+            pre_h_res[idx]: tmpl for idx, tmpl in setup.template_by_res_index.items()
+        },
+    )
+    post_h_res = list(modeller.topology.residues())
+    system = ff.createSystem(
+        modeller.topology,
+        nonbondedMethod=app.NoCutoff,
+        constraints=app.HBonds,
+        rigidWater=True,
+        residueTemplates={
+            post_h_res[idx]: tmpl for idx, tmpl in setup.template_by_res_index.items()
+        },
+    )
+    assert system.getNumParticles() == modeller.topology.getNumAtoms()
+
+
+
 
 
 

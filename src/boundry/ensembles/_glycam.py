@@ -923,7 +923,11 @@ def prepare_openmm_glycam_and_ions(
                     elem_sym = str(prepared.atom_array.element[int(spans[b_idx])]).strip()
                 ion_tmpl = resolve_amber_ion_template(res_name, elem_sym)
                 if ion_tmpl is not None:
-                    _require_template(forcefield, ion_tmpl, f"{rid.format()} ({res_name})")
+                    tmpl = _require_template(
+                        forcefield, ion_tmpl, f"{rid.format()} ({res_name})"
+                    )
+                    if orig_atoms[0].element is None:
+                        old_to_new_atom[orig_atoms[0]].element = tmpl.atoms[0].element
                     ion_blocks.add(b_idx)
                     residue_templates[new_res] = ion_tmpl
                     template_by_res_index[new_res.index] = ion_tmpl
