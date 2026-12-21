@@ -129,8 +129,8 @@ def enumerate_backrub_segments(
     is_eligible = [
         (k in active_set)
         and bool(prepared.is_polymer[k])
-        and (block_types_rt[k] is not None)
-        and ("CA" in block_types_rt[k].atom_to_idx)
+        and ((bt := block_types_rt[k]) is not None)
+        and ("CA" in bt.atom_to_idx)
         for k in range(n_blocks)
     ]
 

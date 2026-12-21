@@ -6,7 +6,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -384,14 +384,17 @@ def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_
                 assert reloaded.block_types[b_idx] == mut.mut_block
 
     # Artifacts written atomically and match result.history.records.
-    assert result.round_history_parquet_path == out_dir / "round_history.parquet"
-    assert result.round_history_csv_path == out_dir / "round_history.csv"
-    assert result.summary_json_path == out_dir / "summary.json"
-    assert result.round_history_parquet_path.is_file()
-    assert result.round_history_csv_path.is_file()
-    assert result.summary_json_path.is_file()
+    parquet_path = result.round_history_parquet_path
+    csv_path = result.round_history_csv_path
+    summary_path = result.summary_json_path
+    assert parquet_path == out_dir / "round_history.parquet"
+    assert csv_path == out_dir / "round_history.csv"
+    assert summary_path == out_dir / "summary.json"
+    assert parquet_path is not None and parquet_path.is_file()
+    assert csv_path is not None and csv_path.is_file()
+    assert summary_path is not None and summary_path.is_file()
 
-    pq_table = pq.read_table(result.round_history_parquet_path)
+    pq_table = pq.read_table(parquet_path)
     assert len(pq_table.column_names) == 14
     pq_rows = pq_table.to_pylist()
     assert len(pq_rows) == len(result.history.records)
@@ -406,14 +409,14 @@ def test_optimize_interface_beam_search_deduplicates_convergent_lineages_guards_
         assert pq_row["passed_stability"] is rec.passed_stability
         assert pq_row["selected_for_beam"] is rec.selected_for_beam
 
-    with result.round_history_csv_path.open("r", encoding="utf-8", newline="") as handle:
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
         csv_rows = list(csv.DictReader(handle))
     assert len(csv_rows) == len(result.history.records)
     assert [int(row["round_idx"]) for row in csv_rows] == [
         rec.round_idx for rec in result.history.records
     ]
 
-    summary_payload = json.loads(result.summary_json_path.read_text(encoding="utf-8"))
+    summary_payload = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary_payload["scoring_metric"] == "ddg_raw"
     assert summary_payload["best_lead"]["lead_id"] == result.best_lead.lead_id
     assert len(summary_payload["history"]["records"]) == len(result.history.records)
@@ -502,7 +505,8 @@ def test_optimize_interface_standalone_saturation_and_two_stage_epistasis_reuses
         rec for rec in result.history.records if "," in rec.incremental_mutations
     ]
     assert len(double_records) == 1
-    assert result.best_lead.structure_path.is_file()
+    best_struct = result.best_lead.structure_path
+    assert best_struct is not None and best_struct.is_file()
 
 
 def test_optimize_interface_reanchor_and_early_stop_on_no_improvement(
@@ -845,9 +849,9 @@ def test_optimize_config_validation_guards() -> None:
     with pytest.raises(ValidationError):
         OptimizeConfig(reanchor_every_n_rounds=0)
     with pytest.raises(ValidationError):
-        OptimizeConfig(designable_positions="H:2")  # type: ignore[arg-type]
+        OptimizeConfig(designable_positions=cast(Any, "H:2"))
     with pytest.raises(ValidationError):
-        OptimizeConfig(lead_materialization="invalid")  # type: ignore[arg-type]
+        OptimizeConfig(lead_materialization=cast(Any, "invalid"))
 
 
 def test_optimize_interface_medoid_frame_materialization(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import torch
@@ -278,7 +279,7 @@ def test_workflow_auto_device_and_error_handling(mini_interface_pdb: Path):
     assert report.recommended_max_poses_per_batch >= 1
 
     with pytest.raises(ValidationError):
-        boundry.check_mutations(spec, "H:A3W")  # type: ignore[arg-type]
+        boundry.check_mutations(spec, cast(Any, "H:A3W"))
 
     with pytest.raises(ValidationError):
         boundry.check_mutations(spec, ["H:A3W"], device="mps")
@@ -287,7 +288,7 @@ def test_workflow_auto_device_and_error_handling(mini_interface_pdb: Path):
         boundry.check_mutations(spec, ["H:A3W"], shell_radius=0.0, device="cpu")
 
     with pytest.raises(TypeError):
-        boundry.score_mutations(spec, ["H:A3W"], phase2_config="bad", device="cpu")  # type: ignore[arg-type]
+        boundry.score_mutations(spec, ["H:A3W"], phase2_config=cast(Any, "bad"), device="cpu")
 
 
 def test_score_mutations_fast_fails_before_settle_on_invalid_or_disulfide_targets(

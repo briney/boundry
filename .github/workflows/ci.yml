@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      NUMBA_NUM_THREADS: "1"
+      OPENMM_CPU_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 virtual environment
+        run: uv venv --python 3.12
+
+      - name: Install CPU PyTorch and project dependencies
+        run: |
+          uv pip install --python .venv --default-index https://download.pytorch.org/whl/cpu "torch>=2.11"
+          uv pip install --python .venv -e ".[md,dev]"
+
+      - name: Verify CPU PyTorch stayed installed
+        run: .venv/bin/python -c "import torch, tmol, openmm, pdbfixer; assert torch.version.cuda is None, f'Expected CPU torch, got CUDA {torch.version.cuda}'"
+
+      - name: Lint with ruff
+        run: .venv/bin/ruff check src tests
+
+      - name: Type check with ty
+        run: .venv/bin/ty check --python .venv src tests
+
+      - name: Run test suite with pytest
+        run: .venv/bin/pytest -n auto --dist worksteal tests

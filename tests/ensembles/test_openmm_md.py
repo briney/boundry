@@ -458,6 +458,7 @@ def test_protocol_d_reuses_protocol_a_cache_and_sets_fa_rep_ramp(
 
 def test_openmm_md_xray_missing_atoms_chain_break_and_cuda_platform_selection(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     _require_openmm()
     # Build an X-ray-like PDB: no hydrogens, no OXT, missing OG on SER H:1, and a chain break between H:4 and H:5.
@@ -526,9 +527,15 @@ def test_openmm_md_xray_missing_atoms_chain_break_and_cuda_platform_selection(
     assert plat_cuda == "platform:CUDA"
     assert props_cuda == {"DeviceIndex": "2", "Precision": "mixed"}
 
+    monkeypatch.delenv("OPENMM_CPU_THREADS", raising=False)
     plat_cpu, props_cpu = _select_openmm_platform(_FakeOpenMM, torch.device("cpu"))
     assert plat_cpu == "platform:CPU"
     assert props_cpu == {}
+
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    plat_cpu_1, props_cpu_1 = _select_openmm_platform(_FakeOpenMM, torch.device("cpu"))
+    assert plat_cpu_1 == "platform:CPU"
+    assert props_cpu_1 == {"Threads": "1"}
 
 
 def test_openmm_md_restraints_units_seed_determinism_and_triclinic_pbc(

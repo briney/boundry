@@ -141,8 +141,8 @@ def _reject_bool_elements(seq: Any, *, name: str) -> None:
 
 
 def _coerce_finite_pair_arrays(
-    x: Sequence[float],
-    y: Sequence[float],
+    x: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
     *,
     x_name: str = "x",
     y_name: str = "y",
@@ -286,21 +286,25 @@ def _binary_precision_at_top_k(
     return _clean_zero(max(0.0, min(1.0, precision)))
 
 
-def pearson_r(x: Sequence[float], y: Sequence[float]) -> float | None:
+def pearson_r(
+    x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarray
+) -> float | None:
     """Compute Pearson correlation coefficient, returning None when undefined."""
     x_valid, y_valid = _coerce_finite_pair_arrays(x, y)
     return _pearson_from_arrays(x_valid, y_valid)
 
 
-def spearman_rho(x: Sequence[float], y: Sequence[float]) -> float | None:
+def spearman_rho(
+    x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarray
+) -> float | None:
     """Compute exact tie-aware Spearman rank correlation, returning None when undefined."""
     x_valid, y_valid = _coerce_finite_pair_arrays(x, y)
     return _spearman_from_arrays(x_valid, y_valid)
 
 
 def stabilizing_auroc(
-    ddg_exp: Sequence[float],
-    ddg_pred: Sequence[float],
+    ddg_exp: Sequence[float] | np.ndarray,
+    ddg_pred: Sequence[float] | np.ndarray,
     *,
     threshold_kcal: float = -1.0,
 ) -> float | None:
@@ -314,8 +318,8 @@ def stabilizing_auroc(
 
 
 def precision_at_top_k_fraction(
-    ddg_exp: Sequence[float],
-    ddg_pred: Sequence[float],
+    ddg_exp: Sequence[float] | np.ndarray,
+    ddg_pred: Sequence[float] | np.ndarray,
     *,
     top_fraction: float = 0.10,
     threshold_kcal: float = -1.0,
@@ -362,7 +366,7 @@ def _resolve_stabilizing_label(entry: BenchmarkEntry, threshold_kcal: float) -> 
 
 def evaluate_predictions(
     entries: Sequence[BenchmarkEntry],
-    predicted_ddg: Sequence[float],
+    predicted_ddg: Sequence[float | None] | np.ndarray,
     *,
     min_complex_mutations: int = 3,
     stabilizing_threshold_kcal: float = -1.0,

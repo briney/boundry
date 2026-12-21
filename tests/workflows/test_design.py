@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any, cast
 
 import biotite.structure as struc
 import numpy as np
@@ -266,7 +267,7 @@ def test_parse_residue_id_and_normalize_allowed_amino_acids_and_config_validatio
     assert cfg.exclude_n_glycan_motif is True
     assert cfg.exclude_pro_in_helix is False
     with pytest.raises(TypeError):
-        LiabilityFilterConfig(exclude_unpaired_cys=1)  # type: ignore[arg-type]
+        LiabilityFilterConfig(exclude_unpaired_cys=cast(Any, 1))
 
 
 def test_resolve_designable_positions_filters_radius_disulfides_and_chain_breaks(

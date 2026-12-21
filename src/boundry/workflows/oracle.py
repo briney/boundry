@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
@@ -1048,7 +1048,7 @@ def load_oracle_manifest(
                     f"Manifest entry {idx} in '{path}' must be a JSON object, got {type(item).__name__}.",
                     hint="Each complex entry must be a JSON dictionary.",
                 )
-            raw_records.append((item, False, f"{path.name}[{idx}]"))
+            raw_records.append((cast(Mapping[str, Any], item), False, f"{path.name}[{idx}]"))
 
     elif fmt == "jsonl":
         try:

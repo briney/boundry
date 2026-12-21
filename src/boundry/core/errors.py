@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class BoundryError(Exception):
     """Base exception for boundry domain and runtime errors."""
@@ -22,7 +24,7 @@ class BoundryError(Exception):
         self.exit_code: int = type(self).exit_code
         super().__init__(message)
 
-    def to_dict(self) -> dict[str, str | int]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable structured error payload."""
         return {
             "error_code": self.error_code,

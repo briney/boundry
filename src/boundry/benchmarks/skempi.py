@@ -600,8 +600,10 @@ def _parse_row_ddg_and_censoring(
 
     explicit_censor_flag = _parse_bool_flag(_get_col(row, "is_censored"))
     explicit_dir = _get_col(row, "censor_direction").lower()
-    if explicit_dir in {"gt", "lt"}:
-        censor_dir = explicit_dir  # type: ignore[assignment]
+    if explicit_dir == "gt":
+        censor_dir = "gt"
+    elif explicit_dir == "lt":
+        censor_dir = "lt"
     is_censored = (censor_dir is not None) if explicit_censor_flag is None else explicit_censor_flag
     if not is_censored:
         censor_dir = None
