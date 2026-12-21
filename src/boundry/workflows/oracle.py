@@ -33,6 +33,7 @@ from boundry.core.types import (
     ResidueId,
     parse_mutation_set,
 )
+from boundry.ensembles._glycam import validate_openmm_nonpolymers
 from boundry.ensembles.base import ProtocolConfig, RuntimeMode, parse_protocol_config
 from boundry.scoring.phase2 import (
     Phase2Config,
@@ -1279,6 +1280,8 @@ def check_oracle_shard(config: OracleConfig) -> OracleShardPreflight:
                 entry.complex_spec,
                 hetatm_policy=config.hetatm_policy,
             )
+            if plan.requires_openmm:
+                validate_openmm_nonpolymers(prepared)
             mut_sets = _resolve_entry_mutations(
                 entry,
                 prepared,
@@ -1755,6 +1758,9 @@ def run_oracle_shard(config: OracleConfig) -> OracleShardSummary:
                 skipped_complexes += 1
                 part_paths.append(part_path)
                 continue
+
+            if plan.requires_openmm:
+                validate_openmm_nonpolymers(prepared)
 
             for mut_set in mutation_sets:
                 validate_mutation_set(

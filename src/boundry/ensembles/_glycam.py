@@ -323,6 +323,31 @@ AMBER_TIP3PFB_ION_TEMPLATES: dict[tuple[str, str], str] = {
     ("ZR", "ZR"): "Zr",
 }
 
+# Exact 17 monatomic ions supported end-to-end by both OpenMM (amber14/tip3pfb.xml) and tmol
+# (13 built-in metal block types + 4 halide anions with automatic -1 formal charge).
+TMOL_SUPPORTED_MONATOMIC_IONS: frozenset[str] = frozenset(
+    {
+        "CA",
+        "CD",
+        "CO",
+        "CU",
+        "FE",
+        "FE2",
+        "HG",
+        "K",
+        "MG",
+        "MN",
+        "NA",
+        "NI",
+        "ZN",
+        "CL",
+        "BR",
+        "F",
+        "IOD",
+    }
+)
+_SUPPORTED_MONATOMIC_IONS_DISPLAY: str = ", ".join(sorted(TMOL_SUPPORTED_MONATOMIC_IONS))
+
 
 @dataclass(frozen=True)
 class _SugarPlan:
@@ -346,7 +371,6 @@ class OpenMMGlycamSetup:
     template_by_res_index: dict[int, str]
     reverse_acetyl_by_block: dict[int, dict[str, str]]
     roh_oxygen_restore_by_block: dict[int, str]
-    unanchored_free_sugar_blocks: frozenset[int]
     glycam_sugar_blocks: frozenset[int]
     ion_blocks: frozenset[int]
 
@@ -367,7 +391,7 @@ def resolve_amber_ion_template(res_name: str, element: str) -> str | None:
 
 
 def is_supported_amber_ion_block(prepared: PreparedComplex, block_idx: int) -> bool:
-    """Return True if non-polymer ``block_idx`` is a supported 1-atom Amber tip3pfb ion."""
+    """Return True if non-polymer ``block_idx`` is one of the 17 end-to-end supported ions."""
     if bool(prepared.is_polymer[block_idx]):
         return False
     spans = _residue_spans(prepared.atom_array)
@@ -376,27 +400,8 @@ def is_supported_amber_ion_block(prepared: PreparedComplex, block_idx: int) -> b
         return False
     res_name = prepared.block_types[block_idx]
     elem = str(prepared.atom_array.element[s]).strip().upper()
-    return resolve_amber_ion_template(res_name, elem) is not None
-
-
-def _unanchored_free_sugar_blocks(prepared: PreparedComplex) -> frozenset[int]:
-    """Return all GLYCAM sugar blocks not connected via glycosidic links to any polymer block."""
-    n_blocks = len(prepared.numbering_map)
-    comp_by_block: dict[int, list[int]] = {}
-    for comp in _glycosidic_components(prepared.covalent_links):
-        for member in comp:
-            comp_by_block[member] = comp
-
-    unanchored: set[int] = set()
-    for b_idx in range(n_blocks):
-        if bool(prepared.is_polymer[b_idx]) or not is_glycam_monosaccharide(
-            prepared.block_types[b_idx]
-        ):
-            continue
-        comp = comp_by_block.get(b_idx)
-        if comp is None or not any(bool(prepared.is_polymer[m]) for m in comp):
-            unanchored.add(b_idx)
-    return frozenset(unanchored)
+    tmpl = resolve_amber_ion_template(res_name, elem)
+    return tmpl is not None and tmpl in TMOL_SUPPORTED_MONATOMIC_IONS
 
 
 def unanchored_active_sugar_blocks(
@@ -429,6 +434,25 @@ def unanchored_active_sugar_blocks(
     return frozenset(target)
 
 
+def _raise_unsupported_tmol_ions_error(
+    prepared: PreparedComplex,
+    unsupported_blocks: Sequence[int],
+) -> None:
+    labels = [
+        f"{prepared.numbering_map.to_residue_id(b_idx).format()} ({prepared.block_types[b_idx]})"
+        for b_idx in unsupported_blocks
+    ]
+    raise ValidationError(
+        "Monatomic ion block(s) are not supported end-to-end by OpenMM MD + tmol scoring: "
+        f"{', '.join(labels)}.",
+        hint=(
+            f"End-to-end OpenMM + tmol scoring supports the 17 monatomic metal/halide ions "
+            f"({_SUPPORTED_MONATOMIC_IONS_DISPLAY}). Pass --hetatm-policy warn_and_strip to "
+            "strip unsupported ions before scoring."
+        ),
+    )
+
+
 def _raise_unmatched_small_molecules_error(
     prepared: PreparedComplex,
     unmatched_blocks: Sequence[int],
@@ -441,10 +465,10 @@ def _raise_unmatched_small_molecules_error(
         "OpenMM MD cannot parameterize unsupported non-polymer block(s): "
         f"{', '.join(labels)}.",
         hint=(
-            "OpenMM MD natively supports GLYCAM_06j-1 carbohydrates and Amber monatomic "
-            "structural ions. For organic small-molecule ligands or cofactors, use "
-            "--mode default or --mode fast (pure-tmol scoring), or pass "
-            "--hetatm-policy warn_and_strip to strip unsupported HETATMs."
+            "OpenMM MD natively supports GLYCAM_06j-1 carbohydrates and the 17 end-to-end "
+            f"monatomic structural ions ({_SUPPORTED_MONATOMIC_IONS_DISPLAY}). For organic "
+            "small-molecule ligands or cofactors, use --mode default or --mode fast "
+            "(pure-tmol scoring), or pass --hetatm-policy warn_and_strip to strip unsupported HETATMs."
         ),
     )
 
@@ -663,6 +687,7 @@ def validate_openmm_nonpolymers(prepared: PreparedComplex) -> None:
     spans = _residue_spans(prepared.atom_array)
     heavy = _heavy_atom_mask(prepared.atom_array)
     n_blocks = len(prepared.numbering_map)
+    unsupported_ion_blocks: list[int] = []
     unmatched_blocks: list[int] = []
 
     for b_idx in range(n_blocks):
@@ -686,11 +711,17 @@ def validate_openmm_nonpolymers(prepared: PreparedComplex) -> None:
 
         if e - s == 1:
             elem = str(prepared.atom_array.element[s]).strip().upper()
-            if resolve_amber_ion_template(res_name, elem) is not None:
+            ion_tmpl = resolve_amber_ion_template(res_name, elem)
+            if ion_tmpl is not None:
+                if ion_tmpl in TMOL_SUPPORTED_MONATOMIC_IONS:
+                    continue
+                unsupported_ion_blocks.append(b_idx)
                 continue
 
         unmatched_blocks.append(b_idx)
 
+    if unsupported_ion_blocks:
+        _raise_unsupported_tmol_ions_error(prepared, unsupported_ion_blocks)
     if unmatched_blocks:
         _raise_unmatched_small_molecules_error(prepared, unmatched_blocks)
 
@@ -768,7 +799,9 @@ def prepare_openmm_glycam_and_ions(
     roh_oxygen_restore_by_block: dict[int, str] = {}
     glycam_sugar_blocks: set[int] = set()
     ion_blocks: set[int] = set()
+    unsupported_ion_blocks: list[int] = []
     unmatched_blocks: list[int] = []
+    prepared_spans: np.ndarray | None = None
 
     added_bonds: set[tuple[int, int]] = set()
     roh_bonds_to_add: list[tuple[Any, Any]] = []
@@ -913,16 +946,21 @@ def prepare_openmm_glycam_and_ions(
                     variants.append(None)
                 continue
 
-            # Non-polymer, non-GLYCAM block: check Amber tip3pfb.xml monatomic ions.
+            # Non-polymer, non-GLYCAM block: check end-to-end supported Amber monatomic ions.
             orig_atoms = list(orig_res.atoms())
             if len(orig_atoms) == 1:
                 if orig_atoms[0].element is not None:
                     elem_sym = orig_atoms[0].element.symbol
                 else:
-                    spans = _residue_spans(prepared.atom_array)
-                    elem_sym = str(prepared.atom_array.element[int(spans[b_idx])]).strip()
+                    if prepared_spans is None:
+                        prepared_spans = _residue_spans(prepared.atom_array)
+                    elem_sym = str(prepared.atom_array.element[int(prepared_spans[b_idx])]).strip()
                 ion_tmpl = resolve_amber_ion_template(res_name, elem_sym)
                 if ion_tmpl is not None:
+                    if ion_tmpl not in TMOL_SUPPORTED_MONATOMIC_IONS:
+                        unsupported_ion_blocks.append(b_idx)
+                        variants.append(None)
+                        continue
                     tmpl = _require_template(
                         forcefield, ion_tmpl, f"{rid.format()} ({res_name})"
                     )
@@ -937,6 +975,8 @@ def prepare_openmm_glycam_and_ions(
             unmatched_blocks.append(b_idx)
             variants.append(None)
 
+    if unsupported_ion_blocks:
+        _raise_unsupported_tmol_ions_error(prepared, unsupported_ion_blocks)
     if unmatched_blocks:
         extra_templates = _register_small_molecule_templates(
             forcefield, prepared, unmatched_blocks
@@ -971,6 +1011,22 @@ def prepare_openmm_glycam_and_ions(
             name_a = "OG1"
         if name_a in atoms_a and name_b in atoms_b:
             _add_bond_once(atoms_a[name_a], atoms_b[name_b])
+        elif link.link_type == "glycosidic":
+            rid_a = prepared.numbering_map.to_residue_id(link.block_a).format()
+            rid_b = prepared.numbering_map.to_residue_id(link.block_b).format()
+            missing_parts: list[str] = []
+            if name_a not in atoms_a:
+                missing_parts.append(f"{rid_a}.{name_a}")
+            if name_b not in atoms_b:
+                missing_parts.append(f"{rid_b}.{name_b}")
+            raise ValidationError(
+                f"Glycosidic link {rid_a}.{link.atom_a} -> {rid_b}.{link.atom_b} is missing "
+                f"endpoint atom(s) in OpenMM topology: {', '.join(missing_parts)}.",
+                hint=(
+                    "Verify carbohydrate and host-residue atom names in the input structure, "
+                    "use --mode default or --mode fast, or pass --hetatm-policy warn_and_strip."
+                ),
+            )
 
     return OpenMMGlycamSetup(
         topology=new_topology,
@@ -982,7 +1038,6 @@ def prepare_openmm_glycam_and_ions(
         template_by_res_index=template_by_res_index,
         reverse_acetyl_by_block=reverse_acetyl_by_block,
         roh_oxygen_restore_by_block=roh_oxygen_restore_by_block,
-        unanchored_free_sugar_blocks=_unanchored_free_sugar_blocks(prepared),
         glycam_sugar_blocks=frozenset(glycam_sugar_blocks),
         ion_blocks=frozenset(ion_blocks),
     )
@@ -1000,6 +1055,7 @@ __all__ = [
     "GLYCAM_RING_ATOMS_ALDOSE",
     "GLYCAM_RING_ATOMS_KETOSE",
     "GLYCAM_SIALIC_LINKAGE_PREFIX",
+    "TMOL_SUPPORTED_MONATOMIC_IONS",
     "OpenMMGlycamSetup",
     "_register_small_molecule_templates",
     "is_glycam_monosaccharide",

@@ -434,14 +434,63 @@ def _sanitize_polymer_protonation_mask(
     return keep
 
 
+_MONATOMIC_HALIDE_RES_ELEMENTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("CL", "CL"),
+        ("BR", "BR"),
+        ("F", "F"),
+        ("IOD", "I"),
+    }
+)
+
+
+def _ensure_monatomic_halide_charges(
+    atom_array: struc.AtomArray,
+    is_polymer: np.ndarray,
+) -> None:
+    """Ensure integer ``charge`` exists and assign -1 to uncharged isolated halide anions."""
+    n_atoms = atom_array.array_length()
+    if "charge" in atom_array.get_annotation_categories():
+        raw_charge = atom_array.get_annotation("charge")
+        if isinstance(raw_charge, np.ma.MaskedArray):
+            raw_charge = raw_charge.filled(0)
+        charges = np.asarray(raw_charge, dtype=np.int64).copy()
+    else:
+        charges = np.zeros(n_atoms, dtype=np.int64)
+
+    spans = _residue_spans(atom_array)
+    n_blocks = min(len(spans) - 1, len(is_polymer))
+    bonds = atom_array.bonds
+    for b_idx in range(n_blocks):
+        if bool(is_polymer[b_idx]):
+            continue
+        s, e = int(spans[b_idx]), int(spans[b_idx + 1])
+        if e - s != 1:
+            continue
+        res_upper = str(atom_array.res_name[s]).strip().upper()
+        elem_upper = str(atom_array.element[s]).strip().upper()
+        if (res_upper, elem_upper) not in _MONATOMIC_HALIDE_RES_ELEMENTS:
+            continue
+        if bonds is not None and bonds.get_bonds(s)[0].size > 0:
+            continue
+        if int(charges[s]) == 0:
+            charges[s] = -1
+
+    atom_array.set_annotation("charge", charges)
+
+
 def _populate_nonpolymer_bonds(
     atom_array: struc.AtomArray,
     is_polymer: np.ndarray,
     covalent_links: tuple[CovalentLink, ...],
 ) -> None:
-    """Populate intra-residue bonds (with distance fallback for non-CCD HETATMs) and covalent links."""
+    """Populate intra-residue bonds (with distance fallback for non-CCD HETATMs), covalent links, and halide charges."""
+    ccd_bonds = struc.connect_via_residue_names(atom_array, inter_residue=False)
     if atom_array.bonds is None or atom_array.bonds.get_bond_count() == 0:
-        atom_array.bonds = struc.connect_via_residue_names(atom_array, inter_residue=False)
+        atom_array.bonds = ccd_bonds
+    else:
+        # Preserve existing explicit bond orders while merging any missing CCD bonds per block.
+        atom_array.bonds = ccd_bonds.merge(atom_array.bonds)
     bonds = atom_array.bonds
     assert bonds is not None
     starts = _residue_spans(atom_array)
@@ -474,6 +523,7 @@ def _populate_nonpolymer_bonds(
                     struc.BondType.SINGLE,
                 )
     _add_covalent_links_to_bond_list(atom_array, covalent_links)
+    _ensure_monatomic_halide_charges(atom_array, is_polymer)
 
 
 def _get_or_build_pose_context(

@@ -2026,7 +2026,198 @@ def test_openmm_glycam_monatomic_ion_element_none_fallback(tmp_path: Path) -> No
     assert system.getNumParticles() == modeller.topology.getNumAtoms()
 
 
+def test_validate_openmm_nonpolymers_gates_17_ions_and_raw_halide_md_end_to_end(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from boundry.core.errors import ValidationError
+    from boundry.core.types import CovalentLink, ResidueId, parse_mutation_set
+    from boundry.ensembles._glycam import (
+        TMOL_SUPPORTED_MONATOMIC_IONS,
+        validate_openmm_nonpolymers,
+    )
+    from boundry.scoring.phase2 import Phase2Config, score_phase2_ensemble
 
+    assert len(TMOL_SUPPORTED_MONATOMIC_IONS) == 17
 
+    chain_h = _make_asn_peptide_chain("H", set(), 2, offset=(0.0, 0.0, 6.0))
+    chain_a = _make_asn_peptide_chain("A", set(), 2, offset=(0.0, 0.0, 0.0))
 
+    # Build preflight fixtures before forbidding openmm/pdbfixer imports.
+    def _prep_with_ion(res_name: str, elem: str, atom_name: str | None = None):
+        ion_atom = struc.array(
+            [
+                struc.Atom(
+                    np.array([5.0, 5.0, 3.0], dtype=np.float32),
+                    chain_id="A",
+                    res_id=401,
+                    ins_code="",
+                    res_name=res_name,
+                    atom_name=atom_name or res_name,
+                    element=elem,
+                    hetero=True,
+                )
+            ]
+        )
+        pdb_p = tmp_path / f"ion_{res_name.lower()}.pdb"
+        _write_atom_array_pdb(struc.concatenate([chain_h, chain_a, ion_atom]), pdb_p)
+        return prepare_complex(
+            ComplexSpec(structure_path=pdb_p, paratope_chains=("H",), antigen_chains=("A",)),
+            hetatm_policy=HetatmPolicy.PRESERVE,
+        )
 
+    prep_sr = _prep_with_ion("SR", "SR")
+    prep_gd3 = _prep_with_ion("GD3", "GD")
+    prep_cl = _prep_with_ion("CL", "CL")
+    prep_zn = _prep_with_ion("ZN", "ZN")
+    prep_ca = _prep_with_ion("CA", "CA")
+
+    # 1) Pure-Python (<1 ms, zero OpenMM imports) gating rejects Amber-only SR/GD3 and accepts CL/ZN/CA.
+    real_import = builtins.__import__
+
+    def _forbid_openmm_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.split(".")[0] in {"openmm", "pdbfixer"}:
+            raise AssertionError(f"validate_openmm_nonpolymers must not import {name}!")
+        return real_import(name, globals, locals, fromlist, level)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(builtins, "__import__", _forbid_openmm_import)
+        for bad_prep, ion_label in ((prep_sr, "SR"), (prep_gd3, "GD3")):
+            with pytest.raises(ValidationError) as exc_info:
+                validate_openmm_nonpolymers(bad_prep)
+            assert ion_label in exc_info.value.message
+            assert "--hetatm-policy warn_and_strip" in exc_info.value.hint
+
+        validate_openmm_nonpolymers(prep_cl)
+        validate_openmm_nonpolymers(prep_zn)
+        validate_openmm_nonpolymers(prep_ca)
+
+    # 2) End-to-end raw PDB with uncharged CL through OpenMMMdGenerator(gbn2) -> _solute_frames_to_pose_stack -> Phase 2.
+    _require_openmm()
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
+    cl_line = "HETATM  300 CL    CL A 401       6.874   7.620   6.318  1.00  0.00          CL  "
+    raw_cl_pdb = tmp_path / "mini_raw_cl_md.pdb"
+    raw_cl_pdb.write_text("\n".join([*base_lines, cl_line, "END", ""]), encoding="utf-8")
+
+    prep_md_cl = prepare_complex(
+        ComplexSpec(structure_path=raw_cl_pdb, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert int(prep_md_cl.atom_array.get_annotation("charge")[-1]) == 0
+
+    device = torch.device("cpu")
+    md_res = OpenMMMdGenerator(
+        OpenMMMdConfig(
+            solvent="gbn2",
+            num_frames=2,
+            equilibration_steps=2,
+            production_steps=4,
+            settle_max_iter=5,
+            seed=0,
+        )
+    ).generate(prep_md_cl, device)
+    assert md_res.pose_stack.n_poses == 2
+    assert md_res.pose_stack.max_n_blocks == len(prep_md_cl.numbering_map)
+    assert all(np.isfinite(e) for e in md_res.frame_energies)
+
+    scored, stats = score_phase2_ensemble(
+        prepared=prep_md_cl,
+        ensemble_pose_stack=md_res.pose_stack,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=5, seed=0),
+        device=device,
+    )
+    assert len(scored) == 1
+    assert np.isfinite(scored[0].ddg_raw)
+    assert stats.max_abs_exterior_drift == 0.0
+
+    # 3) Minor #2 & #3: _solute_frames_to_pose_stack normalizes non-polymer res_name from
+    #    prepared.block_types before is_glycam_monosaccharide, and missing glycosidic link
+    #    endpoint atoms raise ValidationError in prepare_openmm_glycam_and_ions.
+    import dataclasses
+
+    import pdbfixer
+    from openmm import app
+
+    from boundry.ensembles._glycam import prepare_openmm_glycam_and_ions
+    from boundry.ensembles.openmm_md import _solute_frames_to_pose_stack
+
+    chain_a_asn = _make_asn_peptide_chain("A", {2}, 3, offset=(0.0, 0.0, 0.0))
+    nd2_a2 = _atom_xyz(chain_a_asn, "A", 2, "ND2")
+    cg_a2 = _atom_xyz(chain_a_asn, "A", 2, "CG")
+    nag_block = _place_ccd_sugar_block(
+        "NAG", chain="G", resseq=101, anchor_xyz=nd2_a2, direction=nd2_a2 - cg_a2, linked=True
+    )
+    glyco_pdb = tmp_path / "glyco_minor_checks.pdb"
+    _write_atom_array_pdb(struc.concatenate([chain_h, chain_a_asn, nag_block]), glyco_pdb)
+    prep_glyco = prepare_complex(
+        ComplexSpec(structure_path=glyco_pdb, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+
+    # Minor #2: rename the OpenMM residue name of NAG to its GLYCAM template "0YB" and include
+    # an OpenMM acetyl atom name "C2N" + H atom; _solute_frames_to_pose_stack must still detect
+    # is_glycam_sugar via prepared.block_types ("NAG"), strip H, and map C2N -> C7.
+    from boundry.core.prep import _residue_spans
+
+    spans = _residue_spans(prep_glyco.atom_array)
+    solute_residues_renamed: list[tuple[str, list[tuple[int, str, str]]]] = []
+    coords_list: list[np.ndarray] = []
+    nag_b_idx = prep_glyco.numbering_map.to_index(ResidueId("G", 101))
+    for b_idx in range(len(prep_glyco.numbering_map)):
+        s, e = int(spans[b_idx]), int(spans[b_idx + 1])
+        rname = "0YB" if b_idx == nag_b_idx else prep_glyco.block_types[b_idx]
+        atoms_spec: list[tuple[int, str, str]] = []
+        for idx in range(s, e):
+            aname = str(prep_glyco.atom_array.atom_name[idx]).strip()
+            elem = str(prep_glyco.atom_array.element[idx]).strip()
+            if b_idx == nag_b_idx and aname == "C7":
+                aname = "C2N"
+            elif b_idx == nag_b_idx and aname == "O7":
+                aname = "O2N"
+            elif b_idx == nag_b_idx and aname == "C8":
+                aname = "CME"
+            atoms_spec.append((len(coords_list), aname, elem))
+            coords_list.append(np.asarray(prep_glyco.atom_array.coord[idx], dtype=np.float32))
+        solute_residues_renamed.append((rname, atoms_spec))
+    ps_renamed = _solute_frames_to_pose_stack(
+        prepared=prep_glyco,
+        solute_residues=solute_residues_renamed,
+        coords_frames_ang=np.asarray(coords_list, dtype=np.float32)[None, :, :],
+        device=device,
+    )
+    assert ps_renamed.max_n_blocks == len(prep_glyco.numbering_map)
+
+    # Minor #3: corrupt a glycosidic link's endpoint atom name -> prepare_openmm_glycam_and_ions raises.
+    fixer_pdb = tmp_path / "glyco_minor3_fixer.pdb"
+    _write_prepared_pdb_for_pdbfixer(prep_glyco, fixer_pdb)
+    fixer = pdbfixer.PDBFixer(filename=str(fixer_pdb))
+    fixer.missingResidues = {}
+    fixer.findMissingAtoms()
+    fixer.addMissingAtoms(seed=1)
+    ff = app.ForceField(
+        "amber14-all.xml",
+        "amber14/GLYCAM_06j-1.xml",
+        "amber14/tip3pfb.xml",
+        "implicit/gbn2.xml",
+    )
+    orig_link = prep_glyco.covalent_links[0]
+    broken_link_prep = dataclasses.replace(
+        prep_glyco,
+        covalent_links=(
+            CovalentLink(
+                block_a=orig_link.block_a,
+                atom_a="NO_SUCH_ATOM",
+                block_b=orig_link.block_b,
+                atom_b=orig_link.atom_b,
+                link_type="glycosidic",
+            ),
+        ),
+    )
+    with pytest.raises(ValidationError, match="NO_SUCH_ATOM"):
+        prepare_openmm_glycam_and_ions(broken_link_prep, ff, fixer.topology, fixer.positions)

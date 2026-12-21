@@ -1671,6 +1671,101 @@ def test_resolve_shell_groups_for_ensemble_propagates_glycosidic_links_on_both_p
     assert fallback_groups[0].shell_indices == fast_groups[0].shell_indices
 
 
+def test_raw_halide_pdb_without_charge_column_and_partial_bond_ccd_merge(
+    mini_interface_pdb: Path,
+    mini_interface_with_hetatm_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    from biotite.structure.io import pdbx
 
+    from boundry.scoring.phase2 import _populate_nonpolymer_bonds
 
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
 
+    # 1) Raw PDB with CL (blank formal charge columns 79-80) prepares and scores cleanly in pure-tmol.
+    cl_line = "HETATM  300 CL    CL A 401       6.874   7.620   6.318  1.00  0.00          CL  "
+    cl_pdb = tmp_path / "mini_with_raw_cl.pdb"
+    cl_pdb.write_text("\n".join([*base_lines, cl_line, "END", ""]), encoding="utf-8")
+
+    prepared_cl = _prepare_mini_complex(cl_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+    assert "charge" in prepared_cl.atom_array.get_annotation_categories()
+    assert int(prepared_cl.atom_array.get_annotation("charge")[-1]) == 0
+
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared_cl.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared_cl, coords, device)
+    results, stats = score_phase2_ensemble(
+        prepared=prepared_cl,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=10, seed=0),
+        device=device,
+    )
+    assert len(results) == 1
+    assert np.isfinite(results[0].ddg_raw)
+    assert np.isfinite(results[0].ddg_stability_raw)
+    assert stats.max_abs_exterior_drift == 0.0
+
+    # 2) All 4 uncharged monatomic halides (CL, BR, F, IOD) build cleanly without explicit charge.
+    for res_name, atom_name, elem in (
+        ("BR", "BR", "BR"),
+        ("F", "F", "F"),
+        ("IOD", "I", "I"),
+    ):
+        hal_line = (
+            f"HETATM  300 {atom_name:<4s} {res_name:>3s} A 401"
+            f"       6.874   7.620   6.318  1.00  0.00          {elem:>2s}  "
+        )
+        hal_pdb = tmp_path / f"mini_with_raw_{res_name.lower()}.pdb"
+        hal_pdb.write_text("\n".join([*base_lines, hal_line, "END", ""]), encoding="utf-8")
+        prep_hal = _prepare_mini_complex(hal_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+        ps_hal = build_pose_stack_from_prepared(
+            prep_hal,
+            torch.as_tensor(prep_hal.atom_array.coord, dtype=torch.float32),
+            device,
+        )
+        assert ps_hal.max_n_blocks == len(prep_hal.numbering_map)
+
+    # 3) Explicit formal charges in PDB & mmCIF survive _load_structure into prepared.atom_array.charge.
+    charged_cl_line = (
+        "HETATM  300 CL    CL A 401       6.874   7.620   6.318  1.00  0.00          CL1-"
+    )
+    charged_pdb = tmp_path / "mini_with_charged_cl.pdb"
+    charged_pdb.write_text(
+        "\n".join([*base_lines, charged_cl_line, "END", ""]), encoding="utf-8"
+    )
+    prep_charged_pdb = _prepare_mini_complex(charged_pdb, hetatm_policy=HetatmPolicy.PRESERVE)
+    assert int(prep_charged_pdb.atom_array.get_annotation("charge")[-1]) == -1
+
+    charged_cif = tmp_path / "mini_with_charged_cl.cif"
+    cf = pdbx.CIFFile()
+    pdbx.set_structure(cf, prep_charged_pdb.atom_array)
+    cf.write(charged_cif)
+    prep_charged_cif = _prepare_mini_complex(charged_cif, hetatm_policy=HetatmPolicy.PRESERVE)
+    assert int(prep_charged_cif.atom_array.get_annotation("charge")[-1]) == -1
+
+    # 4) Minor #1: _populate_nonpolymer_bonds merges missing CCD bonds (preserving non-single orders)
+    #    even when atom_array.bonds already carries partial bonds on another block.
+    prep_nag = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE
+    )
+    partial_arr = prep_nag.atom_array.copy()
+    partial_bonds = struc.BondList(partial_arr.array_length())
+    partial_bonds.add_bond(0, 1, struc.BondType.SINGLE)
+    partial_arr.bonds = partial_bonds
+    _populate_nonpolymer_bonds(partial_arr, prep_nag.is_polymer, prep_nag.covalent_links)
+    assert partial_arr.bonds is not None
+    nag_indices = np.flatnonzero(partial_arr.res_name == "NAG")
+    c7_idx = int(nag_indices[partial_arr.atom_name[nag_indices] == "C7"][0])
+    o7_idx = int(nag_indices[partial_arr.atom_name[nag_indices] == "O7"][0])
+    bond_arr = partial_arr.bonds.as_array()
+    c7_o7_rows = bond_arr[
+        ((bond_arr[:, 0] == c7_idx) & (bond_arr[:, 1] == o7_idx))
+        | ((bond_arr[:, 0] == o7_idx) & (bond_arr[:, 1] == c7_idx))
+    ]
+    assert c7_o7_rows.shape[0] == 1
+    assert int(c7_o7_rows[0, 2]) == int(struc.BondType.DOUBLE)

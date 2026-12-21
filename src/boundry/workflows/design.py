@@ -883,7 +883,7 @@ def materialize_lead_pdb(
     device: str | torch.device = "cpu",
     allow_interface_breaks: bool = False,
 ) -> Path:
-    """Materialize a lossless mutant or parent lead PDB with 8.0 A shell-isolated relaxation."""
+    """Materialize a lossless mutant or parent lead .pdb/.cif/.mmcif with 8.0 A shell-isolated relaxation."""
     if not isinstance(prepared, PreparedComplex):
         raise TypeError(
             f"prepared must be a PreparedComplex, got {type(prepared).__name__}."
@@ -901,7 +901,7 @@ def materialize_lead_pdb(
         if not output_path.strip():
             raise ValidationError(
                 "output_path cannot be empty.",
-                hint="Provide a writable destination PDB file path.",
+                hint="Provide a writable destination .pdb, .cif, or .mmcif file path.",
             )
         out_path = Path(output_path)
     elif isinstance(output_path, Path):

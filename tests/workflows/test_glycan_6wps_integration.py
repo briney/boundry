@@ -154,15 +154,88 @@ def test_6wps_s309_n343_glycan_prep_inheritance_and_strict_gate() -> None:
         assert expected_tree.issubset(shell)
 
 
-def test_6wps_s309_n343_glycan_end_to_end_openmm_md_and_tmol_scoring(tmp_path: Path) -> None:
-    """Verify end-to-end 6WPS proteoglycan scoring across OpenMM MD, Backrub, and FastRelax.
+def _assert_6wps_protocol_glycan_sensitivity(
+    spec: ComplexSpec,
+    proto_label: str,
+    proto_cfg,
+    phase2_cfg: Phase2Config,
+    *,
+    cache_dir: Path | None = None,
+) -> None:
+    mutations = ["H:G112G", "H:G112W"]
+    res_preserve = boundry.score_mutations(
+        spec,
+        mutations,
+        protocol=proto_cfg,
+        phase2_config=phase2_cfg,
+        hetatm_policy=HetatmPolicy.PRESERVE,
+        cache_dir=cache_dir,
+        device="cpu",
+    )
+    res_stripped = boundry.score_mutations(
+        spec,
+        mutations,
+        protocol=proto_cfg,
+        phase2_config=phase2_cfg,
+        hetatm_policy=HetatmPolicy.WARN_AND_STRIP,
+        device="cpu",
+    )
+
+    wt_preserve, mut_preserve = res_preserve
+    wt_stripped, mut_stripped = res_stripped
+
+    assert math.isfinite(wt_preserve.ddg_raw), f"{proto_label}: non-finite WT PRESERVE ddg"
+    assert math.isfinite(wt_stripped.ddg_raw), f"{proto_label}: non-finite WT STRIP ddg"
+    assert abs(wt_preserve.ddg_raw) < 0.05, (
+        f"{proto_label}: WT control PRESERVE {wt_preserve.ddg_raw} >= 0.05 REU"
+    )
+    assert abs(wt_stripped.ddg_raw) < 0.05, (
+        f"{proto_label}: WT control STRIP {wt_stripped.ddg_raw} >= 0.05 REU"
+    )
+
+    assert math.isfinite(mut_preserve.ddg_raw), f"{proto_label}: non-finite H:G112W PRESERVE ddg"
+    assert math.isfinite(mut_stripped.ddg_raw), f"{proto_label}: non-finite H:G112W STRIP ddg"
+    assert mut_preserve.ddg_raw > mut_stripped.ddg_raw + 3.0, (
+        f"{proto_label}: expected H:G112W PRESERVE ({mut_preserve.ddg_raw:.3f}) "
+        f"> WARN_AND_STRIP ({mut_stripped.ddg_raw:.3f}) + 3.0 REU"
+    )
+
+
+def test_6wps_s309_n343_glycan_end_to_end_tmol_scoring() -> None:
+    """Verify pure-tmol 6WPS proteoglycan scoring across Backrub and FastRelax without OpenMM.
 
     In authentic SAbDab PDB 6WPS, S309 CDR-H3 H:GLY112 faces directly into core fucose
     N:6(FUC) (CA-to-FUC 3.88 A, virtual CB-to-FUC.C6 3.59 A), whereas L:GLY58's backbone
     amide contacts N:5(MAN).O6 (3.06 A) with its CA->CB vector pointing away from the sugar.
     Accordingly, H:G112W provides an authentic, strongly destabilizing glycan steric clash
-    against the N343 core-fucosylated tree across all three conformational protocols.
+    against the N343 core-fucosylated tree across all conformational protocols.
     """
+    spec = _spec_6wps()
+    backrub_cfg = TmolBackrubConfig(
+        num_frames=2,
+        num_steps=10,
+        settle_max_iter=10,
+        seed=0,
+    )
+    fastrelax_cfg = TmolFastRelaxConfig(
+        mode="pre",
+        num_frames=2,
+        fa_rep_ramp=(0.25, 1.0),
+        max_min_iter=10,
+        settle_max_iter=10,
+        seed=0,
+    )
+    phase2_cfg = Phase2Config(max_min_iter=15, seed=0)
+
+    for proto_label, proto_cfg in (
+        ("tmol_backrub", backrub_cfg),
+        ("tmol_fastrelax", fastrelax_cfg),
+    ):
+        _assert_6wps_protocol_glycan_sensitivity(spec, proto_label, proto_cfg, phase2_cfg)
+
+
+def test_6wps_s309_n343_glycan_end_to_end_openmm_md_scoring(tmp_path: Path) -> None:
+    """Verify end-to-end 6WPS proteoglycan OpenMM gbn2 MD ensemble generation and scoring."""
     pytest.importorskip("openmm")
     pytest.importorskip("pdbfixer")
 
@@ -178,20 +251,6 @@ def test_6wps_s309_n343_glycan_end_to_end_openmm_md_and_tmol_scoring(tmp_path: P
         num_frames=2,
         equilibration_steps=5,
         production_steps=10,
-        settle_max_iter=10,
-        seed=0,
-    )
-    backrub_cfg = TmolBackrubConfig(
-        num_frames=2,
-        num_steps=10,
-        settle_max_iter=10,
-        seed=0,
-    )
-    fastrelax_cfg = TmolFastRelaxConfig(
-        mode="pre",
-        num_frames=2,
-        fa_rep_ramp=(0.25, 1.0),
-        max_min_iter=10,
         settle_max_iter=10,
         seed=0,
     )
@@ -214,6 +273,9 @@ def test_6wps_s309_n343_glycan_end_to_end_openmm_md_and_tmol_scoring(tmp_path: P
     active_bts = ps.packed_block_types.active_block_types
     bt_meta = _build_block_type_metadata(ps.packed_block_types, ps.device)
     atom_block_idx, is_heavy = _map_pose_atoms_to_blocks(ps, bt_meta)
+    assert torch.equal(is_heavy[0], is_heavy[1])
+    assert torch.equal(atom_block_idx[0], atom_block_idx[1])
+
     for rid, expected_resname in EXPECTED_N_GLYCANS:
         b_idx = prepared_preserve.numbering_map.to_index(rid)
         for pose_i in range(ps.n_poses):
@@ -240,49 +302,11 @@ def test_6wps_s309_n343_glycan_end_to_end_openmm_md_and_tmol_scoring(tmp_path: P
         )
         assert (n_indices | {a343_idx}).issubset(md_shell)
 
-    # 2) Score ["H:G112G", "H:G112W"] across OpenMM MD, Backrub, and FastRelax under
-    #    HetatmPolicy.PRESERVE vs HetatmPolicy.WARN_AND_STRIP.
-    mutations = ["H:G112G", "H:G112W"]
-    protocols = (
-        ("openmm_md_gbn2", md_cfg, cache_dir),
-        ("tmol_backrub", backrub_cfg, None),
-        ("tmol_fastrelax", fastrelax_cfg, None),
+    # 2) Score ["H:G112G", "H:G112W"] under HetatmPolicy.PRESERVE vs HetatmPolicy.WARN_AND_STRIP.
+    _assert_6wps_protocol_glycan_sensitivity(
+        spec,
+        "openmm_md_gbn2",
+        md_cfg,
+        phase2_cfg,
+        cache_dir=cache_dir,
     )
-
-    for proto_label, proto_cfg, proto_cache in protocols:
-        res_preserve = boundry.score_mutations(
-            spec,
-            mutations,
-            protocol=proto_cfg,
-            phase2_config=phase2_cfg,
-            hetatm_policy=HetatmPolicy.PRESERVE,
-            cache_dir=proto_cache,
-            device="cpu",
-        )
-        res_stripped = boundry.score_mutations(
-            spec,
-            mutations,
-            protocol=proto_cfg,
-            phase2_config=phase2_cfg,
-            hetatm_policy=HetatmPolicy.WARN_AND_STRIP,
-            device="cpu",
-        )
-
-        wt_preserve, mut_preserve = res_preserve
-        wt_stripped, mut_stripped = res_stripped
-
-        assert math.isfinite(wt_preserve.ddg_raw), f"{proto_label}: non-finite WT PRESERVE ddg"
-        assert math.isfinite(wt_stripped.ddg_raw), f"{proto_label}: non-finite WT STRIP ddg"
-        assert abs(wt_preserve.ddg_raw) < 0.05, (
-            f"{proto_label}: WT control PRESERVE {wt_preserve.ddg_raw} >= 0.05 REU"
-        )
-        assert abs(wt_stripped.ddg_raw) < 0.05, (
-            f"{proto_label}: WT control STRIP {wt_stripped.ddg_raw} >= 0.05 REU"
-        )
-
-        assert math.isfinite(mut_preserve.ddg_raw), f"{proto_label}: non-finite H:G112W PRESERVE ddg"
-        assert math.isfinite(mut_stripped.ddg_raw), f"{proto_label}: non-finite H:G112W STRIP ddg"
-        assert mut_preserve.ddg_raw > mut_stripped.ddg_raw + 3.0, (
-            f"{proto_label}: expected H:G112W PRESERVE ({mut_preserve.ddg_raw:.3f}) "
-            f"> WARN_AND_STRIP ({mut_stripped.ddg_raw:.3f}) + 3.0 REU"
-        )

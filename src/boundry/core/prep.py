@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from numbers import Real
@@ -251,6 +252,36 @@ def _clean_string_annotations(atom_array: struc.AtomArray) -> struc.AtomArray:
     return cleaned
 
 
+def _normalize_charge_annotation(atom_array: struc.AtomArray) -> None:
+    """Ensure ``atom_array`` carries an integer ``charge`` annotation (absent/missing -> 0)."""
+    n_atoms = atom_array.array_length()
+    if "charge" not in atom_array.get_annotation_categories():
+        atom_array.set_annotation("charge", np.zeros(n_atoms, dtype=np.int64))
+        return
+    raw = atom_array.get_annotation("charge")
+    if isinstance(raw, np.ma.MaskedArray):
+        raw = raw.filled(0)
+    raw_arr = np.asarray(raw)
+    if np.issubdtype(raw_arr.dtype, np.integer):
+        normalized = raw_arr.astype(np.int64, copy=False)
+    elif np.issubdtype(raw_arr.dtype, np.floating):
+        normalized = np.where(np.isfinite(raw_arr), np.rint(raw_arr), 0).astype(np.int64)
+    else:
+        parsed = np.zeros(n_atoms, dtype=np.int64)
+        for idx, val in enumerate(raw_arr.tolist()):
+            if val is None:
+                continue
+            token = str(val).strip()
+            if not token or token in {"?", "."}:
+                continue
+            try:
+                parsed[idx] = int(token)
+            except ValueError:
+                parsed[idx] = 0
+        normalized = parsed
+    atom_array.set_annotation("charge", normalized)
+
+
 def _load_structure(path: Path) -> struc.AtomArray:
     if not path.exists() or not path.is_file():
         raise ValidationError(
@@ -268,23 +299,60 @@ def _load_structure(path: Path) -> struc.AtomArray:
     try:
         if suffix == ".pdb":
             pdb_file = PDBFile.read(path)
-            loaded = pdb_file.get_structure(model=1, altloc="occupancy")
+            try:
+                loaded = pdb_file.get_structure(
+                    model=1,
+                    altloc="occupancy",
+                    extra_fields=["charge"],
+                )
+            except (biotite.InvalidFileError, ValueError):
+                loaded = pdb_file.get_structure(model=1, altloc="occupancy")
         elif suffix in {".cif", ".mmcif", ".pdbx"}:
             cif_file = pdbx.CIFFile.read(path)
-            loaded = pdbx.get_structure(
-                cif_file,
-                model=1,
-                altloc="occupancy",
-                use_author_fields=True,
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Missing 'pdbx_formal_charge'.*",
+                    category=UserWarning,
+                )
+                try:
+                    loaded = pdbx.get_structure(
+                        cif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                        extra_fields=["charge"],
+                    )
+                except (biotite.InvalidFileError, biotite.DeserializationError, ValueError):
+                    loaded = pdbx.get_structure(
+                        cif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                    )
         else:
             bcif_file = pdbx.BinaryCIFFile.read(path)
-            loaded = pdbx.get_structure(
-                bcif_file,
-                model=1,
-                altloc="occupancy",
-                use_author_fields=True,
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Missing 'pdbx_formal_charge'.*",
+                    category=UserWarning,
+                )
+                try:
+                    loaded = pdbx.get_structure(
+                        bcif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                        extra_fields=["charge"],
+                    )
+                except (biotite.InvalidFileError, biotite.DeserializationError, ValueError):
+                    loaded = pdbx.get_structure(
+                        bcif_file,
+                        model=1,
+                        altloc="occupancy",
+                        use_author_fields=True,
+                    )
     except (
         biotite.InvalidFileError,
         biotite.DeserializationError,
@@ -307,7 +375,9 @@ def _load_structure(path: Path) -> struc.AtomArray:
             f"Structure '{path}' contains zero atoms.",
             hint="Verify that model 1 of the structure file contains ATOM/HETATM coordinates.",
         )
-    return _clean_string_annotations(atom_array)
+    cleaned = _clean_string_annotations(atom_array)
+    _normalize_charge_annotation(cleaned)
+    return cleaned
 
 
 def _validate_partner_chains(

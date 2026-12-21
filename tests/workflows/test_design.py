@@ -1014,13 +1014,6 @@ def test_materialize_lead_cif_preserves_chloride_and_4char_ligand_names(
         ),
         hetatm_policy=HetatmPolicy.PRESERVE,
     )
-    # Supply chloride formal charge so tmol prepares CL deterministically.
-    charges = np.where(
-        (prepared.atom_array.res_name == "CL") & (prepared.atom_array.element == "CL"),
-        -1,
-        0,
-    )
-    prepared.atom_array.set_annotation("charge", charges)
 
     # 1) Direct regression: even when tmol's internal block type reports name3=="1CL" (or truncated
     # 3-char "CYC"), pose_to_atom_array_preserving_numbering preserves prepared.block_types[b_idx]

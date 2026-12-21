@@ -687,6 +687,7 @@ def _score_complex_task(
             heavy_coords=heavy_coords,
             heavy_block_idx=heavy_block_idx,
             radius_angstrom=base_p2_config.shell_radius,
+            covalent_links=prepared.covalent_links,
         )
         indices_by_mut: dict[MutationSet, deque[int]] = defaultdict(deque)
         for idx, mut_set in enumerate(mutation_sets):

@@ -558,7 +558,7 @@ def _solute_frames_to_pose_stack(
     for b_idx, (raw_res_name, raw_atoms) in enumerate(solute_residues):
         rid = prepared.numbering_map.to_residue_id(b_idx)
         is_poly = bool(prepared.is_polymer[b_idx])
-        res_name = raw_res_name.strip().upper()
+        res_name = raw_res_name.strip().upper() if is_poly else prepared.block_types[b_idx]
         atom_names = {aname.strip() for _, aname, _ in raw_atoms}
         is_glycam_sugar = (not is_poly) and is_glycam_monosaccharide(res_name)
 
@@ -570,8 +570,6 @@ def _solute_frames_to_pose_stack(
             res_name = "HIS"
         elif is_poly and res_name == "CYX":
             res_name = "CYS"
-        elif not is_poly:
-            res_name = prepared.block_types[b_idx]
 
         fix_nterm_h = (
             is_poly
@@ -625,7 +623,7 @@ def _solute_frames_to_pose_stack(
     needs_ligand_prep = not bool(np.all(prepared.is_polymer))
 
     _ensure_biotite_get_residue_starts_compat()
-    if needs_ligand_prep and base_array.bonds is None:
+    if needs_ligand_prep:
         _populate_nonpolymer_bonds(base_array, prepared.is_polymer, prepared.covalent_links)
 
     kept_idx_arr = np.asarray(kept_indices, dtype=np.int64)

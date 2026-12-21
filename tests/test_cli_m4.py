@@ -844,6 +844,7 @@ def test_cli_optimize_supports_multichar_chain_ids_via_cif_materialization(
         ],
     )
     assert res_run.exit_code == 0, res_run.stderr
+    assert res_run.stderr == ""
     payload = json.loads(res_run.stdout)
     expected_cif = out_dir / "round_1" / "lead_1.cif"
     assert payload["best_lead"]["structure_path"] == str(expected_cif)

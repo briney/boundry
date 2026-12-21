@@ -573,6 +573,8 @@ class PreparedScoringPlan:
         generate_fn: Callable[..., EnsembleResult] | None = None,
         score_fn: Callable[..., tuple[list[DdGResult], Any]] | None = None,
     ) -> None:
+        if plan.requires_openmm and isinstance(prepared, PreparedComplex):
+            validate_openmm_nonpolymers(prepared)
         self.prepared = prepared
         self.plan = plan
         self.base_phase2 = base_phase2
