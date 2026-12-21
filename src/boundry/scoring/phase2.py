@@ -17,13 +17,11 @@ import attr
 import biotite.structure as struc
 import numpy as np
 import tmol
-import tmol.io
 import torch
 from biotite.structure.segments import get_segment_starts
 from tmol.database import ParameterDatabase
 from tmol.database.chemical import DEPROTONATED_STATE
 from tmol.database.scoring import ScoringDatabase
-from tmol.ligand import LigandPreparationError
 from tmol.optimization._lbfgs_armijo import LBFGS_Armijo
 from tmol.optimization._minimizers import _run_min
 from tmol.pack._impose_rotamers import (
@@ -495,6 +493,9 @@ def _get_or_build_pose_context(
     if not bool(np.all(keep_mask)):
         sample_array = sample_array[keep_mask]
     _populate_nonpolymer_bonds(sample_array, prepared.is_polymer, prepared.covalent_links)
+
+    import tmol.io
+    from tmol.ligand import LigandPreparationError
 
     try:
         ctx = tmol.io.build_context_from_atom_array(
