@@ -1769,3 +1769,157 @@ def test_raw_halide_pdb_without_charge_column_and_partial_bond_ccd_merge(
     ]
     assert c7_o7_rows.shape[0] == 1
     assert int(c7_o7_rows[0, 2]) == int(struc.BondType.DOUBLE)
+
+
+def test_multi_nag_opposing_chirality_surrogate_disambiguation_and_cache_roundtrip(
+    mini_interface_with_hetatm_pdb: Path,
+    tmp_path: Path,
+) -> None:
+    from boundry.scoring.phase2 import (
+        _get_tmol_resname_overrides,
+        _validate_pose_stack_block_alignment,
+    )
+
+    # Extract clean NAG template (heavy atoms minus leaving O1) from fixture.
+    raw_lines = [
+        line
+        for line in mini_interface_with_hetatm_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
+    protein_lines = [line for line in raw_lines if not line.startswith("HETATM")]
+    nag_template: list[tuple[str, str, np.ndarray]] = []
+    for line in raw_lines:
+        if not line.startswith("HETATM"):
+            continue
+        aname = line[12:16].strip()
+        elem = line[76:78].strip().upper()
+        if elem == "H" or aname == "O1":
+            continue
+        xyz = np.array(
+            [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+            dtype=np.float64,
+        )
+        nag_template.append((aname, elem, xyz))
+
+    c1_coord = next(xyz for aname, _, xyz in nag_template if aname == "C1")
+
+    def _fmt_atom(
+        rec: str,
+        serial: int,
+        aname: str,
+        resn: str,
+        chain: str,
+        resseq: int,
+        xyz: np.ndarray,
+        elem: str,
+    ) -> str:
+        name_field = f" {aname:<3s}" if len(aname) < 4 else f"{aname:<4s}"
+        return (
+            f"{rec:<6s}{serial:5d} {name_field} {resn:>3s} {chain:1s}{resseq:4d}    "
+            f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00  0.00          {elem:>2s}  "
+        )
+
+    def _asn_lines(serial_start: int, resseq: int, origin: np.ndarray) -> tuple[list[str], int, np.ndarray]:
+        asn_rel = [
+            ("N", "N", np.array([-1.20, 0.00, 0.00])),
+            ("CA", "C", np.array([0.00, 0.00, 0.00])),
+            ("C", "C", np.array([1.20, 0.00, 0.00])),
+            ("O", "O", np.array([1.80, -1.00, 0.00])),
+            ("CB", "C", np.array([0.00, 1.52, 0.00])),
+            ("CG", "C", np.array([0.00, 2.25, 1.32])),
+            ("OD1", "O", np.array([0.00, 1.60, 2.36])),
+            ("ND2", "N", np.array([0.00, 3.58, 1.30])),
+        ]
+        out: list[str] = []
+        s = serial_start
+        nd2 = origin + asn_rel[-1][2]
+        for aname, elem, rel in asn_rel:
+            out.append(_fmt_atom("ATOM", s, aname, "ASN", "A", resseq, origin + rel, elem))
+            s += 1
+        return out, s, nd2
+
+    # Add two well-separated ASN residues on chain A carrying opposite-chirality NAG conjugates
+    # (NAG 301 canonical D-enantiomer, NAG 302 mirror-reflected enantiomer at C1/ring centers).
+    extra_lines: list[str] = []
+    serial = 500
+    asn1_lines, serial, nd2_1 = _asn_lines(serial, 20, np.array([40.0, 0.0, 0.0]))
+    extra_lines.extend(asn1_lines)
+    asn2_lines, serial, nd2_2 = _asn_lines(serial, 21, np.array([65.0, 0.0, 0.0]))
+    extra_lines.extend(asn2_lines)
+
+    # NAG 301: canonical orientation, C1 placed 1.45 A along +Y from ASN A:20 ND2.
+    shift1 = (nd2_1 + np.array([0.0, 1.45, 0.0])) - c1_coord
+    for aname, elem, xyz in nag_template:
+        extra_lines.append(_fmt_atom("HETATM", serial, aname, "NAG", "A", 301, xyz + shift1, elem))
+        serial += 1
+
+    # NAG 302: mirror-reflected across X (flips tetrahedral chirality at C1..C5), C1 at 1.45 A from A:21 ND2.
+    c1_mir = np.array([-c1_coord[0], c1_coord[1], c1_coord[2]])
+    shift2 = (nd2_2 + np.array([0.0, 1.45, 0.0])) - c1_mir
+    for aname, elem, xyz in nag_template:
+        mir = np.array([-xyz[0], xyz[1], xyz[2]])
+        extra_lines.append(_fmt_atom("HETATM", serial, aname, "NAG", "A", 302, mir + shift2, elem))
+        serial += 1
+
+    pdb_path = tmp_path / "dual_nag_opposing_chirality.pdb"
+    pdb_path.write_text("\n".join([*protein_lines, *extra_lines, "END", ""]), encoding="utf-8")
+
+    prepared = _prepare_mini_complex(pdb_path, hetatm_policy=HetatmPolicy.PRESERVE)
+    glyco_links = [lk for lk in prepared.covalent_links if lk.link_type == "glycosidic"]
+    assert len(glyco_links) == 2
+
+    device = torch.device("cpu")
+    coords = torch.as_tensor(prepared.atom_array.coord, dtype=torch.float32)
+    pose_stack = build_pose_stack_from_prepared(prepared, coords, device)
+    assert pose_stack.max_n_blocks == len(prepared.numbering_map)
+
+    overrides = _get_tmol_resname_overrides(prepared)
+    assert len(overrides) == 1
+    surrogate_name = next(iter(overrides.values()))
+    assert len(surrogate_name) >= 4
+    # PreparedComplex itself remains canonical NAG (so OpenMM GLYCAM is unaffected).
+    assert prepared.block_types[next(iter(overrides.keys()))] == "NAG"
+
+    # Cache round-trip succeeds with deterministic block types and identical coordinates.
+    cache = EnsembleCache(tmp_path / "dual_nag_cache")
+    key = cache.compute_key(prepared, {"tag": "dual_nag"}, frozenset({0, 1}))
+    cache.put(key, prepared, pose_stack, (-5.0,), metadata={"test": True})
+    loaded = cache.get(key, prepared, device)
+    assert loaded is not None
+    loaded_ps, loaded_energies = loaded
+    assert loaded_energies == (-5.0,)
+    assert torch.equal(loaded_ps.coords, pose_stack.coords)
+
+    # Full Phase-2 scoring runs cleanly on the surrogate-disambiguated PoseStack.
+    results, stats = score_phase2_ensemble(
+        prepared=prepared,
+        ensemble_pose_stack=pose_stack,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=10, seed=0),
+        device=device,
+    )
+    assert len(results) == 1
+    assert np.isfinite(results[0].ddg_raw)
+    assert stats.max_abs_exterior_drift == 0.0
+
+    # Block alignment validator raises ValidationError when tmol drops or leaves blocks unassigned.
+    dropped_ps = SimpleNamespace(
+        max_n_blocks=len(prepared.numbering_map) - 1,
+        block_type_ind64=torch.zeros((1, len(prepared.numbering_map) - 1), dtype=torch.int64),
+    )
+    with pytest.raises(ValidationError) as drop_exc:
+        _validate_pose_stack_block_alignment(dropped_ps, prepared)
+    assert drop_exc.value.exit_code == 3
+    assert "--hetatm-policy warn_and_strip" in drop_exc.value.hint
+
+    unassigned_bt = torch.zeros((1, len(prepared.numbering_map)), dtype=torch.int64)
+    unassigned_bt[0, -1] = -1
+    unassigned_ps = SimpleNamespace(
+        max_n_blocks=len(prepared.numbering_map),
+        block_type_ind64=unassigned_bt,
+    )
+    with pytest.raises(ValidationError) as unassigned_exc:
+        _validate_pose_stack_block_alignment(unassigned_ps, prepared)
+    assert unassigned_exc.value.exit_code == 3
+    assert "--hetatm-policy warn_and_strip" in unassigned_exc.value.hint
+

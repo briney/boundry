@@ -43,11 +43,13 @@ from boundry.ensembles.base import (
 )
 from boundry.scoring.phase2 import (
     Phase2Config,
+    _apply_tmol_resname_overrides,
     _build_block_type_metadata,
     _coerce_device,
     _ensure_biotite_get_residue_starts_compat,
     _extract_ca_anchors,
     _get_or_build_pose_context,
+    _get_tmol_resname_overrides,
     _map_pose_atoms_to_blocks,
     _minimize_pose_stack_restrained,
     _populate_nonpolymer_bonds,
@@ -55,6 +57,7 @@ from boundry.scoring.phase2 import (
     _register_param_db,
     _resolve_batch_size,
     _score_function_for_pbt,
+    _validate_pose_stack_block_alignment,
     evaluate_pose_stack_energies,
 )
 from boundry.scoring.restraints import CaPairRestraints
@@ -623,8 +626,13 @@ def _solute_frames_to_pose_stack(
     needs_ligand_prep = not bool(np.all(prepared.is_polymer))
 
     _ensure_biotite_get_residue_starts_compat()
+    build_context: Any | None = None
     if needs_ligand_prep:
+        build_context = _get_or_build_pose_context(prepared, target_device)
         _populate_nonpolymer_bonds(base_array, prepared.is_polymer, prepared.covalent_links)
+        _apply_tmol_resname_overrides(
+            base_array, prepared.is_polymer, _get_tmol_resname_overrides(prepared)
+        )
 
     kept_idx_arr = np.asarray(kept_indices, dtype=np.int64)
     frame_coords_kept = coords_arr[:, kept_idx_arr, :]
@@ -647,7 +655,7 @@ def _solute_frames_to_pose_stack(
 
     try:
         if needs_ligand_prep:
-            build_context = _get_or_build_pose_context(prepared, target_device)
+            assert build_context is not None
             pose_stack = tmol.pose_stack_from_atom_array(
                 biotite_struct,
                 context=build_context,
@@ -658,14 +666,17 @@ def _solute_frames_to_pose_stack(
             _register_param_db(
                 pose_stack.packed_block_types, build_context.parameter_database
             )
+            _validate_pose_stack_block_alignment(pose_stack, prepared)
             return pose_stack
 
-        return tmol.pose_stack_from_atom_array(
+        pose_stack = tmol.pose_stack_from_atom_array(
             biotite_struct,
             optimize_hydrogens=False,
             find_additional_metal_coordination=False,
             device=target_device,
         )
+        _validate_pose_stack_block_alignment(pose_stack, prepared)
+        return pose_stack
     finally:
         _ensure_biotite_get_residue_starts_compat()
 

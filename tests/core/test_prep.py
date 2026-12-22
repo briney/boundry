@@ -1325,5 +1325,139 @@ def test_orphaned_separate_chain_glycan_dropped_when_incomplete_host_asn_strippe
     assert any("missing required mainchain atoms" in w for w in prepared.warnings)
 
 
+def test_prepare_complex_strips_unrecognized_polymer_and_superimposed_hetatms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 1, (0.0, 0.0, 4.5))
+    lines.extend(res_lines)
+    # Unrecognized polymer residue UNK (hetero=False, like 4NKQ) -> stripped with warning.
+    res_lines, serial = _peptide_residue_lines(serial, "UNK", "A", 2, (3.8, 0.0, 4.5))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 3, (7.6, 0.0, 4.5))
+    lines.extend(res_lines)
+
+    # First GLC at A:401, superimposed duplicate conformer GLC at A:499 shifted 0.5 A,
+    # plus a distinct non-overlapping GLC at A:500 8.0 A away.
+    glc_rel = [
+        ("C1", (0.0, 0.0, 0.0), "C"),
+        ("C2", (1.5, 0.0, 0.0), "C"),
+        ("O5", (0.0, 1.4, 0.0), "O"),
+    ]
+    for aname, (dx, dy, dz), elem in glc_rel:
+        lines.append(
+            _pdb_line(serial, aname, "GLC", "A", 401, (15.0 + dx, dy, dz), element=elem, hetero=True)
+        )
+        serial += 1
+    for aname, (dx, dy, dz), elem in glc_rel:
+        lines.append(
+            _pdb_line(serial, aname, "GLC", "A", 499, (15.5 + dx, dy, dz), element=elem, hetero=True)
+        )
+        serial += 1
+    for aname, (dx, dy, dz), elem in glc_rel:
+        lines.append(
+            _pdb_line(serial, aname, "GLC", "A", 500, (23.0 + dx, dy, dz), element=elem, hetero=True)
+        )
+        serial += 1
+
+    pdb_path = tmp_path / "unk_and_overlap_hetatm.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("_min_pairwise_distance should not be called under HetatmPolicy.PRESERVE")
+
+    monkeypatch.setattr(prep_module, "_min_pairwise_distance", _fail_if_called)
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    assert prepared.block_types == ("TYR", "ALA", "GLY", "GLC", "GLC")
+    assert prepared.numbering_map.residue_ids == (
+        ResidueId("H", 1),
+        ResidueId("A", 1),
+        ResidueId("A", 3),
+        ResidueId("A", 401),
+        ResidueId("A", 500),
+    )
+    assert any("unrecognized polymer block" in w for w in prepared.warnings)
+    assert any("superimposed duplicate HETATM" in w for w in prepared.warnings)
+
+
+def test_prepare_complex_enforces_greedy_disulfide_and_glycosidic_exclusivity(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+
+    # Four CYS residues mimicking 3BT1_A_U:
+    # d(A:17, A:45) = 2.04 A, d(A:3, A:24) = 2.05 A, cross-distance d(A:3, A:17) = 2.11 A (<= 2.3 A).
+    # Greedy shortest-distance 1-to-1 pairing must yield exactly (A:3--A:24) and (A:17--A:45).
+    cys_sg_coords = [
+        (3, (0.0, 0.0, 10.0), (0.0, 0.0, 8.0)),
+        (17, (0.9, 1.91, 10.0), (0.9, 1.91, 12.0)),
+        (24, (2.05, 0.0, 10.0), (4.0, 0.0, 10.0)),
+        (45, (0.9, 3.95, 10.0), (0.9, 6.0, 10.0)),
+    ]
+    for resseq, sg_xyz, ca_xyz in cys_sg_coords:
+        res_lines, serial = _peptide_residue_lines(
+            serial, "CYS", "A", resseq, ca_xyz, extra_atoms=[("SG", sg_xyz, "S")]
+        )
+        lines.extend(res_lines)
+
+    # Stretched X-ray ASN:ND2 - NAG:C1 bond at 2.05 A (<= 2.15 A) plus a farther decoy NAG at 2.12 A
+    # sharing the same ASN:ND2 donor; greedy 1-to-1 exclusivity must link only the closer A:301.
+    res_lines, serial = _peptide_residue_lines(
+        serial, "ASN", "A", 50, (20.0, 0.0, 10.0), extra_atoms=[("ND2", (20.0, 2.0, 10.0), "N")]
+    )
+    lines.extend(res_lines)
+    lines.append(
+        _pdb_line(serial, "C1", "NAG", "A", 301, (20.0, 4.05, 10.0), element="C", hetero=True)
+    )
+    serial += 1
+    lines.append(
+        _pdb_line(serial, "C1", "NAG", "A", 302, (22.12, 2.0, 10.0), element="C", hetero=True)
+    )
+    serial += 1
+
+    pdb_path = tmp_path / "greedy_links.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE,
+    )
+    idx_3 = prepared.numbering_map.to_index(ResidueId("A", 3))
+    idx_17 = prepared.numbering_map.to_index(ResidueId("A", 17))
+    idx_24 = prepared.numbering_map.to_index(ResidueId("A", 24))
+    idx_45 = prepared.numbering_map.to_index(ResidueId("A", 45))
+    idx_asn = prepared.numbering_map.to_index(ResidueId("A", 50))
+    idx_nag1 = prepared.numbering_map.to_index(ResidueId("A", 301))
+
+    dslf_links = [lk for lk in prepared.covalent_links if lk.link_type == "disulfide"]
+    glyco_links = [lk for lk in prepared.covalent_links if lk.link_type == "glycosidic"]
+
+    assert dslf_links == [
+        CovalentLink(block_a=idx_3, atom_a="SG", block_b=idx_24, atom_b="SG", link_type="disulfide"),
+        CovalentLink(block_a=idx_17, atom_a="SG", block_b=idx_45, atom_b="SG", link_type="disulfide"),
+    ]
+    assert glyco_links == [
+        CovalentLink(
+            block_a=idx_asn,
+            atom_a="ND2",
+            block_b=idx_nag1,
+            atom_b="C1",
+            link_type="glycosidic",
+        )
+    ]
+
+
+
 
 
