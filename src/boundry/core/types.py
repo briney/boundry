@@ -43,6 +43,7 @@ class HetatmPolicy(StrEnum):
 
     STRICT = "strict"
     WARN_AND_STRIP = "warn_and_strip"
+    PRESERVE_GLYCANS = "preserve_glycans"
     PRESERVE = "preserve"
 
 

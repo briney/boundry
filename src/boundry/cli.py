@@ -1027,7 +1027,7 @@ def score(
         typer.Option(
             "--hetatm-policy",
             case_sensitive=False,
-            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, preserve_glycans, or preserve.",
         ),
     ] = HetatmPolicy.STRICT,
     crop_mode: Annotated[
@@ -1767,7 +1767,7 @@ def optimize(
         typer.Option(
             "--hetatm-policy",
             case_sensitive=False,
-            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, preserve_glycans, or preserve.",
         ),
     ] = HetatmPolicy.STRICT,
     crop_mode: Annotated[
@@ -2098,7 +2098,7 @@ def benchmark_run(
         typer.Option(
             "--hetatm-policy",
             case_sensitive=False,
-            help="Policy for non-water HETATM blocks: strict, warn_and_strip, or preserve.",
+            help="Policy for non-water HETATM blocks: strict, warn_and_strip, preserve_glycans, or preserve.",
         ),
     ] = HetatmPolicy.WARN_AND_STRIP,
     allow_interface_breaks: Annotated[

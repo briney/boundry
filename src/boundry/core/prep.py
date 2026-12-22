@@ -6,6 +6,7 @@ import logging
 import math
 import warnings
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
@@ -51,6 +52,65 @@ _GLYCOSIDIC_DONORS: dict[str, tuple[str, ...]] = {
     "THR": ("OG1", "OG"),
 }
 _SUGAR_LINK_OXYGENS = ("O1", "O2", "O3", "O4", "O6", "O7", "O8", "O9")
+# Core heavy atoms per GLYCAM_06j-1 CCD in PDB atom naming (excluding leaving O1/O2).
+_HEXNAC_CORE_HEAVY: frozenset[str] = frozenset(
+    {"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "N2", "O3", "O4", "O5", "O6", "O7"}
+)
+_HEXOSE_CORE_HEAVY: frozenset[str] = frozenset(
+    {"C1", "C2", "C3", "C4", "C5", "C6", "O2", "O3", "O4", "O5", "O6"}
+)
+_FUCOSE_CORE_HEAVY: frozenset[str] = frozenset(
+    {"C1", "C2", "C3", "C4", "C5", "C6", "O2", "O3", "O4", "O5"}
+)
+_XYLOSE_CORE_HEAVY: frozenset[str] = frozenset(
+    {"C1", "C2", "C3", "C4", "C5", "O2", "O3", "O4", "O5"}
+)
+_SIALIC_CORE_HEAVY: frozenset[str] = frozenset(
+    {
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6",
+        "C7",
+        "C8",
+        "C9",
+        "C10",
+        "C11",
+        "N5",
+        "O1A",
+        "O1B",
+        "O4",
+        "O6",
+        "O7",
+        "O8",
+        "O9",
+        "O10",
+    }
+)
+GLYCAM_REQUIRED_HEAVY_ATOMS: dict[str, frozenset[str]] = {
+    "NAG": _HEXNAC_CORE_HEAVY,
+    "NDG": _HEXNAC_CORE_HEAVY,
+    "NGA": _HEXNAC_CORE_HEAVY,
+    "A2G": _HEXNAC_CORE_HEAVY,
+    "BMA": _HEXOSE_CORE_HEAVY,
+    "MAN": _HEXOSE_CORE_HEAVY,
+    "GAL": _HEXOSE_CORE_HEAVY,
+    "GLA": _HEXOSE_CORE_HEAVY,
+    "BGC": _HEXOSE_CORE_HEAVY,
+    "GLC": _HEXOSE_CORE_HEAVY,
+    "FUC": _FUCOSE_CORE_HEAVY,
+    "FUL": _FUCOSE_CORE_HEAVY,
+    "XYP": _XYLOSE_CORE_HEAVY,
+    "XYS": _XYLOSE_CORE_HEAVY,
+    "SIA": _SIALIC_CORE_HEAVY,
+    "SLB": _SIALIC_CORE_HEAVY,
+}
+_GLYCAM_MONOSACCHARIDES: frozenset[str] = frozenset(GLYCAM_REQUIRED_HEAVY_ATOMS)
+_TRANSITION_METAL_ION_NAMES: frozenset[str] = frozenset(
+    {"ZN", "CD", "CU", "NI", "CO", "FE", "FE2", "HG", "MN"}
+)
 _AA_3TO1: dict[str, str] = {three: one for one, three in AA_1TO3.items()}
 _PROTEIN_MAINCHAIN_ATOMS: tuple[str, ...] = ("N", "CA", "C")
 _NA_MAINCHAIN_ATOMS: tuple[str, ...] = ("O5'", "C5'", "C4'", "C3'", "O3'")
@@ -799,12 +859,84 @@ def _apply_cropping(
     )
 
 
+def _classify_preserve_glycans_hetatms(
+    atom_array: struc.AtomArray,
+    starts: np.ndarray,
+    block_types: tuple[str, ...],
+    is_polymer: np.ndarray,
+    links: tuple[CovalentLink, ...],
+) -> tuple[
+    frozenset[int],
+    list[tuple[int, int, int, str, str]],
+    list[tuple[int, int, int, str, str]],
+]:
+    """Partition non-polymer HETATMs into retained glycans, non-glycans, and invalid glycan stubs."""
+    n_blocks = len(block_types)
+    stripped_non_glycans: list[tuple[int, int, int, str, str]] = []
+    glycan_entries: dict[int, tuple[int, int, str, str, frozenset[str], str]] = {}
+    surviving_glycans: set[int] = set()
+
+    for b in range(n_blocks):
+        if bool(is_polymer[b]):
+            continue
+        s, e = int(starts[b]), int(starts[b + 1])
+        chain = str(atom_array.chain_id[s])
+        res_name = block_types[b]
+        icode = str(atom_array.ins_code[s])
+        label = f"{chain}:{int(atom_array.res_id[s])}{icode}"
+        if res_name not in _GLYCAM_MONOSACCHARIDES:
+            stripped_non_glycans.append((b, s, e, label, res_name))
+            continue
+
+        block = atom_array[s:e]
+        heavy_names = frozenset(
+            str(name) for name in block.atom_name[_heavy_atom_mask(block)].tolist()
+        )
+        reducing_o = "O2" if _is_ketose_sugar_block(atom_array, s, e, res_name) else "O1"
+        glycan_entries[b] = (s, e, label, res_name, heavy_names, reducing_o)
+        core_heavy = GLYCAM_REQUIRED_HEAVY_ATOMS[res_name]
+        if core_heavy.issubset(heavy_names) and heavy_names.issubset(core_heavy | {reducing_o}):
+            surviving_glycans.add(b)
+
+    incoming_parents: dict[int, list[int]] = {}
+    for link in links:
+        if link.link_type == "glycosidic":
+            incoming_parents.setdefault(link.block_b, []).append(link.block_a)
+
+    while surviving_glycans:
+        dropped_round: set[int] = set()
+        for b in surviving_glycans:
+            _, _, _, _, heavy_names, reducing_o = glycan_entries[b]
+            parents = incoming_parents.get(b, ())
+            has_surviving_parent = any(
+                bool(is_polymer[parent]) or parent in surviving_glycans for parent in parents
+            )
+            if not has_surviving_parent and reducing_o not in heavy_names:
+                dropped_round.add(b)
+        if not dropped_round:
+            break
+        surviving_glycans.difference_update(dropped_round)
+
+    stripped_invalid_glycans: list[tuple[int, int, int, str, str]] = []
+    for b in sorted(glycan_entries):
+        if b not in surviving_glycans:
+            s, e, label, res_name, _, _ = glycan_entries[b]
+            stripped_invalid_glycans.append((b, s, e, label, res_name))
+
+    return frozenset(surviving_glycans), stripped_non_glycans, stripped_invalid_glycans
+
+
 def _enforce_hetatm_policy(
     atom_array: struc.AtomArray,
     block_partners: dict[int, Literal["paratope", "antigen"]],
     hetatm_policy: HetatmPolicy,
     interface_hetatm_cutoff: float,
     warnings: list[str],
+    *,
+    starts: np.ndarray | None = None,
+    block_types: tuple[str, ...] | None = None,
+    is_polymer: np.ndarray | None = None,
+    covalent_links: tuple[CovalentLink, ...] | None = None,
 ) -> struc.AtomArray:
     cutoff = _validate_finite_real(
         interface_hetatm_cutoff,
@@ -815,7 +947,8 @@ def _enforce_hetatm_policy(
     if hetatm_policy == HetatmPolicy.PRESERVE:
         return atom_array
 
-    starts = _residue_spans(atom_array)
+    if starts is None or block_types is None or is_polymer is None:
+        starts, block_types, is_polymer = _block_metadata(atom_array)
     n_blocks = len(starts) - 1
     paratope_atom_mask = np.zeros(atom_array.array_length(), dtype=bool)
     antigen_atom_mask = np.zeros(atom_array.array_length(), dtype=bool)
@@ -825,6 +958,50 @@ def _enforce_hetatm_policy(
             paratope_atom_mask[int(starts[b]) : int(starts[b + 1])] = True
         elif partner == "antigen":
             antigen_atom_mask[int(starts[b]) : int(starts[b + 1])] = True
+
+    if hetatm_policy == HetatmPolicy.PRESERVE_GLYCANS:
+        links = (
+            covalent_links
+            if covalent_links is not None
+            else _detect_covalent_links(atom_array, starts, block_types, is_polymer)
+        )
+        _, stripped_non_glycans, stripped_invalid_glycans = _classify_preserve_glycans_hetatms(
+            atom_array, starts, block_types, is_polymer, links
+        )
+        if not stripped_non_glycans and not stripped_invalid_glycans:
+            return atom_array
+
+        keep_atoms = np.ones(atom_array.array_length(), dtype=bool)
+        for _, s, e, _, _ in (*stripped_non_glycans, *stripped_invalid_glycans):
+            keep_atoms[s:e] = False
+
+        if stripped_non_glycans:
+            details = ", ".join(f"{lbl} ({resn})" for _, _, _, lbl, resn in stripped_non_glycans)
+            _emit_warning(
+                warnings,
+                f"Stripped {len(stripped_non_glycans)} non-glycan HETATM block(s) under "
+                f"hetatm_policy='preserve_glycans': {details}.",
+            )
+        if stripped_invalid_glycans:
+            details = ", ".join(
+                f"{lbl} ({resn})" for _, _, _, lbl, resn in stripped_invalid_glycans
+            )
+            _emit_warning(
+                warnings,
+                f"Stripped {len(stripped_invalid_glycans)} severed or incomplete glycan HETATM "
+                f"block(s) under hetatm_policy='preserve_glycans': {details}.",
+            )
+
+        filtered = atom_array[keep_atoms]
+        if not np.any(paratope_atom_mask & keep_atoms) or not np.any(
+            antigen_atom_mask & keep_atoms
+        ):
+            raise ValidationError(
+                "No atoms remain for one or both partners after HETATM stripping.",
+                hint="Use '--hetatm-policy preserve' or check paratope/antigen chain assignments.",
+            )
+        return filtered
+
     both_partners_atom_mask = paratope_atom_mask | antigen_atom_mask
 
     het_blocks: list[tuple[int, int, int, str, str, float, bool]] = []
@@ -872,8 +1049,9 @@ def _enforce_hetatm_policy(
             f"Interface non-water HETATM block(s) within {cutoff:.1f} A "
             f"of opposing partner: {details}.",
             hint=(
-                "Re-run with '--hetatm-policy warn_and_strip' to strip interface HETATMs, "
-                "or '--hetatm-policy preserve' to retain non-polymer blocks."
+                "Re-run with '--hetatm-policy preserve_glycans' to retain glycans while stripping "
+                "other HETATMs, '--hetatm-policy warn_and_strip' to strip all HETATMs, "
+                "or '--hetatm-policy preserve' to retain all non-polymer blocks."
             ),
         )
 
@@ -902,7 +1080,7 @@ def _enforce_hetatm_policy(
     ):
         raise ValidationError(
             "No atoms remain for one or both partners after HETATM stripping.",
-            hint="Use '--hetatm-policy preserve' or check paratope/antigen chain assignments.",
+            hint="Use '--hetatm-policy preserve_glycans' or '--hetatm-policy preserve', or check paratope/antigen chain assignments.",
         )
     return filtered
 
@@ -1198,7 +1376,7 @@ def prepare_complex(
     except ValueError as exc:
         raise ValidationError(
             f"Invalid hetatm_policy '{hetatm_policy}'.",
-            hint="Choose one of 'strict', 'warn_and_strip', or 'preserve'.",
+            hint="Choose one of 'strict', 'warn_and_strip', 'preserve_glycans', or 'preserve'.",
         ) from exc
     warnings: list[str] = []
 
@@ -1237,28 +1415,6 @@ def prepare_complex(
         pre_partners,
         pre_links,
     )
-    if spec.crop_mode == "none" and policy == HetatmPolicy.PRESERVE:
-        unpartitioned_hetatms: list[str] = []
-        unpartitioned_chains: list[str] = []
-        for b in range(len(pre_block_types)):
-            if not pre_is_polymer[b] and b not in pre_partners:
-                s = int(pre_starts[b])
-                ch = str(complete_array.chain_id[s])
-                resseq = int(complete_array.res_id[s])
-                icode = str(complete_array.ins_code[s])
-                unpartitioned_hetatms.append(f"{ch}:{resseq}{icode} ({pre_block_types[b]})")
-                if ch not in unpartitioned_chains:
-                    unpartitioned_chains.append(ch)
-        if unpartitioned_hetatms:
-            raise ValidationError(
-                "Unpartitioned non-polymer HETATM block(s) under crop_mode='none' and "
-                f"hetatm_policy='preserve' on chain(s) {unpartitioned_chains}: "
-                f"{', '.join(unpartitioned_hetatms)}.",
-                hint=(
-                    f"Include chain(s) {unpartitioned_chains} in paratope_chains / antigen_chains "
-                    "(--paratope / --antigen), or switch to crop_mode='chains' (--crop-mode chains)."
-                ),
-            )
 
     if policy == HetatmPolicy.PRESERVE:
         cleaned = _enforce_hetatm_policy(
@@ -1286,6 +1442,10 @@ def prepare_complex(
             hetatm_policy=policy,
             interface_hetatm_cutoff=interface_hetatm_cutoff,
             warnings=warnings,
+            starts=crop_starts,
+            block_types=crop_block_types,
+            is_polymer=crop_is_polymer,
+            covalent_links=crop_links,
         )
 
     numbering_map = NumberingMap.from_atom_array(cleaned)
@@ -1305,6 +1465,31 @@ def prepare_complex(
         paratope_set,
         antigen_set,
     )
+    if spec.crop_mode == "none" and policy in (
+        HetatmPolicy.PRESERVE,
+        HetatmPolicy.PRESERVE_GLYCANS,
+    ):
+        unpartitioned_hetatms: list[str] = []
+        unpartitioned_chains: list[str] = []
+        for b in range(n_blocks):
+            if not is_polymer[b] and b not in final_partners:
+                s = int(starts[b])
+                ch = str(cleaned.chain_id[s])
+                resseq = int(cleaned.res_id[s])
+                icode = str(cleaned.ins_code[s])
+                unpartitioned_hetatms.append(f"{ch}:{resseq}{icode} ({block_types[b]})")
+                if ch not in unpartitioned_chains:
+                    unpartitioned_chains.append(ch)
+        if unpartitioned_hetatms:
+            raise ValidationError(
+                "Unpartitioned non-polymer HETATM block(s) under crop_mode='none' and "
+                f"hetatm_policy='{policy.value}' on chain(s) {unpartitioned_chains}: "
+                f"{', '.join(unpartitioned_hetatms)}.",
+                hint=(
+                    f"Include chain(s) {unpartitioned_chains} in paratope_chains / antigen_chains "
+                    "(--paratope / --antigen), or switch to crop_mode='chains' (--crop-mode chains)."
+                ),
+            )
     paratope_indices = frozenset(
         b for b, partner in final_partners.items() if partner == "paratope"
     )
@@ -1407,3 +1592,72 @@ def validate_mutation_set(
                 "'--allow-interface-breaks' (allow_interface_breaks=True) for diagnostic inspection."
             ),
         )
+
+
+def warn_transition_metal_contact_mutations(
+    prepared: PreparedComplex,
+    mutation_sets: Sequence[MutationSet],
+    *,
+    cutoff_angstrom: float = 2.6,
+) -> tuple[str, ...]:
+    """Warn when target mutations directly coordinate a preserved transition-metal ion."""
+    cutoff = _validate_finite_real(
+        cutoff_angstrom,
+        "cutoff_angstrom",
+        strictly_positive=False,
+        hint="Use a cutoff >= 0.0 A (default 2.6 A).",
+    )
+    metal_blocks = [
+        b
+        for b in range(len(prepared.block_types))
+        if not bool(prepared.is_polymer[b])
+        and prepared.block_types[b] in _TRANSITION_METAL_ION_NAMES
+    ]
+    if not metal_blocks or not mutation_sets:
+        return ()
+
+    target_blocks: list[int] = []
+    seen_targets: set[int] = set()
+    for mut_set in mutation_sets:
+        for mut in mut_set.mutations:
+            b_idx = prepared.numbering_map.to_index(mut.residue_id)
+            if b_idx not in seen_targets:
+                seen_targets.add(b_idx)
+                target_blocks.append(b_idx)
+
+    starts = _residue_spans(prepared.atom_array)
+    metal_coords = [
+        (
+            m_idx,
+            prepared.numbering_map.to_residue_id(m_idx).format(),
+            prepared.block_types[m_idx],
+            _block_heavy_coords(prepared.atom_array, int(starts[m_idx]), int(starts[m_idx + 1])),
+        )
+        for m_idx in metal_blocks
+    ]
+
+    emitted: list[str] = []
+    for t_idx in target_blocks:
+        t_coords = _block_heavy_coords(
+            prepared.atom_array, int(starts[t_idx]), int(starts[t_idx + 1])
+        )
+        if t_coords.shape[0] == 0:
+            continue
+        t_rid = prepared.numbering_map.to_residue_id(t_idx).format()
+        t_wt = prepared.block_types[t_idx]
+        for _m_idx, m_rid, m_name, m_coords in metal_coords:
+            if m_coords.shape[0] == 0:
+                continue
+            dist = float(
+                np.min(np.linalg.norm(t_coords[:, None, :] - m_coords[None, :, :], axis=2))
+            )
+            if dist <= cutoff:
+                msg = (
+                    f"Target residue {t_rid} ({t_wt}) lies within {dist:.2f} A of preserved "
+                    f"transition-metal ion {m_rid} ({m_name}); non-bonded beta2016 electrostatics "
+                    "can over-penalize charge-changing first-shell metal mutations. Consider "
+                    "--hetatm-policy preserve_glycans or warn_and_strip if this ion is a "
+                    "crystallization salt."
+                )
+                _emit_warning(emitted, msg)
+    return tuple(emitted)

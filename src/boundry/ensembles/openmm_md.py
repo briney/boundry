@@ -768,6 +768,62 @@ def _settle_built_pose_stack(
     return attr.evolve(combined, coords=combined.coords.detach())
 
 
+def _sync_openmm_disulfide_bonds(
+    app_mod: Any,
+    topology: Any,
+    prepared: PreparedComplex,
+) -> Any:
+    """Ensure OpenMM Topology inter-residue SG-SG bonds match greedy 1-to-1 prepared.covalent_links."""
+    expected: set[tuple[int, int]] = {
+        (min(lk.block_a, lk.block_b), max(lk.block_a, lk.block_b))
+        for lk in prepared.covalent_links
+        if lk.link_type == "disulfide"
+    }
+    actual: set[tuple[int, int]] = set()
+    actual_count = 0
+    for atom_a, atom_b in topology.bonds():
+        if (
+            atom_a.residue != atom_b.residue
+            and atom_a.name.strip() == "SG"
+            and atom_b.name.strip() == "SG"
+        ):
+            actual_count += 1
+            idx_a, idx_b = atom_a.residue.index, atom_b.residue.index
+            actual.add((idx_a, idx_b) if idx_a < idx_b else (idx_b, idx_a))
+    if actual == expected and actual_count == len(expected):
+        return topology
+
+    new_top = app_mod.Topology()
+    box_vectors = topology.getPeriodicBoxVectors()
+    if box_vectors is not None:
+        new_top.setPeriodicBoxVectors(box_vectors)
+    old_to_new: dict[Any, Any] = {}
+    sg_by_res_index: dict[int, Any] = {}
+    for chain in topology.chains():
+        new_chain = new_top.addChain(chain.id)
+        for res in chain.residues():
+            new_res = new_top.addResidue(res.name, new_chain, res.id, res.insertionCode)
+            for atom in res.atoms():
+                new_atom = new_top.addAtom(atom.name, atom.element, new_res)
+                old_to_new[atom] = new_atom
+                if atom.name.strip() == "SG":
+                    sg_by_res_index[res.index] = new_atom
+    for atom_a, atom_b in topology.bonds():
+        if (
+            atom_a.residue != atom_b.residue
+            and atom_a.name.strip() == "SG"
+            and atom_b.name.strip() == "SG"
+        ):
+            continue
+        new_top.addBond(old_to_new[atom_a], old_to_new[atom_b])
+    for idx_a, idx_b in sorted(expected):
+        sg_a = sg_by_res_index.get(idx_a)
+        sg_b = sg_by_res_index.get(idx_b)
+        if sg_a is not None and sg_b is not None:
+            new_top.addBond(sg_a, sg_b)
+    return new_top
+
+
 class OpenMMMdGenerator:
     """Protocol A Phase-1 conformational ensemble generator (restrained OpenMM MD + tmol settle)."""
 
@@ -864,7 +920,8 @@ class OpenMMMdGenerator:
                         for idx, tmpl in glycam_setup.template_by_res_index.items()
                     }
             else:
-                modeller = app.Modeller(fixer.topology, fixer.positions)
+                synced_top = _sync_openmm_disulfide_bonds(app, fixer.topology, prepared)
+                modeller = app.Modeller(synced_top, fixer.positions)
 
             if (
                 cpu_plat is not None

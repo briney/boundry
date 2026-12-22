@@ -1458,6 +1458,329 @@ def test_prepare_complex_enforces_greedy_disulfide_and_glycosidic_exclusivity(
     ]
 
 
+def _full_nag_lines(
+    serial_start: int,
+    chain: str,
+    resseq: int,
+    origin: tuple[float, float, float],
+    *,
+    include_o1: bool = False,
+) -> tuple[list[str], int]:
+    """Emit all 14 core heavy atoms of a NAG block (optionally plus O1) around ``origin`` (C1)."""
+    ox, oy, oz = origin
+    rel = [
+        ("C1", (0.0, 0.0, 0.0), "C"),
+        ("C2", (1.5, 0.0, 0.0), "C"),
+        ("C3", (2.0, 1.4, 0.0), "C"),
+        ("C4", (1.0, 2.4, 0.0), "C"),
+        ("C5", (-0.4, 2.0, 0.0), "C"),
+        ("O5", (-0.8, 0.7, 0.0), "O"),
+        ("C6", (-1.4, 3.0, 0.5), "C"),
+        ("O6", (-2.6, 2.5, 1.0), "O"),
+        ("N2", (2.1, -0.9, 0.9), "N"),
+        ("C7", (3.2, -1.6, 0.6), "C"),
+        ("O7", (3.8, -1.5, -0.5), "O"),
+        ("C8", (3.7, -2.5, 1.7), "C"),
+        ("O3", (3.3, 1.7, 0.3), "O"),
+        ("O4", (1.4, 3.7, -0.4), "O"),
+    ]
+    if include_o1:
+        rel.append(("O1", (-0.6, -1.2, 0.0), "O"))
+    lines: list[str] = []
+    serial = serial_start
+    for aname, (dx, dy, dz), elem in rel:
+        lines.append(
+            _pdb_line(
+                serial,
+                aname,
+                "NAG",
+                chain,
+                resseq,
+                (ox + dx, oy + dy, oz + dz),
+                element=elem,
+                hetero=True,
+            )
+        )
+        serial += 1
+    return lines, serial
+
+
+def _full_glc_lines(
+    serial_start: int,
+    chain: str,
+    resseq: int,
+    origin: tuple[float, float, float],
+    *,
+    include_o1: bool = True,
+) -> tuple[list[str], int]:
+    """Emit all core heavy atoms of a GLC block (plus optional reducing O1) around ``origin``."""
+    ox, oy, oz = origin
+    rel = [
+        ("C1", (0.0, 0.0, 0.0), "C"),
+        ("C2", (1.5, 0.0, 0.0), "C"),
+        ("C3", (2.0, 1.4, 0.0), "C"),
+        ("C4", (1.0, 2.4, 0.0), "C"),
+        ("C5", (-0.4, 2.0, 0.0), "C"),
+        ("O5", (-0.8, 0.7, 0.0), "O"),
+        ("C6", (-1.4, 3.0, 0.5), "C"),
+        ("O6", (-2.6, 2.5, 1.0), "O"),
+        ("O2", (2.1, -0.9, 0.9), "O"),
+        ("O3", (3.3, 1.7, 0.3), "O"),
+        ("O4", (1.4, 3.7, -0.4), "O"),
+    ]
+    if include_o1:
+        rel.append(("O1", (-0.6, -1.2, 0.0), "O"))
+    lines: list[str] = []
+    serial = serial_start
+    for aname, (dx, dy, dz), elem in rel:
+        lines.append(
+            _pdb_line(
+                serial,
+                aname,
+                "GLC",
+                chain,
+                resseq,
+                (ox + dx, oy + dy, oz + dz),
+                element=elem,
+                hetero=True,
+            )
+        )
+        serial += 1
+    return lines, serial
+
+
+def test_prepare_complex_preserve_glycans_retains_valid_glycans_and_strips_other_hetatms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from boundry.ensembles._glycam import validate_openmm_nonpolymers
+
+    lines: list[str] = []
+    serial = 1
+    # Paratope H:1..2
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 2, (3.8, 0.0, 0.0))
+    lines.extend(res_lines)
+
+    # Antigen A:9..11 with glycosylated ASN at A:10 (length >= 2 peptide for GLYCAM)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 9, (0.0, 0.0, 6.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial,
+        "ASN",
+        "A",
+        10,
+        (3.8, 0.0, 6.0),
+        extra_atoms=[("ND2", (3.8, 1.8, 6.0), "N")],
+    )
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 11, (7.6, 0.0, 6.0))
+    lines.extend(res_lines)
+
+    # 1) Intact ASN-linked NAG at A:301 (C1 1.45 A from A:10 ND2)
+    nag_lines, serial = _full_nag_lines(serial, "A", 301, (3.8, 3.25, 6.0), include_o1=False)
+    lines.extend(nag_lines)
+    # 2) Intact free reducing GLC at A:302 (with O1) far from ASN
+    glc_lines, serial = _full_glc_lines(serial, "A", 302, (15.0, 10.0, 6.0), include_o1=True)
+    lines.extend(glc_lines)
+    # 3) Non-glycan HETATMs: interface ZN, SO4, and organic cofactor 0Z6
+    lines.append(_pdb_line(serial, "ZN", "ZN", "A", 401, (2.0, 0.0, 3.0), element="ZN", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "S", "SO4", "A", 402, (6.0, 0.0, 3.0), element="S", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "C1", "0Z6", "H", 403, (-2.0, 0.0, 3.0), element="C", hetero=True))
+    serial += 1
+
+    pdb_path = tmp_path / "mixed_preserve_glycans.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError(
+            "_min_pairwise_distance should not be called under HetatmPolicy.PRESERVE_GLYCANS"
+        )
+
+    monkeypatch.setattr(prep_module, "_min_pairwise_distance", _fail_if_called)
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+    )
+    assert prepared.block_types == ("TYR", "ALA", "ALA", "ASN", "GLY", "NAG", "GLC")
+    assert any("non-glycan HETATM" in w and "ZN" in w and "SO4" in w and "0Z6" in w for w in prepared.warnings)
+    assert not any("severed or incomplete glycan" in w for w in prepared.warnings)
+    assert CovalentLink(3, "ND2", 5, "C1", "glycosidic") in prepared.covalent_links
+    validate_openmm_nonpolymers(prepared)
+
+
+def test_prepare_complex_preserve_glycans_strips_severed_and_truncated_glycan_stubs(
+    tmp_path: Path,
+) -> None:
+    from boundry.ensembles._glycam import validate_openmm_nonpolymers
+
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 9, (0.0, 0.0, 6.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial,
+        "ASN",
+        "A",
+        10,
+        (3.8, 0.0, 6.0),
+        extra_atoms=[("ND2", (3.8, 1.8, 6.0), "N")],
+    )
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "GLY", "A", 11, (7.6, 0.0, 6.0))
+    lines.extend(res_lines)
+
+    # 1) Severed unlinked NAG missing O1 (4NKQ pattern)
+    sev_lines, serial = _full_nag_lines(serial, "A", 301, (20.0, 0.0, 6.0), include_o1=False)
+    lines.extend(sev_lines)
+    # 2) Truncated 2-atom NAG linked to A:10 ND2 (1S78 pattern) with a child NAG attached to its O4
+    lines.append(_pdb_line(serial, "C1", "NAG", "A", 302, (3.8, 3.25, 6.0), element="C", hetero=True))
+    serial += 1
+    lines.append(_pdb_line(serial, "O4", "NAG", "A", 302, (3.8, 5.2, 6.0), element="O", hetero=True))
+    serial += 1
+    # Child NAG linked to truncated A:302 O4 (C1 1.45 A from O4, no O1) -> cascades drop!
+    child_lines, serial = _full_nag_lines(serial, "A", 303, (3.8, 6.65, 6.0), include_o1=False)
+    lines.extend(child_lines)
+
+    pdb_path = tmp_path / "severed_truncated_glycans.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+
+    prepared = prepare_complex(
+        ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+    )
+    assert prepared.block_types == ("TYR", "ALA", "ASN", "GLY")
+    assert any(
+        "severed or incomplete glycan" in w and "A:301" in w and "A:302" in w and "A:303" in w
+        for w in prepared.warnings
+    )
+    validate_openmm_nonpolymers(prepared)
+
+
+def test_prepare_complex_preserve_glycans_crop_mode_none_partition_rules(tmp_path: Path) -> None:
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(serial, "TYR", "H", 1, (0.0, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "A", 9, (0.0, 0.0, 6.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(
+        serial,
+        "ASN",
+        "A",
+        10,
+        (3.8, 0.0, 6.0),
+        extra_atoms=[("ND2", (3.8, 1.8, 6.0), "N")],
+    )
+    lines.extend(res_lines)
+    # Separate-chain N-glycan on chain G linked to A:10 ND2 (inherits antigen)
+    nag_lines, serial = _full_nag_lines(serial, "G", 501, (3.8, 3.25, 6.0), include_o1=False)
+    lines.extend(nag_lines)
+    # Unpartitioned SO4 on chain X (stripped by preserve_glycans -> must NOT error under crop_mode="none")
+    lines.append(_pdb_line(serial, "S", "SO4", "X", 701, (20.0, 0.0, 0.0), element="S", hetero=True))
+    serial += 1
+
+    ok_pdb = tmp_path / "crop_none_ok.pdb"
+    ok_pdb.write_text("".join(lines) + "END\n")
+    prepared = prepare_complex(
+        ComplexSpec(
+            structure_path=ok_pdb,
+            paratope_chains=("H",),
+            antigen_chains=("A",),
+            crop_mode="none",
+        ),
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+    )
+    assert prepared.block_types == ("TYR", "ALA", "ASN", "NAG")
+    idx_nag = prepared.numbering_map.to_index(ResidueId("G", 501))
+    assert idx_nag in prepared.antigen_block_indices
+
+    # Adding an unanchored free reducing GLC on unpartitioned chain X must raise ValidationError.
+    glc_lines, serial = _full_glc_lines(serial, "X", 702, (30.0, 0.0, 0.0), include_o1=True)
+    bad_pdb = tmp_path / "crop_none_unpart_glc.pdb"
+    bad_pdb.write_text("".join([*lines, *glc_lines]) + "END\n")
+    with pytest.raises(ValidationError, match="preserve_glycans"):
+        prepare_complex(
+            ComplexSpec(
+                structure_path=bad_pdb,
+                paratope_chains=("H",),
+                antigen_chains=("A",),
+                crop_mode="none",
+            ),
+            hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+        )
+
+
+def test_warn_transition_metal_contact_mutations(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from boundry.core.prep import warn_transition_metal_contact_mutations
+    from boundry.workflows.score import check_mutations
+
+    lines: list[str] = []
+    serial = 1
+    res_lines, serial = _peptide_residue_lines(
+        serial,
+        "ASP",
+        "H",
+        100,
+        (0.0, 0.0, 0.0),
+        extra_atoms=[("OD1", (0.0, 2.0, 0.0), "O")],
+    )
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "ALA", "H", 101, (3.8, 0.0, 0.0))
+    lines.extend(res_lines)
+    res_lines, serial = _peptide_residue_lines(serial, "VAL", "A", 1, (2.0, 0.0, 4.0))
+    lines.extend(res_lines)
+    # ZN ion 2.1 A from H:100 OD1 (and > 4.6 A from H:101)
+    lines.append(_pdb_line(serial, "ZN", "ZN", "A", 501, (0.0, 4.1, 0.0), element="ZN", hetero=True))
+    serial += 1
+
+    pdb_path = tmp_path / "zn_first_shell.pdb"
+    pdb_path.write_text("".join(lines) + "END\n")
+    spec = ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",))
+
+    prep_pres = prepare_complex(spec, hetatm_policy=HetatmPolicy.PRESERVE)
+    with caplog.at_level(logging.WARNING, logger="boundry.core.prep"):
+        near_warns = warn_transition_metal_contact_mutations(
+            prep_pres, [parse_mutation_set("H:D100A")]
+        )
+    assert len(near_warns) == 1
+    assert "H:100" in near_warns[0]
+    assert "A:501 (ZN)" in near_warns[0]
+    assert "--hetatm-policy preserve_glycans" in near_warns[0]
+
+    # Distal mutation > 2.6 A away emits no transition-metal warning
+    assert warn_transition_metal_contact_mutations(prep_pres, [parse_mutation_set("H:A101W")]) == ()
+
+    # check_mutations surfaces the warning under PRESERVE, and strips ZN with no metal warning under PRESERVE_GLYCANS
+    rep_pres = check_mutations(
+        spec,
+        ["H:D100A"],
+        mode="fast",
+        hetatm_policy=HetatmPolicy.PRESERVE,
+        device="cpu",
+    )
+    assert any("transition-metal ion" in w and "A:501 (ZN)" in w for w in rep_pres.warnings)
+
+    rep_gly = check_mutations(
+        spec,
+        ["H:D100A"],
+        mode="fast",
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+        device="cpu",
+    )
+    assert not any("transition-metal ion" in w for w in rep_gly.warnings)
+
+
+
 
 
 
