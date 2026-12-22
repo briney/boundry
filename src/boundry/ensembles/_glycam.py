@@ -551,7 +551,7 @@ def _resolve_sugar_plan(
                 f"broken/unattached anomeric carbon {anomeric_c}: missing free reducing "
                 f"hydroxyl oxygen {reducing_o}.",
                 hint=(
-                    "Verify the glycosidic bond geometry (within 1.85 A of its donor atom) "
+                    "Verify the glycosidic bond geometry (within 2.15 A of its donor atom) "
                     "or restore the free reducing O2 atom, or pass --hetatm-policy warn_and_strip."
                 ),
             )
@@ -590,7 +590,7 @@ def _resolve_sugar_plan(
                     f"broken/unattached anomeric carbon {anomeric_c}: missing free reducing "
                     f"hydroxyl oxygen {reducing_o}.",
                     hint=(
-                        "Verify the glycosidic bond geometry (within 1.85 A of its donor atom) "
+                        "Verify the glycosidic bond geometry (within 2.15 A of its donor atom) "
                         "or restore the free reducing O1 atom, or pass --hetatm-policy warn_and_strip."
                     ),
                 )

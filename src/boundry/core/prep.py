@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 _WATER_NAMES = frozenset({"HOH", "WAT", "DOD", "SOL", "H2O", "TIP3", "TIP4", "TIP5"})
 _DISULFIDE_CUTOFF_ANGSTROM = 2.3
-_GLYCOSIDIC_CUTOFF_ANGSTROM = 1.85
+_GLYCOSIDIC_CUTOFF_ANGSTROM = 2.15
 _LEAVING_H_CUTOFF_ANGSTROM = 1.25
 _PEPTIDE_CN_BREAK_ANGSTROM = 1.8
 _PEPTIDE_CACA_BREAK_ANGSTROM = 4.5
@@ -455,33 +455,43 @@ def _strip_incomplete_polymer_blocks(
     n_blocks = len(starts) - 1
     keep_mask = np.ones(atom_array.array_length(), dtype=bool)
     dropped_labels: list[str] = []
+    unrecognized_labels: list[str] = []
 
     for b_idx in range(n_blocks):
         s, e = int(starts[b_idx]), int(starts[b_idx + 1])
         if bool(np.any(atom_array.hetero[s:e])):
             continue
         res_name = str(atom_array.res_name[s]).strip().upper()
+        chain = str(atom_array.chain_id[s]).strip()
+        resseq = int(atom_array.res_id[s])
+        icode = str(atom_array.ins_code[s]).strip()
         required = _REQUIRED_MAINCHAIN_BY_RESNAME.get(res_name)
         if required is None:
+            keep_mask[s:e] = False
+            unrecognized_labels.append(f"{chain}:{resseq}{icode} ({res_name})")
             continue
         finite_mask = np.isfinite(atom_array.coord[s:e]).all(axis=1)
         present = set(atom_array.atom_name[s:e][finite_mask].tolist())
         missing = [atom_name for atom_name in required if atom_name not in present]
         if missing:
             keep_mask[s:e] = False
-            chain = str(atom_array.chain_id[s]).strip()
-            resseq = int(atom_array.res_id[s])
-            icode = str(atom_array.ins_code[s]).strip()
             dropped_labels.append(f"{chain}:{resseq}{icode} ({res_name}, missing {missing})")
 
-    if not dropped_labels:
+    if not dropped_labels and not unrecognized_labels:
         return atom_array
 
-    _emit_warning(
-        warnings,
-        f"Stripped {len(dropped_labels)} polymer block(s) missing required mainchain atoms: "
-        f"{', '.join(dropped_labels)}.",
-    )
+    if unrecognized_labels:
+        _emit_warning(
+            warnings,
+            f"Stripped {len(unrecognized_labels)} unrecognized polymer block(s): "
+            f"{', '.join(unrecognized_labels)}.",
+        )
+    if dropped_labels:
+        _emit_warning(
+            warnings,
+            f"Stripped {len(dropped_labels)} polymer block(s) missing required mainchain atoms: "
+            f"{', '.join(dropped_labels)}.",
+        )
     filtered = atom_array[keep_mask]
     if filtered.array_length() == 0:
         raise ValidationError(
@@ -492,6 +502,65 @@ def _strip_incomplete_polymer_blocks(
             ),
         )
     return filtered
+
+
+def _strip_superimposed_hetatm_blocks(
+    atom_array: struc.AtomArray,
+    warnings: list[str],
+) -> struc.AtomArray:
+    """Drop alternate-res_id HETATM conformers superimposed on an earlier HETATM block."""
+    starts = _residue_spans(atom_array)
+    n_blocks = len(starts) - 1
+    het_indices = [
+        b_idx
+        for b_idx in range(n_blocks)
+        if bool(np.any(atom_array.hetero[int(starts[b_idx]) : int(starts[b_idx + 1])]))
+    ]
+    if len(het_indices) < 2:
+        return atom_array
+
+    keep_mask = np.ones(atom_array.array_length(), dtype=bool)
+    kept_blocks: list[tuple[str, np.ndarray, np.ndarray]] = []
+    dropped_labels: list[str] = []
+
+    for b_idx in het_indices:
+        s, e = int(starts[b_idx]), int(starts[b_idx + 1])
+        hcoords = _block_heavy_coords(atom_array, s, e)
+        if hcoords.shape[0] == 0:
+            continue
+        centroid = hcoords.mean(axis=0)
+        chain = str(atom_array.chain_id[s]).strip()
+        resseq = int(atom_array.res_id[s])
+        icode = str(atom_array.ins_code[s]).strip()
+        res_name = str(atom_array.res_name[s]).strip().upper()
+        label = f"{chain}:{resseq}{icode} ({res_name})"
+
+        overlaps_label: str | None = None
+        for prev_label, prev_centroid, prev_hcoords in kept_blocks:
+            if float(np.linalg.norm(centroid - prev_centroid)) >= 1.8:
+                continue
+            min_heavy_dist = float(
+                np.min(np.linalg.norm(hcoords[:, None, :] - prev_hcoords[None, :, :], axis=2))
+            )
+            if min_heavy_dist < 1.1:
+                overlaps_label = prev_label
+                break
+
+        if overlaps_label is not None:
+            keep_mask[s:e] = False
+            dropped_labels.append(f"{label}, overlaps {overlaps_label}")
+        else:
+            kept_blocks.append((label, centroid, hcoords))
+
+    if not dropped_labels:
+        return atom_array
+
+    _emit_warning(
+        warnings,
+        f"Stripped {len(dropped_labels)} superimposed duplicate HETATM block(s): "
+        f"{'; '.join(dropped_labels)}.",
+    )
+    return atom_array[keep_mask]
 
 
 def _is_peptide_connected(
@@ -865,20 +934,34 @@ def _detect_covalent_links(
             if anomeric_coord is not None:
                 anomeric_entries.append((b, anomeric_atom, anomeric_coord))
 
+    sg_candidates: list[tuple[float, int, int]] = []
     for i in range(len(sg_entries)):
         b_i, coord_i = sg_entries[i]
         for j in range(i + 1, len(sg_entries)):
             b_j, coord_j = sg_entries[j]
-            if float(np.linalg.norm(coord_i - coord_j)) <= _DISULFIDE_CUTOFF_ANGSTROM:
-                links.append(
-                    CovalentLink(
-                        block_a=b_i,
-                        atom_a="SG",
-                        block_b=b_j,
-                        atom_b="SG",
-                        link_type="disulfide",
-                    )
-                )
+            dist = float(np.linalg.norm(coord_i - coord_j))
+            if dist <= _DISULFIDE_CUTOFF_ANGSTROM:
+                sg_candidates.append((dist, b_i, b_j))
+
+    sg_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    paired_sg: set[int] = set()
+    accepted_disulfides: list[CovalentLink] = []
+    for _dist, b_i, b_j in sg_candidates:
+        if b_i in paired_sg or b_j in paired_sg:
+            continue
+        paired_sg.add(b_i)
+        paired_sg.add(b_j)
+        accepted_disulfides.append(
+            CovalentLink(
+                block_a=b_i,
+                atom_a="SG",
+                block_b=b_j,
+                atom_b="SG",
+                link_type="disulfide",
+            )
+        )
+    accepted_disulfides.sort(key=lambda lk: (lk.block_a, lk.block_b))
+    links.extend(accepted_disulfides)
 
     if anomeric_entries:
         donor_entries: list[tuple[int, str, np.ndarray]] = []
@@ -896,28 +979,37 @@ def _detect_covalent_links(
                 if donor_coord is not None:
                     donor_entries.append((b_donor, donor_atom, donor_coord))
 
+        glyco_candidates: list[tuple[float, int, int, str, str]] = []
         for b_sugar, anomeric_atom, anomeric_coord in anomeric_entries:
-            best_donor: int | None = None
-            best_atom = ""
-            best_dist = float("inf")
             for b_donor, donor_atom, donor_coord in donor_entries:
                 if b_donor == b_sugar:
                     continue
                 dist = float(np.linalg.norm(donor_coord - anomeric_coord))
-                if dist <= _GLYCOSIDIC_CUTOFF_ANGSTROM and dist < best_dist:
-                    best_dist = dist
-                    best_donor = b_donor
-                    best_atom = donor_atom
-            if best_donor is not None:
-                links.append(
-                    CovalentLink(
-                        block_a=best_donor,
-                        atom_a=best_atom,
-                        block_b=b_sugar,
-                        atom_b=anomeric_atom,
-                        link_type="glycosidic",
+                if dist <= _GLYCOSIDIC_CUTOFF_ANGSTROM:
+                    glyco_candidates.append(
+                        (dist, b_sugar, b_donor, donor_atom, anomeric_atom)
                     )
+
+        glyco_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        paired_sugars: set[int] = set()
+        paired_donors: set[tuple[int, str]] = set()
+        accepted_glycosidic: list[CovalentLink] = []
+        for _dist, b_sugar, b_donor, donor_atom, anomeric_atom in glyco_candidates:
+            if b_sugar in paired_sugars or (b_donor, donor_atom) in paired_donors:
+                continue
+            paired_sugars.add(b_sugar)
+            paired_donors.add((b_donor, donor_atom))
+            accepted_glycosidic.append(
+                CovalentLink(
+                    block_a=b_donor,
+                    atom_a=donor_atom,
+                    block_b=b_sugar,
+                    atom_b=anomeric_atom,
+                    link_type="glycosidic",
                 )
+            )
+        accepted_glycosidic.sort(key=lambda lk: lk.block_b)
+        links.extend(accepted_glycosidic)
 
     return tuple(links)
 
@@ -1113,6 +1205,7 @@ def prepare_complex(
     raw_array = _load_structure(spec.structure_path)
     no_water_array = _strip_waters_and_map_mse(raw_array, warnings)
     complete_array = _strip_incomplete_polymer_blocks(no_water_array, warnings)
+    complete_array = _strip_superimposed_hetatm_blocks(complete_array, warnings)
     paratope_chains, antigen_chains = _validate_partner_chains(spec, complete_array)
     paratope_set = set(paratope_chains)
     antigen_set = set(antigen_chains)

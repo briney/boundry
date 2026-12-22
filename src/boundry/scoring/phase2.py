@@ -8,7 +8,7 @@ import math
 import traceback
 import weakref
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, cast
@@ -99,6 +99,13 @@ _INTRA_ONLY_SCORE_TYPES: frozenset[str] = frozenset(
 _PARAM_DB_BY_PBT_ID: dict[int, Any] = {}
 _PARAM_DB_BY_CHEMDB_ID: dict[int, Any] = {}
 _POSE_BUILD_CONTEXT_BY_PREPARED: dict[tuple[int, torch.device], Any] = {}
+_TMOL_RESNAME_OVERRIDES_BY_PREPARED: dict[int, dict[int, str]] = {}
+_CCD_RESNAME_SET: frozenset[str] | None = None
+_INCOMPATIBLE_CONJUGATE_MARKERS: tuple[str, ...] = (
+    "Incompatible conjugate chemistry",
+    "Incompatible attachment geometry",
+    "Incompatible declared leaving groups",
+)
 _ORIG_BIOTITE_GET_RESIDUE_STARTS = (
     struc.get_residue_starts
     if "extra_categories" in inspect.signature(struc.get_residue_starts).parameters
@@ -526,6 +533,106 @@ def _populate_nonpolymer_bonds(
     _ensure_monatomic_halide_charges(atom_array, is_polymer)
 
 
+def _all_ccd_resnames() -> frozenset[str]:
+    global _CCD_RESNAME_SET
+    if _CCD_RESNAME_SET is None:
+        import biotite.structure.info as struc_info
+
+        _CCD_RESNAME_SET = frozenset(str(name).upper() for name in struc_info.all_residues())
+    return _CCD_RESNAME_SET
+
+
+def _compute_tmol_surrogate_overrides(prepared: PreparedComplex) -> dict[int, str]:
+    """Assign deterministic non-CCD 4+ char surrogate names to duplicate multi-atom HETATM blocks."""
+    starts = _residue_spans(prepared.atom_array)
+    n_blocks = len(prepared.block_types)
+    by_resname: dict[str, list[int]] = defaultdict(list)
+    for b_idx in range(n_blocks):
+        if bool(prepared.is_polymer[b_idx]):
+            continue
+        if int(starts[b_idx + 1]) - int(starts[b_idx]) <= 1:
+            continue
+        by_resname[prepared.block_types[b_idx]].append(b_idx)
+
+    used: set[str] = set(prepared.block_types) | set(_all_ccd_resnames())
+    overrides: dict[int, str] = {}
+    for orig, b_indices in sorted(by_resname.items()):
+        if len(b_indices) <= 1:
+            continue
+        prefix = (orig[:2] if len(orig) >= 2 else f"{orig}X"[:2]).upper()
+        for dup_idx, b_idx in enumerate(b_indices[1:], start=1):
+            cand = f"{prefix}_{dup_idx}"
+            if cand in used:
+                suffix = 1
+                while f"{prefix}_{dup_idx}_{suffix}" in used:
+                    suffix += 1
+                cand = f"{prefix}_{dup_idx}_{suffix}"
+            used.add(cand)
+            overrides[b_idx] = cand
+    return overrides
+
+
+def _get_tmol_resname_overrides(prepared: PreparedComplex) -> dict[int, str]:
+    return _TMOL_RESNAME_OVERRIDES_BY_PREPARED.get(id(prepared), {})
+
+
+def _apply_tmol_resname_overrides(
+    atom_array: struc.AtomArray,
+    is_polymer: np.ndarray,
+    overrides: Mapping[int, str],
+) -> None:
+    """Apply surrogate residue names for tmol context/pose alignment without <U3 truncation."""
+    if not overrides:
+        return
+    starts = _residue_spans(atom_array)
+    n_blocks = len(starts) - 1
+    if n_blocks != len(is_polymer):
+        raise RuntimeError(
+            f"Block count mismatch while applying tmol residue overrides: "
+            f"{n_blocks} vs {len(is_polymer)}."
+        )
+    res_names = atom_array.res_name.astype(object).tolist()
+    for b_idx, new_name in overrides.items():
+        s, e = int(starts[b_idx]), int(starts[b_idx + 1])
+        for a_idx in range(s, e):
+            res_names[a_idx] = new_name
+    width = max(5, max((len(str(name)) for name in res_names), default=3))
+    atom_array.set_annotation("res_name", np.asarray(res_names, dtype=f"<U{width}"))
+
+
+def _validate_pose_stack_block_alignment(
+    pose_stack: Any,
+    prepared: PreparedComplex,
+) -> None:
+    """Ensure tmol retained and typed every block from ``prepared`` without silent drops."""
+    expected_blocks = len(prepared.numbering_map)
+    actual_blocks = int(pose_stack.max_n_blocks)
+    has_unassigned = bool((pose_stack.block_type_ind64 < 0).any().item())
+    if actual_blocks == expected_blocks and not has_unassigned:
+        return
+    nonpoly_names = sorted(
+        {
+            prepared.block_types[b_idx]
+            for b_idx in range(len(prepared.block_types))
+            if not bool(prepared.is_polymer[b_idx])
+        }
+    )
+    nonpoly_note = (
+        f" Non-polymer block type(s) present: {', '.join(nonpoly_names)}."
+        if nonpoly_names
+        else ""
+    )
+    raise ValidationError(
+        f"tmol PoseStack block alignment mismatch: expected {expected_blocks} block(s) "
+        f"from prepared complex, got {actual_blocks} "
+        f"(unassigned_blocks={has_unassigned}).{nonpoly_note}",
+        hint=(
+            "Re-run with --hetatm-policy warn_and_strip to strip unsupported "
+            "cofactors/HETATMs, or inspect non-standard residue chemistry."
+        ),
+    )
+
+
 def _get_or_build_pose_context(
     prepared: PreparedComplex,
     target_device: torch.device,
@@ -547,13 +654,55 @@ def _get_or_build_pose_context(
     import tmol.io
     from tmol.ligand import LigandPreparationError
 
+    prepared_id = id(prepared)
+    existing_overrides = _TMOL_RESNAME_OVERRIDES_BY_PREPARED.get(prepared_id)
+    overrides: dict[int, str] = (
+        dict(existing_overrides) if existing_overrides is not None else {}
+    )
+    if overrides:
+        _apply_tmol_resname_overrides(sample_array, prepared.is_polymer, overrides)
+
     try:
-        ctx = tmol.io.build_context_from_atom_array(
-            sample_array,
-            prepare_ligands=True,
-            ligand_seed=0,
-            device=resolved_device,
-        )
+        try:
+            ctx = tmol.io.build_context_from_atom_array(
+                sample_array,
+                prepare_ligands=True,
+                ligand_seed=0,
+                device=resolved_device,
+            )
+        except ValueError as exc:
+            if existing_overrides is not None or not any(
+                marker in str(exc) for marker in _INCOMPATIBLE_CONJUGATE_MARKERS
+            ):
+                raise
+            candidate_overrides = _compute_tmol_surrogate_overrides(prepared)
+            if not candidate_overrides:
+                raise ValidationError(
+                    f"Failed to prepare non-polymer HETATM ligand(s) in tmol: {exc}",
+                    hint=(
+                        "Verify ligand geometry and bond chemistry, or re-run with "
+                        "--hetatm-policy warn_and_strip to exclude unsupported HETATMs."
+                    ),
+                ) from exc
+            _apply_tmol_resname_overrides(
+                sample_array, prepared.is_polymer, candidate_overrides
+            )
+            try:
+                ctx = tmol.io.build_context_from_atom_array(
+                    sample_array,
+                    prepare_ligands=True,
+                    ligand_seed=0,
+                    device=resolved_device,
+                )
+            except (LigandPreparationError, ValueError) as retry_exc:
+                raise ValidationError(
+                    f"Failed to prepare non-polymer HETATM ligand(s) in tmol: {retry_exc}",
+                    hint=(
+                        "Verify ligand geometry and bond chemistry, or re-run with "
+                        "--hetatm-policy warn_and_strip to exclude unsupported HETATMs."
+                    ),
+                ) from retry_exc
+            overrides = candidate_overrides
     except LigandPreparationError as exc:
         raise ValidationError(
             f"Failed to prepare non-polymer HETATM ligand(s) in tmol: {exc}",
@@ -564,6 +713,12 @@ def _get_or_build_pose_context(
         ) from exc
     finally:
         _ensure_biotite_get_residue_starts_compat()
+
+    if prepared_id not in _TMOL_RESNAME_OVERRIDES_BY_PREPARED:
+        weakref.finalize(
+            prepared, _TMOL_RESNAME_OVERRIDES_BY_PREPARED.pop, prepared_id, None
+        )
+    _TMOL_RESNAME_OVERRIDES_BY_PREPARED[prepared_id] = overrides
 
     _register_param_db(ctx.packed_block_types, ctx.parameter_database)
     if cache_key not in _POSE_BUILD_CONTEXT_BY_PREPARED:
@@ -622,8 +777,13 @@ def build_pose_stack_from_prepared(
     if not bool(np.all(keep_mask)):
         base_array = base_array[keep_mask]
         coords_np = coords_np[:, keep_mask, :]
+    build_context: Any | None = None
     if needs_ligand_prep:
+        build_context = _get_or_build_pose_context(prepared, target_device)
         _populate_nonpolymer_bonds(base_array, prepared.is_polymer, prepared.covalent_links)
+        _apply_tmol_resname_overrides(
+            base_array, prepared.is_polymer, _get_tmol_resname_overrides(prepared)
+        )
 
     if coords_np.shape[0] == 1:
         frame_array = base_array.copy()
@@ -642,7 +802,7 @@ def build_pose_stack_from_prepared(
 
     try:
         if needs_ligand_prep:
-            build_context = _get_or_build_pose_context(prepared, target_device)
+            assert build_context is not None
             pose_stack = tmol.pose_stack_from_atom_array(
                 biotite_struct,
                 optimize_hydrogens=False,
@@ -653,14 +813,17 @@ def build_pose_stack_from_prepared(
             _register_param_db(
                 pose_stack.packed_block_types, build_context.parameter_database
             )
+            _validate_pose_stack_block_alignment(pose_stack, prepared)
             return pose_stack
 
-        return tmol.pose_stack_from_atom_array(
+        pose_stack = tmol.pose_stack_from_atom_array(
             biotite_struct,
             optimize_hydrogens=False,
             find_additional_metal_coordination=False,
             device=target_device,
         )
+        _validate_pose_stack_block_alignment(pose_stack, prepared)
+        return pose_stack
     finally:
         _ensure_biotite_get_residue_starts_compat()
 
