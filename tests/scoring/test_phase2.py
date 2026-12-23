@@ -1923,3 +1923,87 @@ def test_multi_nag_opposing_chirality_surrogate_disambiguation_and_cache_roundtr
     assert unassigned_exc.value.exit_code == 3
     assert "--hetatm-policy warn_and_strip" in unassigned_exc.value.hint
 
+
+def test_phase2_glycan_shell_fa_rep_ramp_validation_and_shell_targeting(
+    mini_interface_with_hetatm_pdb: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.scoring.phase2 as phase2_mod
+
+    # Validation & normalization
+    assert Phase2Config(glycan_shell_fa_rep_ramp=None).glycan_shell_fa_rep_ramp is None
+    assert Phase2Config(glycan_shell_fa_rep_ramp=(1.0,)).glycan_shell_fa_rep_ramp == (1.0,)
+    assert Phase2Config(
+        glycan_shell_fa_rep_ramp=cast(Any, [0.25, 1.0])
+    ).glycan_shell_fa_rep_ramp == (0.25, 1.0)
+
+    with pytest.raises(TypeError, match="glycan_shell_fa_rep_ramp"):
+        Phase2Config(glycan_shell_fa_rep_ramp=cast(Any, "0.25,1.0"))
+    for bad_ramp in ((), (0.0, 1.0), (1.2, 1.0), (0.25, 0.8), (True, 1.0)):
+        with pytest.raises(ValueError, match="glycan_shell_fa_rep_ramp"):
+            Phase2Config(glycan_shell_fa_rep_ramp=cast(Any, bad_ramp))
+
+    device = torch.device("cpu")
+    prep_gly = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS
+    )
+    ps_gly = build_pose_stack_from_prepared(
+        prep_gly, torch.as_tensor(prep_gly.atom_array.coord, dtype=torch.float32), device
+    )
+
+    prep_strip = _prepare_mini_complex(
+        mini_interface_with_hetatm_pdb, hetatm_policy=HetatmPolicy.WARN_AND_STRIP
+    )
+    ps_strip = build_pose_stack_from_prepared(
+        prep_strip, torch.as_tensor(prep_strip.atom_array.coord, dtype=torch.float32), device
+    )
+
+    observed_ramps: list[tuple[float, ...]] = []
+    real_eval = phase2_mod._evaluate_branch_chunks
+
+    def _spy_eval(*args: Any, **kwargs: Any) -> Any:
+        observed_ramps.append(kwargs["config"].fa_rep_ramp)
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(phase2_mod, "_evaluate_branch_chunks", _spy_eval)
+
+    # 1) Glycan inside shell + fa_rep_ramp=(1.0,) -> WT & Mutant both use (0.25, 1.0)
+    res_gly, stats_gly = score_phase2_ensemble(
+        prepared=prep_gly,
+        ensemble_pose_stack=ps_gly,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=5, seed=0, glycan_shell_fa_rep_ramp=(0.25, 1.0)),
+        device=device,
+    )
+    assert observed_ramps == [(0.25, 1.0), (0.25, 1.0)]
+    assert np.isfinite(res_gly[0].ddg_raw)
+    assert stats_gly.max_abs_exterior_drift == 0.0
+
+    # 2) Already-ramped fa_rep_ramp=(0.02, 0.25, 0.55, 1.0) is NOT overridden
+    observed_ramps.clear()
+    score_phase2_ensemble(
+        prepared=prep_gly,
+        ensemble_pose_stack=ps_gly,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(
+            max_min_iter=2,
+            seed=0,
+            fa_rep_ramp=(0.02, 0.25, 0.55, 1.0),
+            glycan_shell_fa_rep_ramp=(0.25, 1.0),
+        ),
+        device=device,
+    )
+    assert observed_ramps == [(0.02, 0.25, 0.55, 1.0), (0.02, 0.25, 0.55, 1.0)]
+
+    # 3) Protein-only shell (no glycan) keeps fa_rep_ramp=(1.0,)
+    observed_ramps.clear()
+    score_phase2_ensemble(
+        prepared=prep_strip,
+        ensemble_pose_stack=ps_strip,
+        mutation_sets=[parse_mutation_set("H:A3W")],
+        config=Phase2Config(max_min_iter=2, seed=0, glycan_shell_fa_rep_ramp=(0.25, 1.0)),
+        device=device,
+    )
+    assert observed_ramps == [(1.0,), (1.0,)]
+
+

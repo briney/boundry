@@ -34,6 +34,7 @@ from boundry.scoring.phase2 import (
     _build_block_type_metadata,
     _build_packer_task_for_chunk,
     _coerce_device,
+    _effective_shell_phase2_config,
     _extract_ca_anchors,
     _map_pose_atoms_to_blocks,
     _minimize_pose_stack_restrained,
@@ -1000,19 +1001,20 @@ def materialize_lead_pdb(
         has_nucleic_acids = any(
             bt.properties.polymer.polymer_type in ("rna", "dna") for bt in pbt.active_block_types
         )
+        shell_cfg = _effective_shell_phase2_config(prepared, shell_indices, config)
         fa_rep_start = float(sfxn.get_weight(tmol.ScoreType.fa_ljrep).item())
-        adjust_fa_rep = len(config.fa_rep_ramp) > 1 or config.fa_rep_ramp[0] != 1.0
+        adjust_fa_rep = len(shell_cfg.fa_rep_ramp) > 1 or shell_cfg.fa_rep_ramp[0] != 1.0
         frame_tensor = torch.zeros((1,), dtype=torch.long, device=target_device)
 
         current_ps = start_ps
         try:
-            for stage_idx, frac in enumerate(config.fa_rep_ramp):
+            for stage_idx, frac in enumerate(shell_cfg.fa_rep_ramp):
                 if adjust_fa_rep:
                     sfxn.set_weight(tmol.ScoreType.fa_ljrep, fa_rep_start * frac)
                 stage_mut_sets: Sequence[MutationSet | None] = (
                     [mutation_set] if stage_idx == 0 else [None]
                 )
-                stage_seed = config.seed + stage_idx * 10_007
+                stage_seed = shell_cfg.seed + stage_idx * 10_007
                 packer_task = _build_packer_task_for_chunk(
                     chunk_init_ps=current_ps,
                     sfxn=sfxn,
@@ -1037,7 +1039,7 @@ def materialize_lead_pdb(
                 coord_mask = (packed_atom_block_idx >= 0) & shell_block_mask[
                     packed_atom_block_idx.clamp_min(0)
                 ]
-                if config.max_min_iter > 0 and bool(coord_mask.any().item()):
+                if shell_cfg.max_min_iter > 0 and bool(coord_mask.any().item()):
                     ca_atom_indices_2d = _pose_ca_atom_indices(
                         packed_ps, ca_block_indices, pack_bt_meta
                     )
@@ -1048,7 +1050,7 @@ def materialize_lead_pdb(
                         restraints=restraints,
                         frame_indices=frame_tensor,
                         ca_atom_indices_2d=ca_atom_indices_2d,
-                        config=config,
+                        config=shell_cfg,
                     )
                 else:
                     current_ps = packed_ps
