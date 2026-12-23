@@ -156,11 +156,11 @@ def _coerce_hetatm_policy(value: Any) -> HetatmPolicy:
         except ValueError as exc:
             raise ValidationError(
                 f"Invalid hetatm_policy {value!r}.",
-                hint="Choose one of: strict, warn_and_strip, preserve.",
+                hint="Choose one of: strict, warn_and_strip, preserve_glycans, preserve.",
             ) from exc
     raise ValidationError(
         f"hetatm_policy must be a HetatmPolicy or str, got {type(value).__name__}.",
-        hint="Choose one of: strict, warn_and_strip, preserve.",
+        hint="Choose one of: strict, warn_and_strip, preserve_glycans, preserve.",
     )
 
 

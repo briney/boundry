@@ -41,7 +41,7 @@ boundry score STRUCTURE \
   [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
   [--exclude-pro-in-helix|--allow-pro-in-helix] \
   [--cache-dir DIR] \
-  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--hetatm-policy strict|warn_and_strip|preserve_glycans|preserve] \
   [--crop-mode chains|domains|none] \
   [--crop-radius ANGSTROMS] \
   [--allow-interface-breaks] \
@@ -70,7 +70,7 @@ boundry score MANIFEST \
   [--exclude-n-glycan-motif|--allow-n-glycan-motif] \
   [--exclude-pro-in-helix|--allow-pro-in-helix] \
   [--cache-dir DIR] \
-  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--hetatm-policy strict|warn_and_strip|preserve_glycans|preserve] \
   [--allow-interface-breaks] \
   [--on-complex-error record|raise] \
   [--resume|--no-resume] \
@@ -94,7 +94,7 @@ boundry score MANIFEST \
 - `--max-min-iter`: Maximum Phase-2 Cartesian L-BFGS iterations (default `200`).
 - `--max-poses-per-batch`: Positive integer override for `PoseStack` batch size.
 - `--cache-dir`: Optional directory for content-addressed `EnsembleCache` storage of Phase-1 wild-type `PoseStack` ensembles.
-- `--hetatm-policy`: `strict` (default, fails on non-water HETATMs within `5.0 A` of the opposing partner), `warn_and_strip`, or `preserve`. Under `preserve`: covalently linked `N`-/`O`-glycans (with automatic transitive partner inheritance across separate wwPDB oligosaccharide chain IDs), free reducing `GLYCAM_06j-1` oligosaccharides, and the 17 end-to-end supported monatomic structural metal/halide ions (`CA`, `CD`, `CO`, `CU`, `FE`, `FE2`, `HG`, `K`, `MG`, `MN`, `NA`, `NI`, `ZN`, `CL`, `BR`, `F`, `IOD`) are supported across all modes and protocols including `--mode accurate` and OpenMM MD; arbitrary non-GLYCAM organic ligands/cofactors are supported in pure-`tmol` modes (`--mode fast`, `--mode default`, `B`, `C`, `single_frame`) and fail fast during OpenMM preflight (Issue `#12` follow-up).
+- `--hetatm-policy`: `strict` (default, fails on non-water HETATMs within `5.0 A` of the opposing partner), `warn_and_strip`, `preserve_glycans` (recommended for raw unstripped RCSB structures: retains intact `N`-/`O`-glycans and free reducing `GLYCAM_06j-1` sugars across all modes while stripping crystallization buffers, metal salts, cofactors, and severed/incomplete glycan stubs with warnings), or `preserve`. Under `preserve`: covalently linked `N`-/`O`-glycans (with automatic transitive partner inheritance across separate wwPDB oligosaccharide chain IDs), free reducing `GLYCAM_06j-1` oligosaccharides, and the 17 end-to-end supported monatomic structural metal/halide ions (`CA`, `CD`, `CO`, `CU`, `FE`, `FE2`, `HG`, `K`, `MG`, `MN`, `NA`, `NI`, `ZN`, `CL`, `BR`, `F`, `IOD`) are supported across all modes and protocols including `--mode accurate` and OpenMM MD (emitting a warning when a mutation target lies within `<= 2.6 A` of a preserved transition-metal ion); arbitrary non-GLYCAM organic ligands/cofactors are supported in pure-`tmol` modes (`--mode fast`, `--mode default`, `B`, `C`, `single_frame`) and fail fast during OpenMM preflight (Issue `#12` follow-up).
 - `--allow-interface-breaks`: Allow polymer chain breaks within the `8.0 A` active shell around a target mutation.
 - `--device`: Compute device (`cpu`, `cuda`, `cuda:<index>`).
 - `--seed`: Optional integer random seed override for Phase-1 sampling and Phase-2 packing/perturbation.
@@ -148,6 +148,9 @@ boundry score complex.pdb --paratope H,L --antigen A --mutations mutations.txt -
 # Giant viral homotrimer cropped to 25 A around the antibody paratope
 boundry score trimer.cif --paratope H,L --antigen A,B,C --crop-radius 25.0 --mutations mutations.txt --mode accurate --json
 
+# Glycosylated crystal structure (retains intact N-/O-glycans across all modes, strips buffers/ions)
+boundry score glycosylated.cif --paratope H,L --antigen A --hetatm-policy preserve_glycans --mutations H:G112W --mode accurate --json
+
 # Glycosylated or metal-stabilized complex (preserves separate-chain covalent glycans & structural ions)
 boundry score glycosylated.cif --paratope H,L --antigen A --hetatm-policy preserve --mutations H:G112W --mode accurate --json
 
@@ -190,7 +193,7 @@ boundry optimize STRUCTURE \
   [--max-min-iter 200] \
   [--cache-dir DIR] \
   [--output-dir DIR] \
-  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--hetatm-policy strict|warn_and_strip|preserve_glycans|preserve] \
   [--crop-mode chains|domains|none] \
   [--crop-radius ANGSTROMS] \
   [--allow-interface-breaks] \
@@ -240,7 +243,7 @@ boundry benchmark run \
   [--shard-index 0] \
   [--num-shards 1] \
   [--per-site-shell] \
-  [--hetatm-policy strict|warn_and_strip|preserve] \
+  [--hetatm-policy strict|warn_and_strip|preserve_glycans|preserve] \
   [--allow-interface-breaks] \
   [--on-complex-error record|raise] \
   [--resume|--no-resume] \

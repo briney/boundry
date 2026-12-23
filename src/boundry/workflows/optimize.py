@@ -455,7 +455,7 @@ class OptimizeConfig:
         except ValueError as exc:
             raise ValidationError(
                 f"Unsupported hetatm_policy '{self.hetatm_policy}'.",
-                hint="Choose 'strict', 'warn_and_strip', or 'preserve'.",
+                hint="Choose 'strict', 'warn_and_strip', 'preserve_glycans', or 'preserve'.",
             ) from exc
         object.__setattr__(self, "hetatm_policy", policy)
         if not isinstance(self.allow_interface_breaks, bool):

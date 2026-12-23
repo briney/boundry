@@ -15,6 +15,7 @@ import numpy as np
 
 from boundry.core.errors import ValidationError
 from boundry.core.prep import (
+    GLYCAM_REQUIRED_HEAVY_ATOMS,
     PreparedComplex,
     _glycosidic_components,
     _heavy_atom_mask,
@@ -129,63 +130,6 @@ _VALID_PREFIXES_BY_SUFFIX: dict[str, frozenset[str]] = {
     "XA": _XYLOSE_PREFIXES,
     "SA": _SIALIC_PREFIXES,
     "SB": _SIALIC_PREFIXES,
-}
-
-# Core heavy atoms per CCD in PDB atom naming (excluding leaving O1 on aldoses / O2 on ketoses).
-_HEXNAC_CORE_HEAVY: frozenset[str] = frozenset(
-    {"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "N2", "O3", "O4", "O5", "O6", "O7"}
-)
-_HEXOSE_CORE_HEAVY: frozenset[str] = frozenset(
-    {"C1", "C2", "C3", "C4", "C5", "C6", "O2", "O3", "O4", "O5", "O6"}
-)
-_FUCOSE_CORE_HEAVY: frozenset[str] = frozenset(
-    {"C1", "C2", "C3", "C4", "C5", "C6", "O2", "O3", "O4", "O5"}
-)
-_XYLOSE_CORE_HEAVY: frozenset[str] = frozenset(
-    {"C1", "C2", "C3", "C4", "C5", "O2", "O3", "O4", "O5"}
-)
-_SIALIC_CORE_HEAVY: frozenset[str] = frozenset(
-    {
-        "C1",
-        "C2",
-        "C3",
-        "C4",
-        "C5",
-        "C6",
-        "C7",
-        "C8",
-        "C9",
-        "C10",
-        "C11",
-        "N5",
-        "O1A",
-        "O1B",
-        "O4",
-        "O6",
-        "O7",
-        "O8",
-        "O9",
-        "O10",
-    }
-)
-
-GLYCAM_REQUIRED_HEAVY_ATOMS: dict[str, frozenset[str]] = {
-    "NAG": _HEXNAC_CORE_HEAVY,
-    "NDG": _HEXNAC_CORE_HEAVY,
-    "NGA": _HEXNAC_CORE_HEAVY,
-    "A2G": _HEXNAC_CORE_HEAVY,
-    "BMA": _HEXOSE_CORE_HEAVY,
-    "MAN": _HEXOSE_CORE_HEAVY,
-    "GAL": _HEXOSE_CORE_HEAVY,
-    "GLA": _HEXOSE_CORE_HEAVY,
-    "BGC": _HEXOSE_CORE_HEAVY,
-    "GLC": _HEXOSE_CORE_HEAVY,
-    "FUC": _FUCOSE_CORE_HEAVY,
-    "FUL": _FUCOSE_CORE_HEAVY,
-    "XYP": _XYLOSE_CORE_HEAVY,
-    "XYS": _XYLOSE_CORE_HEAVY,
-    "SIA": _SIALIC_CORE_HEAVY,
-    "SLB": _SIALIC_CORE_HEAVY,
 }
 
 _GLYCOSYLATED_HOST_BASE: dict[str, str] = {
@@ -447,8 +391,8 @@ def _raise_unsupported_tmol_ions_error(
         f"{', '.join(labels)}.",
         hint=(
             f"End-to-end OpenMM + tmol scoring supports the 17 monatomic metal/halide ions "
-            f"({_SUPPORTED_MONATOMIC_IONS_DISPLAY}). Pass --hetatm-policy warn_and_strip to "
-            "strip unsupported ions before scoring."
+            f"({_SUPPORTED_MONATOMIC_IONS_DISPLAY}). Pass --hetatm-policy preserve_glycans "
+            "or --hetatm-policy warn_and_strip to strip unsupported ions before scoring."
         ),
     )
 
@@ -468,7 +412,8 @@ def _raise_unmatched_small_molecules_error(
             "OpenMM MD natively supports GLYCAM_06j-1 carbohydrates and the 17 end-to-end "
             f"monatomic structural ions ({_SUPPORTED_MONATOMIC_IONS_DISPLAY}). For organic "
             "small-molecule ligands or cofactors, use --mode default or --mode fast "
-            "(pure-tmol scoring), or pass --hetatm-policy warn_and_strip to strip unsupported HETATMs."
+            "(pure-tmol scoring), or pass --hetatm-policy preserve_glycans or "
+            "--hetatm-policy warn_and_strip to strip unsupported HETATMs."
         ),
     )
 
@@ -552,7 +497,8 @@ def _resolve_sugar_plan(
                 f"hydroxyl oxygen {reducing_o}.",
                 hint=(
                     "Verify the glycosidic bond geometry (within 2.15 A of its donor atom) "
-                    "or restore the free reducing O2 atom, or pass --hetatm-policy warn_and_strip."
+                    "or restore the free reducing O2 atom, or pass --hetatm-policy preserve_glycans "
+                    "or --hetatm-policy warn_and_strip."
                 ),
             )
         expected_heavy = core_heavy | ({reducing_o} if needs_roh else frozenset())
@@ -591,7 +537,8 @@ def _resolve_sugar_plan(
                     f"hydroxyl oxygen {reducing_o}.",
                     hint=(
                         "Verify the glycosidic bond geometry (within 2.15 A of its donor atom) "
-                        "or restore the free reducing O1 atom, or pass --hetatm-policy warn_and_strip."
+                        "or restore the free reducing O1 atom, or pass --hetatm-policy preserve_glycans "
+                        "or --hetatm-policy warn_and_strip."
                     ),
                 )
             expected_heavy = core_heavy | ({reducing_o} if needs_roh else frozenset())
@@ -603,7 +550,7 @@ def _resolve_sugar_plan(
             f"required heavy atom(s) for template {tmpl_name}: {', '.join(missing_heavy)}.",
             hint=(
                 "Rebuild missing carbohydrate atoms before OpenMM MD, use --mode default or "
-                "--mode fast, or pass --hetatm-policy warn_and_strip."
+                "--mode fast, or pass --hetatm-policy preserve_glycans or --hetatm-policy warn_and_strip."
             ),
         )
 
@@ -985,11 +932,19 @@ def prepare_openmm_glycam_and_ions(
             residue_templates[res_obj] = tmpl_name
             template_by_res_index[res_obj.index] = tmpl_name
 
-    # Preserve existing topology bonds outside GLYCAM intra-sugar bonds (which came from templates).
+    # Preserve existing topology bonds outside GLYCAM intra-sugar bonds (which came from templates)
+    # and inter-residue disulfide SG-SG bonds (which are added authoritatively from greedy 1-to-1
+    # prepared.covalent_links below so 3-Cys clusters never pick up duplicate CYX bonds).
     for atom_a, atom_b in fixer_topology.bonds():
         if atom_a not in old_to_new_atom or atom_b not in old_to_new_atom:
             continue
         if atom_a.residue == atom_b.residue and atom_a.residue.index in glycam_sugar_blocks:
+            continue
+        if (
+            atom_a.residue != atom_b.residue
+            and atom_a.name.strip() == "SG"
+            and atom_b.name.strip() == "SG"
+        ):
             continue
         _add_bond_once(old_to_new_atom[atom_a], old_to_new_atom[atom_b])
 

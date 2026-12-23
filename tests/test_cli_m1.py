@@ -392,3 +392,44 @@ def test_score_output_directory_and_oserror_emit_structured_json_error(
     assert str(target_out) in perm_payload["message"]
     assert "Permission denied" in perm_payload["message"]
     assert perm_payload["hint"] != ""
+
+
+def test_cli_preserve_glycans_preflight_and_manual_docs(
+    mini_interface_pdb: Path,
+    tmp_path: Path,
+):
+    base_lines = [
+        line
+        for line in mini_interface_pdb.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("END")
+    ]
+    zn_line = "HETATM  300 ZN    ZN A 501       5.500   4.500   2.000  1.00 20.00          ZN  "
+    pdb_with_zn = tmp_path / "mini_with_zn.pdb"
+    pdb_with_zn.write_text("\n".join([*base_lines, zn_line, "END", ""]), encoding="utf-8")
+
+    res = _run_cli(
+        "score",
+        str(pdb_with_zn),
+        "--paratope",
+        "H",
+        "--antigen",
+        "A",
+        "--mutations",
+        "H:A3W",
+        "--mode",
+        "fast",
+        "--hetatm-policy",
+        "preserve_glycans",
+        "--device",
+        "cpu",
+        "--check",
+        "--json",
+    )
+    assert res.returncode == 0
+    report = json.loads(res.stdout)
+    assert report["num_mutations"] == 1
+    assert any("non-glycan HETATM" in w and "ZN" in w for w in report["warnings"])
+
+    man = _run_cli("manual", "cli")
+    assert man.returncode == 0
+    assert "preserve_glycans" in man.stdout

@@ -2221,3 +2221,145 @@ def test_validate_openmm_nonpolymers_gates_17_ions_and_raw_halide_md_end_to_end(
     )
     with pytest.raises(ValidationError, match="NO_SUCH_ATOM"):
         prepare_openmm_glycam_and_ions(broken_link_prep, ff, fixer.topology, fixer.positions)
+
+
+def test_openmm_disulfide_sync_handles_three_cys_cluster(tmp_path: Path) -> None:
+    _require_openmm()
+    import pdbfixer
+    from openmm import app
+
+    from boundry.core.types import CovalentLink, ResidueId
+    from boundry.ensembles._glycam import prepare_openmm_glycam_and_ions
+    from boundry.ensembles.openmm_md import _sync_openmm_disulfide_bonds
+
+    # Build a 2-chain complex where 3 CYS residues on chain A have SG atoms in a triangle:
+    # d(A:1.SG, A:2.SG) = 2.01 A (greedy winner), d(A:2.SG, A:3.SG) = 2.04 A (decoy <= 2.3 A).
+    # Plus an ASN at A:5 for the optional has_nonpolymers=True NAG branch.
+    chain_h = _make_asn_peptide_chain("H", set(), 3, offset=(0.0, 0.0, 12.0))
+    chain_a = _make_asn_peptide_chain("A", {5}, 6, offset=(0.0, 0.0, 0.0))
+
+    # Convert A:1, A:2, A:3 from ALA to CYS with SG atoms forming the 2.01 A / 2.04 A cluster.
+    cys_sg_by_resseq = {
+        1: np.array([2.0, -2.5, -1.2], dtype=np.float32),
+        2: np.array([4.01, -2.5, -1.2], dtype=np.float32),
+        3: np.array([6.05, -2.5, -1.2], dtype=np.float32),
+    }
+    a_atoms_out: list[struc.Atom] = []
+    for resseq in range(1, 7):
+        res_slice = chain_a[chain_a.res_id == resseq]
+        if resseq in cys_sg_by_resseq:
+            for atom in res_slice:
+                a_atoms_out.append(
+                    struc.Atom(
+                        atom.coord,
+                        chain_id=str(atom.chain_id),
+                        res_id=int(atom.res_id),
+                        ins_code=str(atom.ins_code),
+                        res_name="CYS",
+                        atom_name=str(atom.atom_name),
+                        element=str(atom.element),
+                        hetero=False,
+                    )
+                )
+            a_atoms_out.append(
+                struc.Atom(
+                    cys_sg_by_resseq[resseq],
+                    chain_id="A",
+                    res_id=resseq,
+                    ins_code="",
+                    res_name="CYS",
+                    atom_name="SG",
+                    element="S",
+                    hetero=False,
+                )
+            )
+        else:
+            a_atoms_out.extend(res_slice)
+    chain_a_cys = struc.array(a_atoms_out)
+
+    nd2_a5 = _atom_xyz(chain_a_cys, "A", 5, "ND2")
+    cg_a5 = _atom_xyz(chain_a_cys, "A", 5, "CG")
+    nag_block = _place_ccd_sugar_block(
+        "NAG", chain="G", resseq=101, anchor_xyz=nd2_a5, direction=nd2_a5 - cg_a5, linked=True
+    )
+
+    ff = app.ForceField(
+        "amber14-all.xml",
+        "amber14/GLYCAM_06j-1.xml",
+        "amber14/tip3pfb.xml",
+        "implicit/gbn2.xml",
+    )
+
+    for has_glycan in (False, True):
+        arr = (
+            struc.concatenate([chain_h, chain_a_cys, nag_block])
+            if has_glycan
+            else struc.concatenate([chain_h, chain_a_cys])
+        )
+        pdb_path = tmp_path / f"three_cys_glycan_{int(has_glycan)}.pdb"
+        _write_atom_array_pdb(arr, pdb_path)
+
+        prepared = prepare_complex(
+            ComplexSpec(structure_path=pdb_path, paratope_chains=("H",), antigen_chains=("A",)),
+            hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+        )
+        dslf_links = [lk for lk in prepared.covalent_links if lk.link_type == "disulfide"]
+        idx_c1 = prepared.numbering_map.to_index(ResidueId("A", 1))
+        idx_c2 = prepared.numbering_map.to_index(ResidueId("A", 2))
+        idx_c3 = prepared.numbering_map.to_index(ResidueId("A", 3))
+        assert dslf_links == [CovalentLink(idx_c1, "SG", idx_c2, "SG", "disulfide")]
+
+        # Export through PDBFixer and forcibly inject a conflicting extra SG-SG bond (A:2 -- A:3),
+        # replicating the 3BT1_A_U extra-CYX-bond failure mode.
+        fixer_pdb = tmp_path / f"three_cys_fixer_{int(has_glycan)}.pdb"
+        _write_prepared_pdb_for_pdbfixer(prepared, fixer_pdb)
+        fixer = pdbfixer.PDBFixer(filename=str(fixer_pdb))
+        fixer.missingResidues = {}
+        fixer.findMissingAtoms()
+        fixer.addMissingAtoms(seed=1)
+
+        residues = list(fixer.topology.residues())
+        sg_atoms = {
+            r.index: next(a for a in r.atoms() if a.name.strip() == "SG")
+            for r in residues
+            if r.index in {idx_c1, idx_c2, idx_c3}
+        }
+        existing_pairs = {
+            (min(a.index, b.index), max(a.index, b.index)) for a, b in fixer.topology.bonds()
+        }
+        for pair_a, pair_b in ((idx_c1, idx_c2), (idx_c2, idx_c3)):
+            sa, sb = sg_atoms[pair_a], sg_atoms[pair_b]
+            key = (min(sa.index, sb.index), max(sa.index, sb.index))
+            if key not in existing_pairs:
+                fixer.topology.addBond(sa, sb)
+                existing_pairs.add(key)
+
+        if has_glycan:
+            setup = prepare_openmm_glycam_and_ions(
+                prepared, ff, fixer.topology, fixer.positions
+            )
+            modeller = app.Modeller(setup.topology, setup.positions)
+            pre_h_res = list(modeller.topology.residues())
+            res_tmpls = {
+                pre_h_res[idx]: tmpl for idx, tmpl in setup.template_by_res_index.items()
+            }
+            modeller.addHydrogens(ff, pH=7.0, variants=setup.variants, residueTemplates=res_tmpls)
+            sys_res = list(modeller.topology.residues())
+            sys_tmpls = {
+                sys_res[idx]: tmpl for idx, tmpl in setup.template_by_res_index.items()
+            }
+            system = ff.createSystem(modeller.topology, residueTemplates=sys_tmpls)
+        else:
+            synced = _sync_openmm_disulfide_bonds(app, fixer.topology, prepared)
+            modeller = app.Modeller(synced, fixer.positions)
+            modeller.addHydrogens(ff, pH=7.0)
+            system = ff.createSystem(modeller.topology)
+
+        assert system.getNumParticles() == modeller.topology.getNumAtoms()
+        sg_bonds = [
+            (min(a.residue.index, b.residue.index), max(a.residue.index, b.residue.index))
+            for a, b in modeller.topology.bonds()
+            if a.residue != b.residue and a.name.strip() == "SG" and b.name.strip() == "SG"
+        ]
+        assert sg_bonds == [(idx_c1, idx_c2)]
+

@@ -22,6 +22,7 @@ from boundry.core.prep import (
     _residue_spans,
     prepare_complex,
     validate_mutation_set,
+    warn_transition_metal_contact_mutations,
 )
 from boundry.core.runtime import (
     RuntimeInfo,
@@ -940,6 +941,7 @@ def check_mutations(
             break_radius_angstrom=float(shell_radius),
         )
     validate_phase2_mutation_targets(prepared, mutation_sets)
+    metal_warnings = warn_transition_metal_contact_mutations(prepared, mutation_sets)
 
     heavy_coords, heavy_block_idx = _extract_heavy_coords_and_blocks(prepared)
     shell_groups = group_mutations_by_shell(
@@ -963,7 +965,7 @@ def check_mutations(
         num_mutations=len(mutation_sets),
         num_unique_shells=len(shell_groups),
         recommended_max_poses_per_batch=recommended_batch,
-        warnings=prepared.warnings,
+        warnings=prepared.warnings + metal_warnings,
     )
 
 
@@ -1035,6 +1037,7 @@ def score_mutations(
             break_radius_angstrom=config.shell_radius,
         )
     validate_phase2_mutation_targets(prepared, mutation_sets)
+    warn_transition_metal_contact_mutations(prepared, mutation_sets)
 
     if not mutation_sets:
         if ensemble_pose_stack is not None:
