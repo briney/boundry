@@ -70,6 +70,7 @@ from boundry.scoring.shell import group_mutations_by_shell
 
 DEFAULT_FUNNEL_FRACTION: float = 0.25
 DEFAULT_MIN_PROMOTED: int = 16
+ACCURATE_GLYCAN_SHELL_FA_REP_RAMP: tuple[float, ...] = (0.25, 1.0)
 
 
 @dataclass(frozen=True)
@@ -576,6 +577,15 @@ class PreparedScoringPlan:
     ) -> None:
         if plan.requires_openmm and isinstance(prepared, PreparedComplex):
             validate_openmm_nonpolymers(prepared)
+        if (
+            plan.mode == "accurate"
+            and base_phase2.glycan_shell_fa_rep_ramp is None
+            and base_phase2.fa_rep_ramp == Phase2Config().fa_rep_ramp
+        ):
+            base_phase2 = replace(
+                base_phase2,
+                glycan_shell_fa_rep_ramp=ACCURATE_GLYCAN_SHELL_FA_REP_RAMP,
+            )
         self.prepared = prepared
         self.plan = plan
         self.base_phase2 = base_phase2

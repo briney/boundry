@@ -18,6 +18,7 @@ Boundry exposes three empirically calibrated runtime modes (`--mode fast | defau
   3. Stage 2 reuses the already-generated 15-frame `B-short(15)` and `C-pre(15)` ensembles, generates (or loads from `--cache-dir`) the 15-frame `D-gbn2(15)` OpenMM MD ensemble, and averages all `45` per-frame interface/stability deltas (`combine_protocol_ddg_results`).
 - Small targeted panels (`M <= 16`) automatically bypass Stage 1 and evaluate every candidate on all `45` frames so small mutational panels and homology models do not lose Stage-2 MD rescue to premature Stage-1 filtering.
 - Unpromoted Stage-1 candidates keep their physical 10-frame REU scores (`len(per_frame_ddg) == 10`); promoted Stage-2 candidates report their physical 45-frame REU scores (`len(per_frame_ddg) == 45`). Pass `--no-funnel` (or `--funnel-fraction 1.0`) to skip Stage 1 and evaluate all candidates on all `45` frames.
+- **Glycan-shell clash relief (`(0.25, 1.0)` `fa_ljrep` ramp)**: Under `--mode accurate`, the pure-`tmol` legs (`B-short` and `C-pre` across Stage 1 and Stage 2, plus lead materialization) apply a two-stage `(0.25, 1.0)` `fa_ljrep` ramp on `8.0 A` shells containing preserved `GLYCAM_06j-1` glycans, with zero overhead on non-glycan shells (which stay at `(1.0,)`), while `D-gbn2` retains its full `(0.02, 0.25, 0.55, 1.0)` ramp.
 - If `openmm` or `pdbfixer` is not installed, `--mode accurate` fails fast with `RUNTIME_ENVIRONMENT_ERROR` (exit `4`) and recommends `pip install 'boundry[md]'` or `--mode default`.
 
 ## Predicted & Homology Structure Gating

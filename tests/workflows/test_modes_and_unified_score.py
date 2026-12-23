@@ -1250,3 +1250,181 @@ def test_check_mutations_passes_covalent_links_to_shell_grouping(
     assert seen_links == [linked_prepared.covalent_links]
 
 
+def test_accurate_mode_enables_glycan_shell_soft_rep_only_on_tmol_legs_and_lead_export(
+    mini_interface_with_hetatm_pdb: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boundry.workflows.design as design_module
+    from boundry.workflows.design import materialize_lead_pdb
+
+    monkeypatch.setattr(
+        score_module, "detect_runtime", lambda _dev=None: _cpu_runtime_info(has_openmm=True)
+    )
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: (
+            object() if name == "pdbfixer" else orig_find_spec(name, package)
+        ),
+    )
+
+    spec = ComplexSpec(
+        structure_path=mini_interface_with_hetatm_pdb,
+        paratope_chains=("H",),
+        antigen_chains=("A",),
+    )
+    prep_gly = prepare_complex(spec, hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS)
+    prep_strip = prepare_complex(spec, hetatm_policy=HetatmPolicy.WARN_AND_STRIP)
+
+    ps_b = _build_shifted_pose_stack(prep_gly, 15, z_offset_base=0.0)
+    ps_c = _build_shifted_pose_stack(prep_gly, 15, z_offset_base=1.0)
+    ps_d = _build_shifted_pose_stack(prep_gly, 15, z_offset_base=2.0)
+
+    def _spy_generate(
+        prep: Any,
+        proto_cfg: Any,
+        device: Any,
+        *,
+        active_region: Any = None,
+        cache: Any = None,
+    ) -> EnsembleResult:
+        pid = canonical_protocol_id(proto_cfg)
+        n_frames = int(proto_cfg.num_frames)
+        if pid == "B-short":
+            ps = _build_shifted_pose_stack(prep, n_frames, z_offset_base=0.0) if n_frames != 15 else ps_b
+            override: dict[str, Any] = {}
+        elif pid == "C-pre":
+            ps = _build_shifted_pose_stack(prep, n_frames, z_offset_base=1.0) if n_frames != 15 else ps_c
+            override = {}
+        elif pid == "D-gbn2":
+            ps = ps_d
+            override = {"fa_rep_ramp": (0.02, 0.25, 0.55, 1.0)}
+        else:
+            raise AssertionError(f"Unexpected protocol {pid}")
+        return EnsembleResult(
+            pose_stack=ps,
+            frame_energies=tuple(0.0 for _ in range(n_frames)),
+            active_region_indices=frozenset(),
+            cache_key=None,
+            cache_hit=False,
+            phase2_override=override,
+        )
+
+    observed_calls: list[tuple[int, tuple[float, ...], tuple[float, ...] | None]] = []
+
+    def _spy_score(
+        *,
+        prepared: Any,
+        ensemble_pose_stack: Any,
+        mutation_sets: Sequence[MutationSet],
+        config: Phase2Config,
+        device: Any,
+        allow_interface_breaks: bool = False,
+    ) -> tuple[list[DdGResult], Phase2Stats]:
+        n_poses = int(ensemble_pose_stack.n_poses)
+        observed_calls.append(
+            (n_poses, config.fa_rep_ramp, config.glycan_shell_fa_rep_ramp)
+        )
+        return (
+            [_make_ddg(ms, [-1.0] * n_poses) for ms in mutation_sets],
+            Phase2Stats(wt_shell_evaluations=1, max_abs_exterior_drift=0.0),
+        )
+
+    monkeypatch.setattr(score_module, "_generate_from_prepared", _spy_generate)
+    monkeypatch.setattr(score_module, "score_phase2_ensemble", _spy_score)
+
+    target_aas = list("CDEFGHIKLMNPQRSTVWY")
+    mut_sets = [parse_mutation_set(f"H:A3{aa}") for aa in target_aas] + [
+        parse_mutation_set("H:D4A")
+    ]
+
+    # 1) mode="accurate": Stage 1 (B-short(5), C-pre(5)) + Stage 2 (B-short(15), C-pre(15))
+    # receive glycan_shell_fa_rep_ramp=(0.25, 1.0) with fa_rep_ramp=(1.0,); D-gbn2(15) keeps its
+    # full 4-stage ramp (0.02, 0.25, 0.55, 1.0).
+    score_mutations(
+        spec,
+        mut_sets,
+        mode="accurate",
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+        device="cpu",
+    )
+    assert observed_calls == [
+        (5, (1.0,), (0.25, 1.0)),
+        (5, (1.0,), (0.25, 1.0)),
+        (15, (1.0,), (0.25, 1.0)),
+        (15, (1.0,), (0.25, 1.0)),
+        (15, (0.02, 0.25, 0.55, 1.0), (0.25, 1.0)),
+    ]
+
+    # 2) mode="fast", mode="default", and single protocol="B-short" keep glycan_shell_fa_rep_ramp=None
+    for mode_val, proto_val in (("fast", None), ("default", None), (None, "B-short")):
+        observed_calls.clear()
+        score_mutations(
+            spec,
+            [parse_mutation_set("H:A3W")],
+            mode=mode_val,
+            protocol=proto_val,
+            hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+            device="cpu",
+        )
+        assert observed_calls
+        assert all(ramp == (1.0,) and gly_ramp is None for _, ramp, gly_ramp in observed_calls)
+
+    # 3) Explicit opt-out glycan_shell_fa_rep_ramp=(1.0,) under mode="accurate" is respected
+    observed_calls.clear()
+    score_mutations(
+        spec,
+        [parse_mutation_set("H:A3W")],
+        mode="accurate",
+        phase2_config=Phase2Config(glycan_shell_fa_rep_ramp=(1.0,)),
+        hetatm_policy=HetatmPolicy.PRESERVE_GLYCANS,
+        device="cpu",
+    )
+    assert observed_calls == [
+        (15, (1.0,), (1.0,)),
+        (15, (1.0,), (1.0,)),
+        (15, (0.02, 0.25, 0.55, 1.0), (1.0,)),
+    ]
+
+    # 4) materialize_lead_pdb using accurate PreparedScoringPlan.effective_base_phase2 runs 2 pack
+    # stages on a glycan-containing shell vs 1 stage on a stripped protein-only shell.
+    runner_acc = PreparedScoringPlan(
+        prepared=prep_gly,
+        plan=resolve_scoring_mode(mode="accurate"),
+        base_phase2=Phase2Config(max_min_iter=3),
+        device=torch.device("cpu"),
+    )
+    assert runner_acc.effective_base_phase2.glycan_shell_fa_rep_ramp == (0.25, 1.0)
+
+    pack_stage_seeds: list[int] = []
+    real_pack = design_module._pack_poses_deterministically
+
+    def _spy_pack(*args: Any, **kwargs: Any) -> Any:
+        pack_stage_seeds.append(int(kwargs["base_seed"]))
+        return real_pack(*args, **kwargs)
+
+    monkeypatch.setattr(design_module, "_pack_poses_deterministically", _spy_pack)
+
+    materialize_lead_pdb(
+        prep_gly,
+        parse_mutation_set("H:A3W"),
+        tmp_path / "lead_gly.pdb",
+        phase2_config=runner_acc.effective_base_phase2,
+        device=torch.device("cpu"),
+    )
+    assert len(pack_stage_seeds) == 2
+
+    pack_stage_seeds.clear()
+    materialize_lead_pdb(
+        prep_strip,
+        parse_mutation_set("H:A3W"),
+        tmp_path / "lead_strip.pdb",
+        phase2_config=runner_acc.effective_base_phase2,
+        device=torch.device("cpu"),
+    )
+    assert len(pack_stage_seeds) == 1
+
+
+

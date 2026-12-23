@@ -8,8 +8,8 @@ import math
 import traceback
 import weakref
 from collections import defaultdict, deque
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Any, cast
 
@@ -52,6 +52,7 @@ from tmol.pose._pose_stack_builder import PoseStackBuilder
 
 from boundry.core.errors import ValidationError
 from boundry.core.prep import (
+    GLYCAM_REQUIRED_HEAVY_ATOMS,
     PreparedComplex,
     _heavy_atom_mask,
     _residue_spans,
@@ -253,6 +254,32 @@ def _coerce_device(device: str | torch.device) -> torch.device:
     raise ValueError(f"Unsupported device type '{dev.type}'; expected 'cpu' or 'cuda'.")
 
 
+def _validate_phase2_ramp(raw_ramp: Sequence[float], name: str) -> tuple[float, ...]:
+    if isinstance(raw_ramp, (str, bytes)) or not isinstance(raw_ramp, Sequence):
+        raise TypeError(
+            f"{name} must be a non-empty sequence of floats, got {type(raw_ramp).__name__}."
+        )
+    ramp: list[float] = []
+    for idx, raw_val in enumerate(raw_ramp):
+        if (
+            isinstance(raw_val, bool)
+            or not isinstance(raw_val, (int, float))
+            or not math.isfinite(raw_val)
+        ):
+            raise ValueError(f"{name}[{idx}] must be a finite number, got {raw_val!r}.")
+        fval = float(raw_val)
+        if not (0.0 < fval <= 1.0):
+            raise ValueError(f"{name}[{idx}] must be in (0.0, 1.0], got {fval!r}.")
+        ramp.append(fval)
+    if not ramp:
+        raise ValueError(f"{name} must be non-empty.")
+    if abs(ramp[-1] - 1.0) > 1e-6:
+        raise ValueError(
+            f"{name} final entry must be 1.0 (within 1e-6), got {ramp[-1]!r}."
+        )
+    return tuple(ramp)
+
+
 @dataclass(frozen=True)
 class Phase2Config:
     """Hyperparameters controlling batched Phase-2 packing, minimization, and scoring."""
@@ -268,6 +295,7 @@ class Phase2Config:
     seed: int = 0
     fa_rep_ramp: tuple[float, ...] = (1.0,)
     perturbation_sigma_angstrom: float = 0.0
+    glycan_shell_fa_rep_ramp: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -312,36 +340,11 @@ class Phase2Config:
         if isinstance(self.seed, bool) or not isinstance(self.seed, Integral):
             raise TypeError(f"seed must be an integer, got {type(self.seed).__name__}.")
         object.__setattr__(self, "seed", int(self.seed))
-
-        if isinstance(self.fa_rep_ramp, (str, bytes)) or not isinstance(
-            self.fa_rep_ramp, Sequence
-        ):
-            raise TypeError(
-                f"fa_rep_ramp must be a non-empty sequence of floats, got {type(self.fa_rep_ramp).__name__}."
-            )
-        ramp: list[float] = []
-        for idx, raw_val in enumerate(self.fa_rep_ramp):
-            if (
-                isinstance(raw_val, bool)
-                or not isinstance(raw_val, (int, float))
-                or not math.isfinite(raw_val)
-            ):
-                raise ValueError(
-                    f"fa_rep_ramp[{idx}] must be a finite number, got {raw_val!r}."
-                )
-            fval = float(raw_val)
-            if not (0.0 < fval <= 1.0):
-                raise ValueError(
-                    f"fa_rep_ramp[{idx}] must be in (0.0, 1.0], got {fval!r}."
-                )
-            ramp.append(fval)
-        if not ramp:
-            raise ValueError("fa_rep_ramp must be non-empty.")
-        if abs(ramp[-1] - 1.0) > 1e-6:
-            raise ValueError(
-                f"fa_rep_ramp final entry must be 1.0 (within 1e-6), got {ramp[-1]!r}."
-            )
-        object.__setattr__(self, "fa_rep_ramp", tuple(ramp))
+        object.__setattr__(
+            self,
+            "fa_rep_ramp",
+            _validate_phase2_ramp(self.fa_rep_ramp, "fa_rep_ramp"),
+        )
         object.__setattr__(
             self,
             "perturbation_sigma_angstrom",
@@ -349,6 +352,32 @@ class Phase2Config:
                 self.perturbation_sigma_angstrom, "perturbation_sigma_angstrom"
             ),
         )
+        if self.glycan_shell_fa_rep_ramp is not None:
+            object.__setattr__(
+                self,
+                "glycan_shell_fa_rep_ramp",
+                _validate_phase2_ramp(
+                    self.glycan_shell_fa_rep_ramp, "glycan_shell_fa_rep_ramp"
+                ),
+            )
+
+
+def _effective_shell_phase2_config(
+    prepared: PreparedComplex,
+    shell_indices: Iterable[int],
+    config: Phase2Config,
+) -> Phase2Config:
+    """Apply glycan_shell_fa_rep_ramp to un-ramped shells containing preserved GLYCAM sugars."""
+    if config.glycan_shell_fa_rep_ramp is None or config.fa_rep_ramp != (1.0,):
+        return config
+    n_blocks = len(prepared.block_types)
+    has_glycan = any(
+        0 <= b < n_blocks
+        and (not bool(prepared.is_polymer[b]))
+        and (prepared.block_types[b] in GLYCAM_REQUIRED_HEAVY_ATOMS)
+        for b in shell_indices
+    )
+    return replace(config, fa_rep_ramp=config.glycan_shell_fa_rep_ramp) if has_glycan else config
 
 
 @dataclass(frozen=True)
@@ -2122,6 +2151,10 @@ def score_phase2_ensemble(
             weight=config.restraint_weight,
         )
 
+        shell_cfg = _effective_shell_phase2_config(
+            prepared, shell_group.shell_indices, config
+        )
+
         # Evaluate WT branch once for this shared shell across all ensemble frames.
         wt_tasks = [(f_idx, None) for f_idx in range(n_frames)]
         wt_bound_terms, wt_unbound_terms, wt_drift, batch_size = _evaluate_branch_chunks(
@@ -2138,7 +2171,7 @@ def score_phase2_ensemble(
             ext_block_indices=ext_block_indices,
             max_ext_atoms_per_block=max_ext_atoms_per_block,
             valid_ext_atom_mask=valid_ext_atom_mask,
-            config=config,
+            config=shell_cfg,
             batch_size=batch_size,
             has_nucleic_acids=has_nucleic_acids,
         )
@@ -2164,7 +2197,7 @@ def score_phase2_ensemble(
             ext_block_indices=ext_block_indices,
             max_ext_atoms_per_block=max_ext_atoms_per_block,
             valid_ext_atom_mask=valid_ext_atom_mask,
-            config=config,
+            config=shell_cfg,
             batch_size=batch_size,
             has_nucleic_acids=has_nucleic_acids,
         )
